@@ -1,0 +1,51 @@
+{
+  "tool": "jobsctl",
+  "tag": "v0.36.2",
+  "commit": "0be3f6355fd669cdad3329d0c61e30d77e1f38e3",
+  "files": {
+    "cli/add.json": {
+      "source": "schemas/cli/add.json",
+      "sha256": "9638bbef922f6385b3d2f88dd7ce00a949041d80c29f2103bd9abfebcde823da"
+    },
+    "cli/cancel.json": {
+      "source": "schemas/cli/cancel.json",
+      "sha256": "2d83957e54d7064f44178218c06c1e72523e77edb66ed5abcdc48f8426c5312e"
+    },
+    "cli/capacity.json": {
+      "source": "schemas/cli/capacity.json",
+      "sha256": "35703c084f06298343af496334bfda20e55cc6b4e4b2aacc2c0c4105377129d5"
+    },
+    "cli/change.json": {
+      "source": "schemas/cli/change.json",
+      "sha256": "8944ad4a88a7a4a2f3cecf5527418a3571d39fc7c7870e5e4751bbd9267efa5a"
+    },
+    "cli/error.json": {
+      "source": "schemas/cli/error.json",
+      "sha256": "40102b4ede274756084fd392d17e256863af8281c1cb620deeb562736e0fc949"
+    },
+    "cli/list.json": {
+      "source": "schemas/cli/list.json",
+      "sha256": "d1420a35252d8ec631cdbcaaab079265b6a6464aefc0e18f6f4c36ffbcb3a1a5"
+    },
+    "cli/show.json": {
+      "source": "schemas/cli/show.json",
+      "sha256": "d195b033b901a89d0d4962d4e77daf1b6940b1c8e4eaf03ecf417899156c9879"
+    },
+    "defs.json": {
+      "source": "schemas/defs.json",
+      "sha256": "32036d8e86e19496b8357ea81453e7803dc008f9dbedeb48dc376396317295bd"
+    },
+    "golden/label_add.json": {
+      "source": "tests/golden/label_add.json",
+      "sha256": "1732c009892c8b63e4443385d6db2dbe86a48d108d813c8fc137e3043cb084cd"
+    },
+    "golden/list.json": {
+      "source": "tests/golden/list.json",
+      "sha256": "f280de8b103962145179f334ffe71fd167163ecf74df2571f95f2ceb4bbfd824"
+    },
+    "golden/show.json": {
+      "source": "tests/golden/show.json",
+      "sha256": "0d5601dccb61df007734a1f399aebac096fb14d2e43a3793a9bc473b43513cb4"
+    }
+  }
+}

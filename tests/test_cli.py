@@ -15,10 +15,11 @@ from typing import Any
 
 import pytest
 
-from review_watch import __version__, cli
+from review_watch import __version__, cli, cron, gateway
 from review_watch.command import CommandResult, Context
 from review_watch.errors import CliError
 from review_watch.render import Output, use_color
+from tests.fakecrontab import FakeCrontab
 from tests.schema_helpers import assert_valid
 
 COMMANDS = [
@@ -37,6 +38,9 @@ COMMANDS = [
     "prune",
     "browse",
 ]
+
+# Commands whose handler is still the stub (an implemented command is tested in its own file).
+STUBBED = [name for name in COMMANDS if name != "cron"]
 
 # One valid invocation per command (a flag from every row of the interface table).
 VALID = {
@@ -141,7 +145,7 @@ def test_command_table_matches_the_interface() -> None:
     assert set(cli.HANDLERS) == set(COMMANDS)
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize("name", STUBBED)
 def test_stub_exits_2_with_a_not_implemented_envelope(run: Run, name: str) -> None:
     code, out, err = run(*VALID[name], "--json")
     assert (code, err) == (2, "")
@@ -151,14 +155,14 @@ def test_stub_exits_2_with_a_not_implemented_envelope(run: Run, name: str) -> No
     assert body["details"]["not_implemented"] is True
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize("name", STUBBED)
 def test_stub_in_human_mode_prints_one_line_on_stderr_only(run: Run, name: str) -> None:
     code, out, err = run(*VALID[name])
     assert code == 2 and out == ""
     assert err.count("\n") == 1 and "not implemented" in err
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize("name", STUBBED)
 def test_global_flags_are_taken_by_every_command(run: Run, name: str) -> None:
     code, _, _ = run(
         *VALID[name], "--verbose", "--actor", "human:me", "--decision-id", "d1", "--json"
@@ -166,6 +170,15 @@ def test_global_flags_are_taken_by_every_command(run: Run, name: str) -> None:
     assert code == 2  # not_implemented, not a parse error
     code, out, _ = run(*VALID[name], "--quiet", "--json")
     assert envelope(out).get("details", {}).get("not_implemented") is True
+
+
+def test_global_flags_are_taken_by_cron(run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cron, "find_executable", lambda: "/opt/rw/bin/review-watch")
+    with gateway.use_backend(FakeCrontab("")):  # never the real crontab
+        code, _, _ = run(
+            *VALID["cron"], "--verbose", "--actor", "human:me", "--decision-id", "d1", "--json"
+        )
+    assert code == 0
 
 
 def test_global_flags_also_work_before_the_command(run: Run) -> None:

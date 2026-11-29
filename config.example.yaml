@@ -44,7 +44,7 @@ tiers:
   lines: [50, 300]   # changed lines: above the first is tier 1, above the second tier 2
   files: [3, 15]     # changed files: same
   sensitive_globs: []   # paths that make a round at least tier 2; per-repo values add
-  trusted_authors: []   # logins (case-insensitive): tier rule where author_association is null (GitLab); on either host they also let the author start a round; global only; a login can be re-registered after an account is released, so prune this list
+  trusted_authors: []   # logins (case-insensitive): tier rule where author_association is null (GitLab); on either host they also let the author start a round; global only; a login can be re-registered after an account is released, so prune this list or use auto_approve.trusted_author_ids (account ids, identity-safe)
   allow_forks: true     # false makes a fork PR tier 3; a per-repo value may only be false
 
 # Paths that make a round tier 3 and block any automatic action. A pattern without a

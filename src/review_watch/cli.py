@@ -37,6 +37,7 @@ from typing import Any, Final, NoReturn
 from . import __version__
 from .command import CommandResult, Context, Handler
 from .config import load_config
+from .cron import cron_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .render import PROG, Output
 from .sanitize import is_valid_id
@@ -418,13 +419,13 @@ def not_implemented(ctx: Context) -> CommandResult:
 
 
 HANDLERS: dict[str, Handler] = {name: not_implemented for name in COMMANDS}
+HANDLERS["cron"] = cron_command
 # Registration: one line per command, added by the issue that owns it (import above, line here).
 #   HANDLERS["poll"] = poll_command        # TODO(#28) the poll cycle; #16 for --no-start
 #   HANDLERS["list"] = list_command        # TODO(#16)
 #   HANDLERS["show"] = show_command        # TODO(#16)
 #   HANDLERS["status"] = status_command    # TODO(#16)
 #   HANDLERS["logs"] = logs_command        # TODO(#28)
-#   HANDLERS["cron"] = cron_command        # TODO(#27)
 #   HANDLERS["edit"] = edit_command        # TODO(#30)
 #   HANDLERS["accept"] = accept_command    # TODO(#31)
 #   HANDLERS["reject"] = reject_command    # TODO(#32)

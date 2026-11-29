@@ -23,7 +23,9 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `sanitize`, `log`, `audit` | 0 | the one sanitizer, `log.jsonl`, `audit.jsonl` |
 | `errors`, `command`, `render` | 0 | exit codes and the error envelope, the handler contract (`Context`, `CommandResult`), the one place that prints (sanitized, EPIPE-safe, NO_COLOR) |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
-| `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
+| `discover` | 1 | host listing, snapshots, scope, identity, item matching |
+| `snapshots` | 1 | snapshot selection, the per-host budget, the deadline and the snapshot calls (on `discover`) |
+| `skiprules` | 1 | the skip rules: plain facts in, one decision out (`skip`, `open` or `undecided`), including `author_external` (reads `snapshots`; item creation and transitions belong to #15) |
 | `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
 | `tiers` | 2 | deterministic tiers and the tier facts (paths via `pathmatch`) |
 | `hardrules` | 2 | the hard rules and their rule codes: pure facts in, failing codes out (builds on `tiers`; fact binding, which reads forgectl and feeds it, belongs to the run flow, #33, and the automatic post and approve flow to #34) |
@@ -90,5 +92,5 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 
 - **0.x:** stages 0 to 6 in order; each stage ships as `feat` PRs behind `make verify`. 0.1 is the first release with stage 3 (discovery, reviews, hooks and cron, drafts read through `show --draft`), 0.2 adds stage 4 (accept), 0.3 stage 5 (automatic actions), 0.4 stage 6.
 - **1.0** requires: the `live` suite green on GitHub and GitLab with real review-run runs, a real escalation resumed, a held job resolved, a `pre-run` veto and escalation exercised, the gate flow exercised in shadow for a week on the author's machine, and the macOS checklist done by hand, plus the sibling interfaces (forgectl, review-run, pr-comment) being at least at their own stable versions.
-- **1.x (additive):** an early-poll trigger from a wired pr-watch hook (documented recipe becomes a command), team-level request discovery if forgectl gains a listing, approving an already posted draft through review-watch (a human runs `pr-comment approve` until then), a revert detector filing `gatectl outcome --signal revert`, a dollar spend cap once review-run reports `cost_usd` (0.x has the daily round limit), per-author rules, notification templates, a `doctor`-style readiness command, and the 1.x tracking issues in the issue list.
+- **1.x (additive):** an early-poll trigger from a wired pr-watch hook (documented recipe becomes a command), team-level request discovery if forgectl gains a listing, approving an already posted draft through review-watch (a human runs `pr-comment approve` until then), a revert detector filing `gatectl outcome --signal revert`, a dollar spend cap once review-run reports `cost_usd` (0.x has the daily round limit), per-author rules (designed in `design.md` D-23 and Per-author rules, with its implementation breakdown; #46), notification templates, a `doctor`-style readiness command, and the 1.x tracking issues in the issue list.
 - **2.0:** nothing planned; interactive review mode and a learned risk score are not designed.
