@@ -6,6 +6,7 @@ order independence, totality and monotonicity (adding a skip signal never un-ski
 from __future__ import annotations
 
 import dataclasses
+import json
 import random
 import re
 from pathlib import Path
@@ -304,8 +305,8 @@ def test_trusted_login_needs_the_exact_raw_login(login: object) -> None:
     skipped(decide(facts(author_login=login, author_association="NONE"), c), "author_external")
 
 
-@pytest.mark.parametrize("aid", [None, MISSING, "", 5])
-def test_unknown_author_id_is_external_even_for_a_trusted_login_or_association(
+@pytest.mark.parametrize("aid", [None])
+def test_null_author_id_is_external_even_for_a_trusted_login_or_association(
     aid: object,
 ) -> None:
     c = cfg(trusted_authors=["alice"], trusted_author_ids=[f"{GH}:1001"])
@@ -323,7 +324,7 @@ def test_trusted_entries_do_not_lift_other_skips() -> None:
 def test_review_mode_removes_only_the_external_rule() -> None:
     c = cfg(external_authors="review")
     assert decide(facts(author_association="NONE"), c).outcome == "open"
-    assert decide(facts(author_association=MISSING, author_id=None), c).outcome == "open"
+    assert decide(facts(author_association=MISSING), c).outcome == "open"
     skipped(decide(facts(author_association="NONE", draft=True), c), "draft")
     skipped(decide(facts(author_is_bot=None), c), "bot_unknown")
     skipped(decide(facts(author_is_me=True), c), "own_pr")
@@ -414,9 +415,14 @@ def test_gitlab_outstanding_is_not_reviewed_even_if_a_comment_exists() -> None:
     assert decide(f, cfg()).outcome == "open"
 
 
-def test_no_request_entry_means_no_already_reviewed() -> None:
-    assert decide(facts(request=None, i_reviewed=True), cfg()).outcome == "open"
-    assert decide(gitlab(head_is_fork=False, request=None), cfg()).outcome == "open"
+def test_no_request_entry_for_an_item_with_no_round_is_undecided() -> None:
+    # the listing showed a request the snapshot does not show: read again next cycle
+    for f in (facts(request=None, i_reviewed=True), gitlab(head_is_fork=False, request=None)):
+        d = decide(f, cfg())
+        assert (d.outcome, d.why) == ("undecided", "request_not_in_snapshot")
+    # with a round the request entry is not read at all
+    assert decide(facts(request=None, has_round=True), cfg()).outcome == "open"
+    assert decide(gitlab(head_is_fork=False, request=None, has_round=True), cfg()).outcome == "open"
 
 
 def test_an_item_with_a_round_is_never_already_reviewed() -> None:
@@ -441,7 +447,7 @@ def test_unknown_review_facts_do_not_matter_when_a_round_exists_or_the_pr_is_wit
     assert (
         decide(facts(request=MISSING, i_reviewed=MISSING, has_round=True), cfg()).outcome == "open"
     )
-    assert decide(facts(request=None, i_reviewed=MISSING), cfg()).outcome == "open"
+    assert decide(facts(request=None, i_reviewed=MISSING, has_round=True), cfg()).outcome == "open"
     # an earlier rule still decides
     skipped(decide(facts(draft=True, request=MISSING), cfg()), "draft")
 
@@ -893,7 +899,9 @@ def test_builder_own_pr_compares_account_ids_never_logins() -> None:
     other = identity(host="ghe.example.test", account_id="9000")
     f = build(taken(mine, candidate(author_id="9000")), other)
     assert f.author_is_me is MISSING
-    assert decide(f, cfg()).outcome == "undecided"
+    # the later non-permanent rule still decides (the backend is unreadable too); never open
+    skipped(decide(f, cfg()), "author_external")
+    assert decide(f, cfg(external_authors="review")).why == "identity_unknown"
 
 
 def test_builder_null_author_id_is_not_own_and_is_external() -> None:
@@ -1057,7 +1065,7 @@ def test_builder_never_mutates_the_document() -> None:
     assert d == before
 
 
-def test_the_spec_example_a_contributor_fork_pr_is_skipped_and_stays_so() -> None:
+def test_the_spec_example_a_contributor_fork_pr_is_skipped_not_permanently() -> None:
     d = doc(author_association="CONTRIBUTOR", head={"is_fork": True, "sha": SHA})
     r = decide(build(taken(d)), cfg())
     skipped(r, "author_external")
@@ -1067,3 +1075,232 @@ def test_the_spec_example_a_contributor_fork_pr_is_skipped_and_stays_so() -> Non
 
 def test_login_pattern_for_trusted_login_matches_config_grammar() -> None:
     assert re.fullmatch(cfgmod._LOGIN, "a.b_c@d-1")
+
+
+# --- round 1 review fixes ----------------------------------------------------------------------
+
+
+def test_the_skip_reason_schema_enum_equals_the_rule_order() -> None:
+    defs = json.loads((ROOT / "schemas" / "defs.json").read_text())
+    assert defs["$defs"]["skip_reason"]["enum"] == list(skiprules.RULE_ORDER)
+
+
+def test_every_undecided_why_is_documented_in_the_interface() -> None:
+    text = (ROOT / "docs" / "interface.md").read_text()
+    for why in skiprules.UNDECIDED_WHY:
+        assert f"`{why}`" in text, why
+
+
+def test_a_request_missing_from_the_snapshot_is_undecided_through_the_builder() -> None:
+    f = build(taken(), instance="i3")
+    assert f.request is None
+    d = decide(f, cfg())
+    assert (d.outcome, d.why) == ("undecided", "request_not_in_snapshot")
+    assert decide(build(taken(), instance="i3", has_round=True), cfg()).outcome == "open"
+
+
+def test_a_listed_request_with_incomplete_reviews_is_outstanding_and_open() -> None:
+    f = facts(incomplete=("reviews",), complete=False, request=MyRequest("outstanding", "t"))
+    assert decide(f, cfg()).outcome == "open"
+
+
+def _entry(kind: object, rid: object, inst: str = "i1") -> Any:
+    return {
+        "reviewer": {"login": "x", "id": rid, "kind": kind},
+        "state": "outstanding",
+        "code_owner": None,
+        "instance": inst,
+        "requested_at": "2026-10-02T08:00:00Z",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"reviewer": {"login": "x", "id": "9000"}, "instance": "i1"},  # no kind
+        _entry(5, "9000"),  # kind not a str
+        _entry("user", 9000),  # reviewer id not a str
+        "junk",
+    ],
+)
+def test_an_unreadable_request_entry_makes_the_request_unreadable(bad: object) -> None:
+    d = doc(review_requests=[bad, _entry("user", "9000")])
+    f = build(taken(d))
+    assert f.request is MISSING
+    assert decide(f, cfg()).why == "already_reviewed_unknown"
+
+
+def test_team_entries_and_null_ids_are_skipped_not_unreadable() -> None:
+    d = doc(review_requests=[_entry("team", "t1"), _entry("user", None), _entry("user", "9000")])
+    assert build(taken(d)).request == MyRequest("outstanding", "2026-10-02T08:00:00Z")
+
+
+def test_null_author_id_in_review_mode_is_undecided_in_skip_mode_external() -> None:
+    f = facts(author_id=None, author_login=None)
+    skipped(decide(f, cfg()), "author_external")
+    d = decide(f, cfg(external_authors="review"))
+    assert (d.outcome, d.why) == ("undecided", "identity_unknown")
+    # a known own PR is still decided
+    skipped(
+        decide(dataclasses.replace(f, author_is_me=True), cfg(external_authors="review")), "own_pr"
+    )
+
+
+def test_builder_null_author_id_in_review_mode_is_undecided() -> None:
+    d = doc(author={"id": None, "login": None, "is_bot": False})
+    f = build(taken(d, candidate(author_id=None, author_login=None)))
+    assert f.author_is_me is False
+    got = decide(f, cfg(external_authors="review"))
+    assert (got.outcome, got.why) == ("undecided", "identity_unknown")
+    skipped(decide(f, cfg()), "author_external")
+
+
+@pytest.mark.parametrize("v", [MISSING, "", 5, b"1"])
+def test_an_unreadable_author_id_is_undecided_in_both_modes(v: object) -> None:
+    for mode in ("skip", "review"):
+        d = decide(facts(author_id=v), cfg(external_authors=mode))
+        assert (d.outcome, d.why) == ("undecided", "identity_unknown")
+
+
+def test_an_incomplete_snapshot_keeps_the_non_permanent_skips() -> None:
+    inc: dict[str, Any] = {"complete": False, "incomplete": ("ci",)}
+    skipped(
+        decide(facts(author_is_bot=True, author_association="NONE", **inc), cfg()),
+        "author_external",
+    )
+    skipped(
+        decide(facts(author_is_bot=None, author_association="NONE", **inc), cfg()),
+        "author_external",
+    )
+    skipped(
+        decide(facts(author_is_me=True, author_association="NONE", **inc), cfg()), "author_external"
+    )
+    g = gitlab(head_is_fork=False, request=MyRequest("reviewed", None), author_is_bot=True, **inc)
+    skipped(decide(g, cfg()), "already_reviewed")
+    # unknown own identity does not hide a later skip either
+    skipped(decide(facts(author_is_me=None, author_association="NONE"), cfg()), "author_external")
+    # nothing later applies: undecided, with the permanent signal's cause first
+    d = decide(facts(author_is_bot=True, **inc), cfg())
+    assert (d.outcome, d.why) == ("undecided", "incomplete_snapshot")
+    d = decide(facts(author_is_me=None), cfg())
+    assert (d.outcome, d.why) == ("undecided", "identity_unknown")
+    # a complete snapshot still decides the permanent skip first
+    skipped(decide(facts(author_is_bot=True, author_association="NONE"), cfg()), "bot_author")
+
+
+def test_adding_a_skip_signal_never_moves_a_skip_to_undecided_or_open() -> None:
+    rng = random.Random(21)
+    signals: list[Any] = [
+        lambda f: dataclasses.replace(f, draft=True),
+        lambda f: dataclasses.replace(f, author_is_bot=True),
+        lambda f: dataclasses.replace(f, author_is_bot=None),
+        lambda f: dataclasses.replace(f, author_is_me=True),
+        lambda f: dataclasses.replace(f, author_association="NONE"),
+        lambda f: dataclasses.replace(f, author_association=MISSING),
+        lambda f: dataclasses.replace(f, head_is_fork=True),
+        lambda f: dataclasses.replace(f, author_id=None),
+    ]
+    n = 0
+    for _ in range(3000):
+        f, c = _random_facts(rng), _random_cfg(rng)
+        if decide(f, c).outcome != "skip":
+            continue
+        for w in signals:
+            n += 1
+            assert decide(w(f), c).outcome == "skip", (f, w(f), c)
+    assert n > 500
+
+
+class _Spoof(str):
+    """Equal to every str and hashed like its value: ``isinstance`` and set membership accept it."""
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, str)
+
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"author_association": _Spoof("OWNER"), "author_login": "mallory"},
+        {"backend": _Spoof("github"), "author_association": "NONE"},
+        {"host": _Spoof(GH), "author_association": "NONE"},
+        {"author_login": _Spoof("alice"), "author_association": "NONE"},
+    ],
+)
+def test_str_subclasses_never_confer_trust(over: dict[str, Any]) -> None:
+    c = cfg(trusted_authors=["alice"], trusted_author_ids=[f"{GH}:1001"])
+    base = {"author_login": "mallory", "author_id": "7", "author_association": "NONE"}
+    d = decide(facts(**{**base, **over}), c)
+    assert d.outcome != "open", over
+
+
+def test_str_subclasses_in_other_fields_are_unreadable() -> None:
+    d = decide(facts(author_id=_Spoof("1001")), cfg())
+    assert (d.outcome, d.why) == ("undecided", "identity_unknown")
+    g = gitlab(head_is_fork=False, request=MyRequest(_Spoof("reviewed"), None))
+    assert decide(g, cfg()).why == "already_reviewed_unknown"
+    f = facts(request=MyRequest("outstanding", _Spoof("2026-10-02T08:00:00Z")))
+    assert decide(f, cfg()).why == "already_reviewed_unknown"
+    assert (
+        decide(facts(request=MyRequest("outstanding", None), i_reviewed=_Spoof("x")), cfg()).why
+        == "already_reviewed_unknown"
+    )
+
+
+@pytest.mark.parametrize("listing", [None, 5, "", "2002", _Spoof("1001")])
+def test_a_listing_author_id_that_is_not_the_snapshots_is_unknown(listing: object) -> None:
+    f = build(taken(doc(), candidate(author_id=listing)))  # type: ignore[arg-type]
+    assert f.author_id is MISSING
+    assert f.author_is_me is MISSING
+    assert decide(f, cfg()).why == "identity_unknown"
+
+
+def test_a_snapshot_author_id_of_null_with_a_listing_str_or_junk_is_unknown() -> None:
+    d = doc(author={"id": None, "login": None, "is_bot": False})
+    for listing in ("1001", 5):
+        f = build(taken(d, candidate(author_id=listing)))  # type: ignore[arg-type]
+        assert f.author_id is MISSING
+
+
+@pytest.mark.parametrize("v", [["skip"], [], {}, 5, None, b"skip", _Spoof("skip")])
+def test_config_mode_of_any_other_type_is_a_value_error(v: object) -> None:
+    with pytest.raises(ValueError):
+        SkipConfig(v, frozenset(), frozenset())  # type: ignore[arg-type]
+
+
+def _known_skipped(last: float | None, *, needs: bool = False) -> snapshots.KnownPr:
+    item = snapshots.KnownItem(
+        state="skipped", skip_reason="author_external", needs_snapshot=needs, last_snapshot_at=last
+    )
+    return snapshots.KnownPr(
+        items=(item,), listed_head=SHA, listed_draft=False, listed_updated_at=NOW_UPDATED
+    )
+
+
+def _select(cand: discover.Candidate, known: snapshots.KnownPr) -> snapshots.Selection:
+    return snapshots.select(
+        GH, [cand], {cand.pr_id: known}, budget=5, recheck_interval=3600.0, now=1_000_000.0
+    )
+
+
+def test_a_stored_author_external_item_is_not_selected_while_the_listing_is_unchanged() -> None:
+    d = doc(author_association="CONTRIBUTOR", head={"is_fork": True, "sha": SHA})
+    r = decide(build(taken(d)), cfg())
+    skipped(r, "author_external")
+    known = _known_skipped(1_000_000.0 - 7200)  # older than the hourly recheck
+    assert known.items[0].skip_reason == r.reason
+    sel = _select(candidate(), known)
+    assert sel.selected == () and [p.candidate.pr for p in sel.not_due] == [candidate().pr]
+
+
+def test_a_stored_author_external_item_is_selected_on_a_listing_or_rule_change() -> None:
+    old = 1_000_000.0 - 7200
+    sel = _select(candidate(head_sha="b" * 40), _known_skipped(old))
+    assert [p.klass for p in sel.selected] == ["changed"]
+    sel = _select(candidate(updated_at="2026-10-02T11:00:00Z"), _known_skipped(old))
+    assert [p.klass for p in sel.selected] == ["changed"]
+    sel = _select(candidate(), _known_skipped(old, needs=True))
+    assert [p.klass for p in sel.selected] == ["changed"]

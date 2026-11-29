@@ -23,7 +23,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `sanitize`, `log`, `audit` | 0 | the one sanitizer, `log.jsonl`, `audit.jsonl` |
 | `errors`, `command`, `render` | 0 | exit codes and the error envelope, the handler contract (`Context`, `CommandResult`), the one place that prints (sanitized, EPIPE-safe, NO_COLOR) |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
-| `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
+| `discover` | 1 | host listing, snapshots, scope, identity, item matching |
 | `snapshots` | 1 | snapshot selection, the per-host budget, the deadline and the snapshot calls (on `discover`) |
 | `skiprules` | 1 | the skip rules: plain facts in, one decision out (`skip`, `open` or `undecided`), including `author_external` (reads `snapshots`; item creation and transitions belong to #15) |
 | `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
