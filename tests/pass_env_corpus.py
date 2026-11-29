@@ -16,6 +16,12 @@ REFUSED: list[str] = [
     "LOCPATH", "bash_env", "Env", "ifs", "node_options", "git_ssh_command", "git_dir",
     "HOME", "PATH", "LANG", "LC_ALL", "TZ", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR", "path", "Home", "xdg_runtime_dir",
+    "NODE_PATH", "GLIBC_TUNABLES", "PERL5DB", "PERLLIB", "RUBYGEMS_GEMDEPS", "CLASSPATH",
+    "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "BASH_XTRACEFD", "GIT_EXTERNAL_DIFF", "GIT_PAGER",
+    "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TEMPLATE_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "SSLKEYLOGFILE", "OPENSSL_", "OPENSSL_CONF", "DOTNET_STARTUP_HOOKS", "GIT_TRACE",
+    "GIT_TRACE_X", "node_path", "openssl_conf", "git_pager",
 ]  # fmt: skip
 
 # Valid names that must stay allowed (near misses of the refused ones included).
@@ -24,7 +30,8 @@ ALLOWED: list[str] = [
     "GITCONFIG", "GIT_CONFI", "GIT_CONF", "XGIT_CONFIG", "LD", "LDX", "XLD_PRELOAD", "DYLD",
     "PYTHO", "PY_THON", "XPYTHON", "BASH_FUNC", "BASH_FUN_x", "MALLOC", "MALLO_C", "BASH_ENVX",
     "ENVIRON", "ENV2", "XENV", "IFS2", "PS1", "PS40", "SHELLOPT", "GIT_SSH2", "GIT_DIRX",
-    "GIT_WORK", "LC_ALL2", "LC_CTYPE", "HOME2", "PATHX", "TZ_X", "a" * 128,
+    "GIT_WORK", "NODE_PATHS", "CLASSPATHS", "GIT_PAGERS", "DOTNET", "OPENSSL", "SSLKEYLOGFILEX",
+    "GIT_TRAC", "LC_ALL2", "LC_CTYPE", "HOME2", "PATHX", "TZ_X", "a" * 128,
 ]  # fmt: skip
 
 # Not valid names at all (both sides reject: format, not the blocklist).

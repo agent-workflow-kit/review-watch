@@ -90,7 +90,7 @@ No third-party behavior is wrapped directly: git-host behavior is forgectl's, an
 | `audit`, `log` | `audit.jsonl` and `log.jsonl` writers |
 | `sanitize` | the one output sanitizer |
 | `tui` | the optional Textual browser |
-| `gateway` | every subprocess call (forgectl, review-run, pr-comment, gatectl, jobsctl, the editor, crontab) with its fixed timeout, so tests can substitute fakes |
+| `gateway` | every subprocess call (forgectl, review-run, pr-comment, gatectl, jobsctl, the editor, crontab) with its fixed timeout, so tests can substitute fakes; it also owns the `jobs.pass_env` name rule (`pass_env_refusal`) that `config` imports |
 
 ## Data model
 

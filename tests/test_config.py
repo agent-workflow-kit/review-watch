@@ -1449,3 +1449,11 @@ def test_pass_env_empty_list_loads(tmp_path: Path) -> None:
 def test_pass_env_case_variants_of_one_name_are_distinct_allowed_names(tmp_path: Path) -> None:
     c = load_text(tmp_path, body("jobs: {pass_env: [My_Tok, MY_TOK]}\n"))
     assert c.settings.jobs.pass_env == ["My_Tok", "MY_TOK"]
+
+
+@pytest.mark.parametrize("name", ["A" * 100_000, "A\x1b]52;c;ZZZZ\x07", "LD_" + "A" * 100, "A\nB"])
+def test_pass_env_config_error_never_echoes_the_raw_name(tmp_path: Path, name: str) -> None:
+    e = fails(tmp_path, body(f"jobs: {{pass_env: [{json.dumps(name)}]}}\n"))
+    text = str(e) + " ".join(str(p) for p in e.problems)
+    assert name not in text
+    assert len(text) < 2000
