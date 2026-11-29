@@ -87,9 +87,14 @@ def field_names(fragment: str) -> list[str]:
 
 
 def brace_fields(fragment: str) -> list[str]:
-    """Field names of a `{a, b?, c:[{...}]}` shape: depth-0 items, `?` and `:...` dropped."""
+    """Fields of a `{a, b?, c:[{...}]}` shape: the depth-0 items with `:...` dropped. A trailing
+    `?` (an optional field) is kept; `plain` drops it."""
     inner = fragment.strip().removeprefix("{").removesuffix("}")
-    return [re.split(r"[:?]", item, maxsplit=1)[0].strip() for item in top_level_items(inner)]
+    return [re.split(r":", item, maxsplit=1)[0].strip() for item in top_level_items(inner)]
+
+
+def plain(names: list[str]) -> list[str]:
+    return [n.removesuffix("?") for n in names]
 
 
 def table_first_column(text: str) -> list[str]:
@@ -145,7 +150,7 @@ def follow(schemas: Schemas, file: str, pointer: str = "") -> Any:
 def schema_names_of(node: Any) -> list[str]:
     """Enum values (null left out), `properties` keys, or a `const` of a schema node."""
     if "enum" in node:
-        return [v for v in node["enum"] if v is not None]
+        return [str(v).lower() if isinstance(v, bool) else v for v in node["enum"] if v is not None]
     if "properties" in node:
         return list(node["properties"])
     if "const" in node:
@@ -160,11 +165,11 @@ def mutate_add(node: Any) -> None:
         node["properties"]["zz_mut"] = {"type": "string"}
 
 
-def mutate_drop(node: Any) -> None:
+def mutate_drop(node: Any, keep: tuple[str, ...] = ()) -> None:
     if "enum" in node:
         node["enum"].pop(0)
     else:
-        del node["properties"][next(iter(node["properties"]))]
+        del node["properties"][next(n for n in node["properties"] if n not in keep)]
 
 
 # --- the checks -------------------------------------------------------------------------
@@ -178,9 +183,30 @@ class Check:
     file: str  # the schema file
     pointer: str  # where the schema lists them (enum or properties)
     extra_schema_names: tuple[str, ...] = ()  # schema names the prose does not list, on purpose
+    # for a list that is not one enum or one properties map: read and mutate it by function
+    schema_fn: Callable[[Schemas], list[str]] | None = None
+    add_fn: Callable[[Schemas], None] | None = None
+    drop_fn: Callable[[Schemas], None] | None = None
+
+    def node(self, schemas: Schemas) -> Any:
+        return follow(schemas, self.file, self.pointer)
 
     def schema(self, schemas: Schemas) -> list[str]:
-        return schema_names_of(follow(schemas, self.file, self.pointer))
+        if self.schema_fn:
+            return self.schema_fn(schemas)
+        return [n for n in schema_names_of(self.node(schemas)) if n not in self.extra_schema_names]
+
+    def add(self, schemas: Schemas) -> None:
+        if self.add_fn:
+            self.add_fn(schemas)
+        else:
+            mutate_add(self.node(schemas))
+
+    def drop(self, schemas: Schemas) -> None:
+        if self.drop_fn:
+            self.drop_fn(schemas)
+        else:
+            mutate_drop(self.node(schemas), self.extra_schema_names)
 
 
 def _rule_rows(where: str) -> Callable[[str], list[str]]:
@@ -204,11 +230,68 @@ def _tier_table(text: str) -> list[str]:
 
 
 def _log_events(text: str) -> list[str]:
-    return codes(first(r"`log\.jsonl`\*\*[^\n]*?events (.*?)\. No text", text))
+    """The events the `log.jsonl` sentence lists (its parentheses hold reasons, not events)."""
+    return codes(strip_parens(first(r"`log\.jsonl`\*\*[^\n]*?events (.*?)\. No text", text)))
+
+
+def _log_pointer(event: str, field: str) -> str:
+    """Where log.json lists `field` of `event` (the position in `oneOf` is read, not typed)."""
+    members = load_schema("log")["oneOf"]
+    index = next(i for i, o in enumerate(members) if o["properties"]["event"]["const"] == event)
+    return f"/oneOf/{index}/properties/{field}"
+
+
+def _log_event_names(schemas: Schemas) -> list[str]:
+    return [o["properties"]["event"]["const"] for o in schemas["log"]["oneOf"]]
+
+
+def _log_event_add(schemas: Schemas) -> None:
+    schemas["log"]["oneOf"].append({"properties": {"event": {"const": "zz_mut"}}})
+
+
+def _log_event_drop(schemas: Schemas) -> None:
+    schemas["log"]["oneOf"].pop(0)
+
+
+def _table_column(index: int) -> Callable[[str], list[str]]:
+    """The distinct backticked codes of one column of the (only) table of a section."""
+
+    def extract(text: str) -> list[str]:
+        found = [c for row in table_rows(text) if len(row) > index for c in codes(row[index])]
+        return list(dict.fromkeys(found))
+
+    return extract
+
+
+def _config_row(text: str, key: str) -> list[str]:
+    return next(r for r in table_rows(text) if r[0] == f"`{key}`")
 
 
 def _hook_names(text: str) -> list[str]:
     return re.findall(r"^- \*\*`([a-z-]+)`\*\*", text, re.M)
+
+
+WHOLE = "# review-watch: interface"  # the section that is the whole document
+
+
+def _last_poll_text(text: str) -> tuple[str, str]:
+    """`status` prose: the last poll's own fields, then `per host` the fields of each host."""
+    inner = first(r"the last poll \((.*?)\); out-of-scope", text)
+    before, _, after = inner.partition("per host")
+    return before, after
+
+
+def _last_poll_fields(text: str) -> list[str]:
+    return codes(_last_poll_text(text)[0])  # `hosts` itself is implied by `per host`
+
+
+def _last_poll_host_fields(text: str) -> list[str]:
+    after = _last_poll_text(text)[1]
+    # `error` and the failure count are named in words (the prose backticks the other two)
+    words = [
+        n for n, w in (("error", "error"), ("consecutive_failures", "failure count")) if w in after
+    ]
+    return codes(after) + words
 
 
 CHECKS: list[Check] = [
@@ -332,11 +415,11 @@ CHECKS: list[Check] = [
     ),
     Check(
         "revision kind",
-        "### Result objects",
-        lambda t: [],
+        "## Review drafts",
+        lambda t: codes(strip_parens(first(r"`kind` is (.*?); `author`", t))),
         "defs",
         "/$defs/revision/properties/kind",
-    ),  # see test below
+    ),
     # --- error envelope and exit codes
     Check(
         "error code",
@@ -588,26 +671,166 @@ CHECKS: list[Check] = [
         "audit",
         "/properties/inputs",
     ),
+    # --- closed lists the prose spells out (each fails when only one side changes)
     Check(
-        "audit result lower fields",
+        "log events",
         "## Audit and log",
-        lambda t: ["lower_code", "lower_reason"] if "`lower_code` and `lower_reason`" in t else [],
-        "audit",
-        "/properties/result/oneOf/0/properties/lower",
+        _log_events,
+        "log",
+        "",
+        schema_fn=_log_event_names,
+        add_fn=_log_event_add,
+        drop_fn=_log_event_drop,
+    ),
+    Check(
+        "log round_not_created reasons",
+        "## Audit and log",
+        lambda t: codes(first(r"`round_not_created` \(reasons (.*?)\)", t)),
+        "log",
+        _log_pointer("round_not_created", "reason"),
+    ),
+    Check(
+        "failure_reason",
+        "### Run outcomes",
+        lambda t: codes(first(r"The `failure\.reason` set is (.*?)\. The failure object", t)),
+        "defs",
+        "/$defs/failure_reason",
+    ),
+    Check(
+        "gate state",
+        "## Automatic actions",
+        lambda t: codes(first(r"`state` is (.*?) \(what the call reported\)", t)),
+        "defs",
+        "/$defs/gate/properties/state",
+    ),
+    Check(
+        "retry",
+        "### Post intent and recovery",
+        lambda t: list(dict.fromkeys(re.findall(r"retry(?:: |` is `)([a-z_]+)", t))),
+        "defs",
+        "/$defs/post_error/properties/retry",
+    ),
+    Check(
+        "escalation_kind",
+        WHOLE,
+        lambda t: list(dict.fromkeys(re.findall(r"escalation_kind: ([a-z_]+)", t))),
+        "defs",
+        "/$defs/round/properties/escalation_kind/oneOf/0",
+    ),
+    Check(
+        "prune result",
+        "### `prune`",
+        lambda t: codes(first(r"`result` one of ([^.]*)\.", t)),
+        "cli/prune",
+        "/properties/results/items/properties/result",
+    ),
+    Check(
+        "browse intent",
+        "## TUI",
+        lambda t: codes(strip_parens(first(r"`intent` is (.*?)\. `target`", t))),
+        "cli/browse-result",
+        "/properties/intent",
+    ),
+    Check(
+        "gate decision",
+        "### Gate outcomes",
+        _table_column(2),
+        "defs",
+        "/$defs/gate_decision",
+    ),
+    Check(
+        "gate outcome",
+        "### Gate outcomes",
+        _table_column(3),
+        "defs",
+        "/$defs/outcome",
+    ),
+    Check(
+        "post-attention details.code",
+        WHOLE,
+        lambda t: (
+            codes(first(r"launch blocked: (.*?) \(the created job", t))
+            + codes(first(r"`details\.code` set to the warning \(([^)]*)\)", t))
+        ),
+        "hooks/post-attention",
+        "/properties/details/properties/code/oneOf/0",
+    ),
+    Check(
+        "start.external_authors",
+        "## Config",
+        lambda t: codes(_config_row(t, "start.external_authors")[2].split(";")[0]),
+        "config",
+        "/properties/start/properties/external_authors",
+    ),
+    Check(
+        "jobs.use_jobsctl",
+        "## Config",
+        lambda t: codes(_config_row(t, "jobs.use_jobsctl")[2]),
+        "config",
+        "/properties/jobs/properties/use_jobsctl",
+    ),
+    # --- object field lists (and which of them are required, see `required_problem`)
+    Check(
+        "post_intent fields",
+        "### Post intent and recovery",
+        lambda t: brace_fields(first(r"`post_intent`: `(\{.*?\})`", t)),
+        "defs",
+        "/$defs/post_intent",
+    ),
+    Check(
+        "gate record fields",
+        "## Automatic actions",
+        lambda t: brace_fields(first(r"Gate records store `(\{.*?\})`", t)),
+        "defs",
+        "/$defs/gate",
+    ),
+    Check(
+        "status waiting keys",
+        "### `status`",
+        lambda t: codes(first(r"rounds waiting \(([^)]*)\)", t)),
+        "cli/status",
+        "/properties/waiting",
+    ),
+    Check(
+        "status last_poll fields",
+        "### `status`",
+        _last_poll_fields,
+        "cli/status",
+        "/properties/last_poll/oneOf/0",
+        extra_schema_names=("hosts",),  # implied by `per host`
+    ),
+    Check(
+        "status last_poll host fields",
+        "### `status`",
+        _last_poll_host_fields,
+        "cli/status",
+        "/properties/last_poll/oneOf/0/properties/hosts/items",
+        extra_schema_names=("host",),  # the key of each entry, implied by `per host`
+    ),
+    Check(
+        "hooks.<name> entry fields",
+        "## Config",
+        lambda t: brace_fields(first(r"lists of `(\{.*?\})`", t)),
+        "config",
+        "/properties/hooks/properties/pre-round/items",
+    ),
+    Check(
+        "config hooks keys",
+        "## Hooks",
+        _hook_names,
+        "config",
+        "/properties/hooks",
+    ),
+    Check(
+        "me fields",
+        "## Config",
+        lambda t: brace_fields(first(r"^\| `me` \| `(\{.*?\})`", t)),
+        "config",
+        "/properties/me",
     ),
 ]
 
-# `revision kind` is spelled in prose only for `reanchor` (Post intent and recovery) and by the
-# `draft` and `edit` revisions' creators; the closed list is the schema's. The check below keeps
-# every kind the prose names inside the enum, and the schema's kinds all named somewhere.
-_NO_PROSE_LIST = {"revision kind", "audit result lower fields"}
-
-
-def _by_name(name: str) -> Check:
-    return next(c for c in CHECKS if c.name == name)
-
-
-LISTED = [c for c in CHECKS if c.name not in _NO_PROSE_LIST]
+LISTED = CHECKS
 
 
 def compare(prose: list[str], schema: list[str]) -> str:
@@ -622,11 +845,31 @@ def compare(prose: list[str], schema: list[str]) -> str:
     return "; ".join(problems)
 
 
+def required_problem(raw: list[str], node: Any, extra: tuple[str, ...] = ()) -> str:
+    """The schema's `required` against the prose list. Where the prose marks optional fields
+    with `?`, `required` is exactly the unmarked fields. Where it marks none (it says only which
+    fields exist), `required` may be any subset of them."""
+    if not isinstance(node, dict) or "required" not in node:
+        return ""
+    names = plain(raw)
+    required = set(node["required"])
+    if optional := {n for n in raw if n.endswith("?")}:
+        expected = set(names) - {n.removesuffix("?") for n in optional}
+        if required != expected:
+            return f"required is {sorted(required)}, the prose marks {sorted(expected)}"
+    elif stray := required - set(names) - set(extra):
+        return f"required names fields the prose does not list: {sorted(stray)}"
+    return ""
+
+
 def run(check: Check, text: str, schemas: Schemas) -> str:
     body = section(text, check.heading)
-    prose = check.prose(body)
-    assert prose, f"{check.name}: the extractor found nothing (the prose or the pattern moved)"
-    return compare(prose, check.schema(schemas))
+    raw = check.prose(body)
+    assert raw, f"{check.name}: the extractor found nothing (the prose or the pattern moved)"
+    problems = compare(plain(raw), check.schema(schemas))
+    if not check.schema_fn and not problems:
+        problems = required_problem(raw, check.node(schemas), check.extra_schema_names)
+    return problems
 
 
 @pytest.fixture
@@ -642,10 +885,10 @@ def test_prose_equals_schema(check: Check, schemas: Schemas) -> None:
 
 @pytest.mark.parametrize("check", LISTED, ids=lambda c: c.name)
 def test_schema_edit_alone_fails(check: Check, schemas: Schemas) -> None:
-    mutate_add(follow(schemas, check.file, check.pointer))
+    check.add(schemas)
     assert "in the schema, not in the prose" in run(check, INTERFACE, schemas)
     fresh = {n: copy.deepcopy(load_schema(n)) for n in schema_names()}
-    mutate_drop(follow(fresh, check.file, check.pointer))
+    check.drop(fresh)
     assert "in the prose, not in the schema" in run(check, INTERFACE, fresh)
 
 
@@ -656,13 +899,94 @@ def test_prose_edit_alone_fails(check: Check, schemas: Schemas) -> None:
     def pattern_for(value: str) -> re.Pattern[str]:
         return re.compile(rf"(?<=[`\"|:\[{{ ]){re.escape(value)}(?=[`\"|,\]}}?:)])")
 
-    # rename the listed value that occurs least often, so the edit lands in the list itself
-    value = min(check.prose(body), key=lambda v: len(pattern_for(v).findall(body)))
+    # rename the listed value that occurs least often, so the edit lands in the list itself (a
+    # name the prose gives only in words, not as a token, cannot be renamed)
+    placeable = [v for v in plain(check.prose(body)) if pattern_for(v).search(body)]
+    assert placeable, f"{check.name}: no listed value can be placed in the prose"
+    value = min(placeable, key=lambda v: len(pattern_for(v).findall(body)))
     pattern = pattern_for(value)
-    assert pattern.search(body), f"{check.name}: cannot place {value!r} in the prose"
     renamed = INTERFACE.replace(body, pattern.sub("zz_mut", body))
     assert renamed != INTERFACE
     assert run(check, renamed, schemas) != ""
+
+
+def _with_required(check: Check) -> bool:
+    node = check.node({n: load_schema(n) for n in schema_names()}) if not check.schema_fn else None
+    return isinstance(node, dict) and bool(node.get("required"))
+
+
+REQUIRED_CHECKS = [c for c in LISTED if _with_required(c)]
+
+
+def test_some_prose_lists_mark_optional_fields() -> None:
+    marked = [
+        c.name
+        for c in REQUIRED_CHECKS
+        if any(n.endswith("?") for n in c.prose(section(INTERFACE, c.heading)))
+    ]
+    assert marked, "no prose field list marks an optional field with `?` (the exact check is idle)"
+
+
+@pytest.mark.parametrize("check", REQUIRED_CHECKS, ids=lambda c: c.name)
+def test_required_edit_alone_fails(check: Check, schemas: Schemas) -> None:
+    raw = check.prose(section(INTERFACE, check.heading))
+    node = check.node(schemas)
+    if any(n.endswith("?") for n in raw):
+        node["required"].pop(0)  # the prose still says the field is required
+    else:
+        node["required"].append("zz_mut")  # a required field the prose never names
+    assert "required" in run(check, INTERFACE, schemas)
+
+
+def test_an_optional_marker_in_the_prose_must_match_the_schema(schemas: Schemas) -> None:
+    check = next(c for c in LISTED if c.name == "poll error fields")
+    raw = check.prose(section(INTERFACE, check.heading))
+    assert "details?" in raw
+    assert run(check, INTERFACE, schemas) == ""
+    node = check.node(schemas)
+    node["required"].append("details")  # the prose marks `details?` optional
+    assert "required" in run(check, INTERFACE, schemas)
+
+
+# --- names the prose uses but does not list (reference checks, weaker than equality) -------
+
+# (name, schema file, pointer, why there is no list to compare with)
+REFERENCED = [
+    ("verdict", "defs", "/$defs/verdict", "review-run's verdict values are named only in rules"),
+    (
+        "accept outcomes item",
+        "cli/accept",
+        "/properties/outcomes/items",
+        "Gate outcomes names the fields in running text, not as a list",
+    ),
+    (
+        "reject outcomes item",
+        "cli/reject",
+        "/properties/outcomes/items",
+        "Gate outcomes names the fields in running text, not as a list",
+    ),
+]
+
+
+def _in_code_spans(text: str) -> set[str]:
+    return {w for span in codes(text) for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", span)}
+
+
+@pytest.mark.parametrize("ref", REFERENCED, ids=lambda r: r[0])
+def test_unlisted_names_are_used_in_the_prose(
+    ref: tuple[str, str, str, str], schemas: Schemas
+) -> None:
+    _, file, pointer, _ = ref
+    names = schema_names_of(follow(schemas, file, pointer))
+    assert not set(names) - _in_code_spans(INTERFACE), "named nowhere in the prose"
+    mutate_add(follow(schemas, file, pointer))
+    assert set(schema_names_of(follow(schemas, file, pointer))) - _in_code_spans(INTERFACE)
+
+
+def test_accept_and_reject_outcome_items_are_the_same_shape(schemas: Schemas) -> None:
+    accept = follow(schemas, "cli/accept", "/properties/outcomes/items")
+    reject = follow(schemas, "cli/reject", "/properties/outcomes/items")
+    assert accept == reject
 
 
 # --- sets assembled from several places ---------------------------------------------------
@@ -702,21 +1026,43 @@ def test_top_level_schemas_exist() -> None:
     assert {"config", "audit", "log", "defs"} <= set(schema_names())
 
 
-def test_rule_codes_are_all_described(schemas: Schemas) -> None:
-    """Every hard-rule code is named in the Hard rules prose, every skip code in Skip rules."""
-    hard = set(codes(section(INTERFACE, "### Hard rules")))
-    blocked = set(schema_names_of(follow(schemas, "defs", "/$defs/auto_blocked_code")))
-    assert blocked <= hard, sorted(blocked - hard)
-    skip = set(codes(section(INTERFACE, "### Skip rules")))
-    assert set(schema_names_of(follow(schemas, "defs", "/$defs/skip_reason"))) <= skip
+def _hard_rule_codes(text: str) -> list[str]:
+    """The codes each bullet of Hard rules leads with (before its first colon or ` are `)."""
+    found: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("- `"):
+            found += codes(re.split(r":| are ", strip_parens(line), maxsplit=1)[0])
+    return found
+
+
+def test_hard_rule_codes_are_the_auto_blocked_codes(schemas: Schemas) -> None:
+    """The bullets of Hard rules and `auto_blocked_code` are the same set (both directions).
+    The skip codes are compared against the Skip rules table by the `skip_reason table` check."""
+    prose = _hard_rule_codes(section(INTERFACE, "### Hard rules"))
+    assert prose
+    schema = schema_names_of(follow(schemas, "defs", "/$defs/auto_blocked_code"))
+    assert compare(prose, schema) == ""
+    schemas["defs"]["$defs"]["auto_blocked_code"]["enum"].append("zz_mut")
+    assert "not in the prose" in compare(
+        prose, schema_names_of(follow(schemas, "defs", "/$defs/auto_blocked_code"))
+    )
 
 
 def test_refusal_reasons_are_error_reasons(schemas: Schemas) -> None:
+    """The refusal sentence is compared with `refusal_reason` by the `refusal reason` check. The
+    other error reasons are the codes the exit-code table names for exit 2, 12 and 13."""
     refusal = set(schema_names_of(follow(schemas, "defs", "/$defs/refusal_reason")))
     error_reason = set(schema_names_of(follow(schemas, "defs", "/$defs/error_reason")))
+    error_code = set(schema_names_of(follow(schemas, "defs", "/$defs/error_code")))
     assert refusal <= error_reason
-    exit_codes = set(codes(section(INTERFACE, "## Exit codes")))
-    assert (error_reason - refusal) <= exit_codes, sorted(error_reason - refusal - exit_codes)
+    exits = section(INTERFACE, "## Exit codes")
+    table = {c for row in table_rows(exits) if row[0] in {"2", "12", "13"} for c in codes(row[1])}
+    others = error_reason - refusal
+    assert others <= table, sorted(others - table)
+    hooks = set(schema_names_of(follow(schemas, "defs", "/$defs/hook_name")))  # `pre-round` vetoes
+    assert table - others <= error_code | hooks, sorted(table - others - error_code - hooks)
+    sentence = first(r"(Refusal reasons \(exit 20\):.*?)`human_required` is", exits)
+    assert not others & set(codes(sentence)), "a non-refusal reason sits in the refusal sentence"
 
 
 def test_error_envelope_required_fields(schemas: Schemas) -> None:
@@ -727,18 +1073,10 @@ def test_error_envelope_required_fields(schemas: Schemas) -> None:
     assert then["required"] == ["reason"]
 
 
-def test_revision_kinds_named_in_the_prose_are_in_the_schema(schemas: Schemas) -> None:
-    kinds = set(schema_names_of(follow(schemas, "defs", "/$defs/revision/properties/kind")))
-    assert kinds == {"draft", "edit", "reanchor"}
-    interface = INTERFACE
-    assert "revision of kind `reanchor`" in interface
-    assert "`reanchor`" in interface and "`edit`" in interface and "`draft`" in interface
-
-
 def test_pr_comment_error_codes_are_pinned_not_restated(schemas: Schemas) -> None:
-    """The prose points at `defs.json#pr_comment_error_code` instead of copying the list, so the
-    check is that the pointer exists, the enum is unique and every code the prose names for a
-    pr-comment failure is in it."""
+    """The prose lists none of these codes (it points at `defs.json#pr_comment_error_code`), so
+    this is a reference check, not an equality: the pointer exists, the enum is unique and
+    every code the prose names for a pr-comment failure is in it."""
     assert "`defs.json#pr_comment_error_code`" in INTERFACE
     enum = schema_names_of(follow(schemas, "defs", "/$defs/pr_comment_error_code"))
     assert len(enum) == len(set(enum)) and enum
@@ -757,27 +1095,126 @@ def test_pr_comment_error_codes_are_pinned_not_restated(schemas: Schemas) -> Non
         assert f"`{code}`" in INTERFACE, code
 
 
-def test_policy_name_grammar_is_one_definition(schemas: Schemas) -> None:
-    """`policy_name` is a grammar, not an enum; config and defs must carry the same pattern."""
-    defs = follow(schemas, "defs", "/$defs/policy_name")
-    config = follow(schemas, "config", "/$defs/policy_name")
-    assert defs["pattern"] == config["pattern"]
-    assert defs["type"] == config["type"] == "string"
+# Each grammar the prose states as a literal pattern, and where the schemas carry it.
+GRAMMARS: dict[str, tuple[str, list[tuple[str, str]]]] = {
+    "actor": (
+        r"\*\*Actor:\*\* `([^`]+)`",
+        [("defs", "/$defs/actor")],
+    ),
+    "decision id": (
+        r"at most 16, `([^`]+)`",
+        [("defs", "/$defs/decision_id")],
+    ),
+    "policy name": (
+        r"gatectl's pattern `([^`]+)`",
+        [("defs", "/$defs/policy_name"), ("config", "/$defs/policy_name")],
+    ),
+    "refusal reason": (
+        r"refusal grammar `([^`]+)`",
+        [
+            ("defs", "/$defs/post_error/properties/reason/oneOf/0"),
+            ("defs", "/$defs/failure/properties/lower_reason/oneOf/0"),
+            ("defs", "/$defs/error_body/properties/lower_reason/oneOf/0"),
+            ("audit", "/properties/result/oneOf/0/properties/lower_reason/oneOf/0"),
+        ],
+    ),
+}
+
+
+def grammar_problem(name: str, text: str, schemas: Schemas) -> str:
+    pattern, places = GRAMMARS[name]
+    literal = first(pattern, text)
+    return "; ".join(
+        f"{file}{pointer} has {node.get('pattern')!r}, the prose {literal!r}"
+        for file, pointer in places
+        if (node := follow(schemas, file, pointer)).get("pattern") != literal
+    )
+
+
+@pytest.mark.parametrize("name", sorted(GRAMMARS))
+def test_grammar_is_the_literal_of_the_prose(name: str, schemas: Schemas) -> None:
+    assert grammar_problem(name, INTERFACE, schemas) == ""
+
+
+@pytest.mark.parametrize("name", sorted(GRAMMARS))
+def test_grammar_edit_in_one_place_fails(name: str, schemas: Schemas) -> None:
+    literal = first(GRAMMARS[name][0], INTERFACE)
+    assert grammar_problem(name, INTERFACE.replace(literal, literal + "x"), schemas) != ""
+    for file, pointer in GRAMMARS[name][1]:
+        fresh = {n: copy.deepcopy(load_schema(n)) for n in schema_names()}
+        follow(fresh, file, pointer)["pattern"] += "x"
+        assert grammar_problem(name, INTERFACE, fresh) != "", (file, pointer)
+
+
+def test_audit_result_lower_fields_are_the_ones_the_prose_names(schemas: Schemas) -> None:
+    """The prose names the pair twice (Post intent and recovery, Audit and log); the audit
+    `result` properties carry both, and nothing else is claimed about the rest of `result`."""
+
+    def problem(text: str) -> str:
+        pairs = [
+            codes(first(r"the audit `result` carries (`\w+` and `\w+`)", text)),
+            codes(first(r"it carries (`\w+` and `\w+`) when pr-comment failed", text)),
+        ]
+        result = follow(schemas, "audit", "/properties/result/oneOf/0")["properties"]
+        return "; ".join(
+            f"{p} not in result {sorted(result)}" for p in pairs if set(p) - set(result)
+        )
+
+    assert problem(INTERFACE) == ""
+    renamed = INTERFACE.replace("`lower_code` and `lower_reason`", "`lower_cod` and `lower_reason`")
+    assert problem(renamed) != ""
+    del schemas["audit"]["properties"]["result"]["oneOf"][0]["properties"]["lower_code"]
+    assert problem(INTERFACE) != ""
+
+
+def test_the_two_audit_result_shapes_are_the_same_object(schemas: Schemas) -> None:
+    """`result` is spelled out for the outcome record (`oneOf`) and for the `allOf` `else` that
+    keeps `attempted` records null; the two copies must not drift."""
+    outcome = "/properties/result/oneOf/0"
+    branch = "/allOf/0/else/properties/result"
+    assert follow(schemas, "audit", outcome) == follow(schemas, "audit", branch)
+    follow(schemas, "audit", branch)["properties"]["zz_mut"] = {"type": "string"}
+    assert follow(schemas, "audit", outcome) != follow(schemas, "audit", branch)
+
+
+def test_config_required_is_hosts_only(schemas: Schemas) -> None:
+    rows = table_rows(section(INTERFACE, "## Config"))
+    required = [codes(row[0])[0] for row in rows if "required" in row[1]]
+    assert required == ["hosts"], "the prose marks these keys `(required)`"
+    assert schemas["config"]["required"] == required
+
+
+def test_poll_report_def_equals_the_poll_command_schema(schemas: Schemas) -> None:
+    report = follow(schemas, "defs", "/$defs/poll_report")
+    command = follow(schemas, "cli/poll")
+    assert set(report["properties"]) == set(command["properties"])
+    assert sorted(report["required"]) == sorted(command["required"])
 
 
 # --- config keys ------------------------------------------------------------------------
 
-# Keys whose value is an open structure the prose describes in its Notes column.
+# Keys whose value is a structure listed elsewhere: `me` and `hooks.<name>` entries by the `me
+# fields`, `config hooks keys` and `hooks.<name> entry fields` checks, `repos` by the per-repo
+# test below. The key test compares their parents only.
 _LEAF_KEYS = {"me", "hooks", "repos"}
 
 
-def _config_prose_keys() -> set[str]:
+def _config_prose_keys(text: str = INTERFACE, only: str | None = None) -> set[str]:
+    """The keys of the Config table; with `only`, those whose notes contain that phrase."""
     keys: set[str] = set()
-    for row in table_rows(section(INTERFACE, "## Config")):
+    for row in table_rows(section(text, "## Config")):
+        if only is not None and only not in row[2]:
+            continue
         for key in codes(row[0]):
-            key = re.sub(r"\.<[a-z]+>$", "", key)
-            keys.add(key)
+            keys.add(re.sub(r"\.<[a-z]+>$", "", key))
     return keys
+
+
+def _global_only_keys(text: str = INTERFACE) -> set[str]:
+    sentence = first(
+        r"(`include`, `exclude`.*?) are global only", section(text, "### Config validation")
+    )
+    return set(codes(sentence))
 
 
 def _flatten(node: dict[str, Any], prefix: str = "") -> set[str]:
@@ -791,17 +1228,64 @@ def _flatten(node: dict[str, Any], prefix: str = "") -> set[str]:
     return keys
 
 
-def test_config_keys_equal_the_schema(schemas: Schemas) -> None:
-    config = schemas["config"]
+def config_key_problems(config: dict[str, Any], text: str = INTERFACE) -> str:
+    """The global keys are the table's keys without the ones it marks `per repo only`; the
+    per-repo keys are the global keys the prose lets a repo override, plus the `per repo only`
+    ones, and never a key the prose calls global only."""
     repo = next(iter(config["properties"]["repos"]["patternProperties"].values()))
-    schema_keys = _flatten(config) | _flatten(repo)
-    assert _config_prose_keys() == schema_keys
+    global_keys, repo_keys = _flatten(config), _flatten(repo)
+    global_only = _global_only_keys(text)
+    problems = []
+    repo_only = _config_prose_keys(text, only="per repo only")
+    prose = _config_prose_keys(text) - repo_only
+    if prose != global_keys:
+        problems.append(
+            f"prose only {sorted(prose - global_keys)}, schema only {sorted(global_keys - prose)}"
+        )
+    if (repo_keys - global_keys) != repo_only:
+        problems.append(
+            f"per-repo keys that are not global keys: {sorted(repo_keys - global_keys)}, "
+            f"the prose says per repo only: {sorted(repo_only)}"
+        )
+    if leaked := repo_keys & global_only:
+        problems.append(f"global-only keys in the per-repo schema: {sorted(leaked)}")
+    if missing := global_only - global_keys:
+        problems.append(f"global-only keys the global schema lacks: {sorted(missing)}")
+    return "; ".join(problems)
 
 
-def test_config_key_check_catches_a_new_key(schemas: Schemas) -> None:
+def test_config_keys_equal_the_schema(schemas: Schemas) -> None:
+    assert config_key_problems(schemas["config"]) == ""
+
+
+def test_config_key_check_catches_a_new_global_key(schemas: Schemas) -> None:
     schemas["config"]["properties"]["zz_mut"] = {"type": "string"}
+    assert "schema only ['zz_mut']" in config_key_problems(schemas["config"])
+
+
+def test_config_key_check_catches_a_global_only_key_in_the_repo_schema(schemas: Schemas) -> None:
     repo = next(iter(schemas["config"]["properties"]["repos"]["patternProperties"].values()))
-    assert _config_prose_keys() != _flatten(schemas["config"]) | _flatten(repo)
+    repo["properties"]["start"] = {
+        "type": "object",
+        "properties": {"external_authors": {"type": "string"}},
+    }
+    problem = config_key_problems(schemas["config"])
+    assert "global-only keys in the per-repo schema: ['start.external_authors']" in problem
+
+
+def test_config_key_check_catches_a_repo_only_key(schemas: Schemas) -> None:
+    repo = next(iter(schemas["config"]["properties"]["repos"]["patternProperties"].values()))
+    repo["properties"]["zz_mut"] = {"type": "string"}
+    assert "per-repo keys that are not global keys: ['auto_approve.paths', 'zz_mut']" in (
+        config_key_problems(schemas["config"])
+    )
+
+
+def test_config_key_check_catches_a_prose_edit(schemas: Schemas) -> None:
+    body = section(INTERFACE, "## Config")
+    renamed = INTERFACE.replace(body, body.replace("`jobs.queue`", "`jobs.zz_mut`"))
+    assert renamed != INTERFACE
+    assert config_key_problems(schemas["config"], renamed) != ""
 
 
 def test_per_repo_overrides_equal_the_schema(schemas: Schemas) -> None:
@@ -836,7 +1320,8 @@ def test_section_stops_at_the_next_heading_of_the_same_level() -> None:
 
 def test_top_level_items_respects_nesting() -> None:
     assert top_level_items("`a` (x, y), `b`, `c` [1, 2]") == ["`a` (x, y)", "`b`", "`c` [1, 2]"]
-    assert brace_fields("{a, b?, c:[{x, y}], d}") == ["a", "b", "c", "d"]
+    assert brace_fields("{a, b?, c:[{x, y}], d}") == ["a", "b?", "c", "d"]
+    assert plain(brace_fields("{a, b?, c:[{x, y}], d}")) == ["a", "b", "c", "d"]
 
 
 def test_compare_reports_both_directions_and_duplicates() -> None:

@@ -126,11 +126,14 @@
               ]
             },
             "review_id": {
-              "type": [
-                "string",
-                "null"
+              "oneOf": [
+                {
+                  "$ref": "defs.json#/$defs/review_id"
+                },
+                {
+                  "type": "null"
+                }
               ],
-              "maxLength": 128,
               "x-untrusted": true
             },
             "already_posted": {
@@ -263,11 +266,14 @@
                 ]
               },
               "review_id": {
-                "type": [
-                  "string",
-                  "null"
+                "oneOf": [
+                  {
+                    "$ref": "defs.json#/$defs/review_id"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ],
-                "maxLength": 128,
                 "x-untrusted": true
               },
               "already_posted": {

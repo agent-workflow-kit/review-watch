@@ -35,14 +35,25 @@ OPEN_OBJECTS: dict[str, set[str]] = {
 }
 
 
-def walk(node: Any, path: str = "") -> Iterator[tuple[str, Any]]:
-    """Every schema-shaped dict under `node`, with its JSON pointer."""
+# Keywords whose value is data (not a schema) and keywords whose value maps a *name* to a schema.
+_DATA_KEYS = {"enum", "const", "default", "examples", "required"}
+_NAME_MAPS = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+
+
+def walk(node: Any, path: str = "", names: bool = False) -> Iterator[tuple[str, Any]]:
+    """Every schema-shaped dict under `node`, with its JSON pointer.
+
+    Data keywords are skipped, but only where they are keywords: a property (or definition) that
+    happens to be called `required` or `enum` is a name in a name map and is walked. The name map
+    itself is not a schema and is not yielded.
+    """
     if isinstance(node, dict):
-        yield path, node
+        if not names:
+            yield path, node
         for key, value in node.items():
-            if key in {"enum", "const", "default", "examples", "required"}:
+            if not names and key in _DATA_KEYS:
                 continue
-            yield from walk(value, f"{path}/{key}")
+            yield from walk(value, f"{path}/{key}", names=(not names and key in _NAME_MAPS))
     elif isinstance(node, list):
         for i, value in enumerate(node):
             yield from walk(value, f"{path}/{i}")
@@ -130,38 +141,140 @@ def test_objects_are_closed(name: str) -> None:
     assert _loose_objects(load_schema(name), OPEN_OBJECTS.get(name, set())) == []
 
 
-def _closed_by_combinator(sub: dict[str, Any]) -> bool:
-    # `unevaluatedProperties: false` closes an object that composes with allOf
-    return sub.get("unevaluatedProperties") is False
+def _closed(sub: dict[str, Any]) -> bool:
+    """`additionalProperties: false`, or `unevaluatedProperties: false` for an object that
+    composes with allOf."""
+    return sub.get("additionalProperties") is False or sub.get("unevaluatedProperties") is False
 
 
-_CONDITION = re.compile(r"/(?:if|then|else|not|allOf/\d+)(?:/|$)")
+_BRANCH = re.compile(r"/(?:then|else|allOf/\d+)(?:/(?:anyOf|oneOf)/\d+)*$")
+_PURE_CONDITION = re.compile(r"/(?:if|not)(?:/|$)")
+
+
+def node_at(schema: dict[str, Any], path: str) -> Any:
+    node: Any = schema
+    for token in [t for t in path.split("/") if t]:
+        node = node[int(token)] if isinstance(node, list) else node[token]
+    return node
+
+
+def _owner(path: str) -> str:
+    """The object a `then`, `else` or `allOf` branch adds conditions to."""
+    while _BRANCH.search(path):
+        path = _BRANCH.sub("", path, count=1)
+    return path
 
 
 def _loose_objects(schema: dict[str, Any], allowed: set[str]) -> list[str]:
     """Objects with `properties` that accept unknown fields.
 
-    Subschemas under `if`, `then`, `else`, `not` and `allOf` only add conditions to an object
-    that is closed where it is declared, so they are not checked.
+    `if` and `not` subtrees are pure conditions and are skipped. A `then`, `else` or `allOf`
+    branch (or an `anyOf` or `oneOf` alternative inside one) is checked against the object it
+    belongs to (its owner): it may only constrain properties the closed owner declares (or the
+    owner closes with `unevaluatedProperties`).
+    Every other object, including one nested inside a branch, must close itself.
     """
-    return [
-        path or "<root>"
-        for path, sub in walk(schema)
-        if "properties" in sub
-        and sub.get("additionalProperties") is not False
-        and (path or "<root>") not in allowed
-        and not _closed_by_combinator(sub)
-        and not _CONDITION.search(path)
-    ]
+    loose: list[str] = []
+    for path, sub in walk(schema):
+        if "properties" not in sub or _PURE_CONDITION.search(path):
+            continue
+        name = path or "<root>"
+        if _BRANCH.search(path):
+            owner_path = _owner(path)
+            owner = node_at(schema, owner_path)
+            declared = set(owner.get("properties", {}))
+            open_branch = not _closed(owner) or (
+                owner.get("unevaluatedProperties") is not False
+                and bool(set(sub["properties"]) - declared)
+            )
+            if open_branch and name not in allowed and (owner_path or "<root>") not in allowed:
+                loose.append(name)
+        elif not _closed(sub) and name not in allowed:
+            loose.append(name)
+    return loose
+
+
+def _stale_allowances(schema: dict[str, Any], allowed: set[str]) -> list[str]:
+    """Entries of `allowed` that no longer name an open object."""
+    open_now = set(_loose_objects(schema, set()))
+    return sorted(allowed - open_now)
 
 
 def test_defs_objects_are_closed() -> None:
     assert _loose_objects(load_schema("defs"), OPEN_OBJECTS.get("defs", set())) == []
 
 
+@pytest.mark.parametrize("name", sorted(OPEN_OBJECTS))
+def test_open_object_allowances_are_not_stale(name: str) -> None:
+    """An OPEN_OBJECTS entry that names nothing open any more is dead and must go."""
+    assert _stale_allowances(load_schema(name), OPEN_OBJECTS[name]) == []
+
+
 def test_strictness_checker_flags_an_open_object() -> None:
     schema = {"properties": {"a": {"type": "string"}}}
-    assert [p for p, s in walk(schema) if "properties" in s and "additionalProperties" not in s]
+    assert _loose_objects(schema, set()) == ["<root>"]
+    nested = {"additionalProperties": False, "properties": {"a": {"properties": {"b": {}}}}}
+    assert _loose_objects(nested, set()) == ["/properties/a"]
+
+
+def test_strictness_checker_honours_and_audits_the_allow_list() -> None:
+    nested = {"additionalProperties": False, "properties": {"a": {"properties": {"b": {}}}}}
+    assert _loose_objects(nested, {"/properties/a"}) == []
+    assert _stale_allowances(nested, {"/properties/a"}) == []
+    # an entry for a closed or missing object is stale
+    assert _stale_allowances(nested, {"/properties/a", "<root>", "/nowhere"}) == [
+        "/nowhere",
+        "<root>",
+    ]
+
+
+def test_strictness_checker_checks_condition_branches() -> None:
+    def owner(**extra: Any) -> dict[str, Any]:
+        return {
+            "properties": {"a": {}, "kind": {}},
+            "allOf": [{"if": {"properties": {"kind": {"const": 1}}}, "then": {}, "else": {}}],
+            **extra,
+        }
+
+    # an `if` of properties is a condition, never flagged
+    closed = owner(additionalProperties=False)
+    assert _loose_objects(closed, set()) == []
+    # a branch constraining a property the closed owner declares is fine
+    closed["allOf"][0]["then"] = {"properties": {"a": {"type": "string"}}}
+    assert _loose_objects(closed, set()) == []
+    # a branch declaring a field the closed owner does not is flagged
+    closed["allOf"][0]["else"] = {"properties": {"zz": {"type": "string"}}}
+    assert _loose_objects(closed, set()) == ["/allOf/0/else"]
+    # unevaluatedProperties: false on the owner evaluates the branch's fields too
+    composed = owner(unevaluatedProperties=False)
+    composed["allOf"][0]["else"] = {"properties": {"zz": {"type": "string"}}}
+    assert _loose_objects(composed, set()) == []
+    # an open object inside a branch is flagged on its own
+    nested = owner(additionalProperties=False)
+    nested["allOf"][0]["then"] = {"properties": {"a": {"type": "object", "properties": {"x": {}}}}}
+    assert _loose_objects(nested, set()) == ["/allOf/0/then/properties/a"]
+    # a branch of an open owner is open (and the owner can carry the allowance)
+    opened = owner()
+    opened["allOf"][0]["then"] = {"properties": {"a": {"type": "string"}}}
+    assert _loose_objects(opened, set()) == ["<root>", "/allOf/0/then"]
+    assert _loose_objects(opened, {"<root>"}) == []
+
+
+def test_walk_skips_data_keywords_but_not_property_names() -> None:
+    schema = {
+        "required": ["a"],
+        "enum": [{"properties": {"hidden": 1}}],
+        "properties": {
+            "required": {"type": "object", "properties": {"inner": {"x-untrusted": True}}},
+            "enum": {"type": "string"},
+        },
+    }
+    paths = {p for p, _ in walk(schema)}
+    assert "/properties/required" in paths
+    assert "/properties/required/properties/inner" in paths
+    assert "/properties/enum" in paths
+    assert "/properties" not in paths  # the name map is not a schema
+    assert not any("hidden" in p or p.startswith("/enum") for p in paths)
 
 
 def test_untrusted_text_is_marked() -> None:
@@ -213,3 +326,61 @@ def test_helper_resolves_cross_file_references() -> None:
 def test_schemas_dir_has_only_json() -> None:
     files = [p for p in SCHEMA_DIR.rglob("*") if p.is_file() and not p.name.startswith(".")]
     assert {p.suffix for p in files} == {".json"}
+
+
+# --- identifier grammars (the sanitizer's GRAMMARS pin the same patterns) -----------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["a", "r1", "PRR_kw.x:y@z/q=+#-", "#abc", "a" * 128, "1-2", "x#-"],
+)
+def test_review_id_accepts(value: str) -> None:
+    assert_valid(value, "defs", "review_id")
+
+
+@pytest.mark.parametrize("value", ["", "-lead", "a" * 129, "has space", "a\tb", "é", "a$b"])
+def test_review_id_rejects(value: str) -> None:
+    assert_invalid(value, "defs", "review_id")
+
+
+@pytest.mark.parametrize("char", list("#/=+"))
+def test_review_id_allows_host_punctuation(char: str) -> None:
+    assert_valid(f"a{char}b", "defs", "review_id")
+    assert_valid(f"{char}ab", "defs", "review_id")
+
+
+def test_review_id_stays_nullable_and_untrusted_where_it_is_a_result_field() -> None:
+    fields = [
+        load_schema("defs")["$defs"]["post_result"]["properties"]["review_id"],
+        load_schema("hooks/post-post")["properties"]["review_id"],
+        load_schema("audit")["properties"]["result"]["oneOf"][0]["properties"]["review_id"],
+    ]
+    for field in fields:
+        refs = [alt.get("$ref", "") for alt in field["oneOf"]]
+        assert any(
+            r.endswith("defs.json#/$defs/review_id") or r == "#/$defs/review_id" for r in refs
+        )
+        assert {"type": "null"} in field["oneOf"]
+        assert field["x-untrusted"] is True
+
+
+@pytest.mark.parametrize("value", ["rw-abcdefgh#1", "rw-abcdefgh#10", "rw-abcdefgh#999999999"])
+def test_round_id_accepts(value: str) -> None:
+    assert_valid(value, "defs", "round_id")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "rw-abcdefgh#0",
+        "rw-abcdefgh#01",
+        "rw-abcdefgh#1000000000",
+        "rw-abcdefgh#",
+        "rw-abcdefgh",
+        "rw-abcdefg#1",
+        "rw-abcdefg1#1",
+    ],
+)
+def test_round_id_rejects(value: str) -> None:
+    assert_invalid(value, "defs", "round_id")
