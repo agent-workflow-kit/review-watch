@@ -84,6 +84,7 @@ LAUNCH_ENV_NAMES = (
     "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
 )
+_LAUNCH_ENV_UPPER = frozenset(n.upper() for n in LAUNCH_ENV_NAMES)
 
 STATE_CHANGING_TOOLS = frozenset({"crontab", "tmux", "ssh-add", "launchctl"})
 
@@ -105,16 +106,43 @@ _KEYWORDS = frozenset(
 _GLUED_REDIRECT = re.compile(r"\d*[<>]&?\d*-?\Z")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_PASS_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")  # the config schema's pattern
 
-# Variables that change what a child executes or loads (case-insensitive). Neither ``run(env=)``
-# nor ``jobs.pass_env`` may name them. GIT_ASKPASS, SSH_ASKPASS and credential names stay allowed.
+# Variables that change what a child executes or loads (case-insensitive, ASCII only). Neither
+# ``run(env=)`` nor ``jobs.pass_env`` may name them. GIT_ASKPASS, SSH_ASKPASS and credential
+# names stay allowed. These two tuples are the one list: the regex is built from them and
+# docs/interface.md (``jobs.pass_env``) is tested against them.
+BLOCKED_ENV_PREFIXES = (
+    "GIT_CONFIG", "LD_", "DYLD_", "PYTHON", "BASH_FUNC_", "MALLOC_", "OPENSSL_", "DOTNET_",
+    "GIT_TRACE",
+)  # fmt: skip
+BLOCKED_ENV_EXACT = (
+    "BASH_ENV", "ENV", "IFS", "SHELLOPTS", "PS4", "PROMPT_COMMAND", "NODE_OPTIONS", "PERL5OPT",
+    "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "GIT_SSH", "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH", "GIT_PROXY_COMMAND", "GIT_DIR", "GIT_WORK_TREE", "GCONV_PATH", "NLSPATH",
+    "LOCPATH", "NODE_PATH", "GLIBC_TUNABLES", "PERL5DB", "PERLLIB", "RUBYGEMS_GEMDEPS",
+    "CLASSPATH", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "BASH_XTRACEFD", "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TEMPLATE_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "SSLKEYLOGFILE",
+)  # fmt: skip
 _BLOCKED_ENV = re.compile(
-    r"(GIT_CONFIG|LD_|DYLD_|PYTHON|BASH_FUNC_|MALLOC_"
-    r"|(BASH_ENV|ENV|IFS|SHELLOPTS|PS4|PROMPT_COMMAND|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT"
-    r"|RUBYLIB|JAVA_TOOL_OPTIONS|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_PROXY_COMMAND"
-    r"|GIT_DIR|GIT_WORK_TREE|GCONV_PATH|NLSPATH|LOCPATH)\Z)",
-    re.IGNORECASE,
+    "(?:"
+    + "|".join(re.escape(p) for p in BLOCKED_ENV_PREFIXES)
+    + "|(?:"
+    + "|".join(re.escape(n) for n in BLOCKED_ENV_EXACT)
+    + r")\Z)",
+    re.IGNORECASE | re.ASCII,
 )
+
+_ECHO_MAX = 64
+
+
+def _echo(name: object) -> str:
+    """``name`` for a message: ASCII-escaped (no control, bidi or surrogate characters), bounded."""
+    text = ascii(name)
+    return text if len(text) <= _ECHO_MAX else text[:_ECHO_MAX] + "..."
+
 
 _GIT_VALUE_OPTIONS = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
@@ -431,11 +459,27 @@ def _check_cwd(cwd: str | os.PathLike[str] | None) -> str | None:
     return path
 
 
+def pass_env_refusal(name: object) -> str | None:
+    """Why ``name`` may not be in ``jobs.pass_env``, or ``None`` when it may.
+
+    The one rule for the gateway's ``launch_env`` and for config validation: a valid variable
+    name (at most 128 characters), not on the blocklist (matched case-insensitively), and not
+    one of ``LAUNCH_ENV_NAMES`` (already passed; matched case-insensitively too).
+    """
+    if not isinstance(name, str) or not _PASS_ENV_NAME.fullmatch(name):
+        return "is not a valid environment variable name"
+    if _BLOCKED_ENV.match(name):
+        return "may not be passed to a child"
+    if name.upper() in _LAUNCH_ENV_UPPER:
+        return "is always passed to the child (the launch environment)"
+    return None
+
+
 def _check_env_name(name: object, what: str) -> str:
     if not isinstance(name, str) or not _ENV_NAME.match(name):
-        raise GatewayRefusal(f"{what} name {name!r} is not a valid variable name")
+        raise GatewayRefusal(f"{what} name {_echo(name)} is not a valid variable name")
     if _BLOCKED_ENV.match(name):
-        raise GatewayRefusal(f"{what} name {name!r} may not be passed to a child")
+        raise GatewayRefusal(f"{what} name {_echo(name)} may not be passed to a child")
     return name
 
 
@@ -444,8 +488,8 @@ def _check_env(env: Mapping[str, str]) -> dict[str, str]:
     for name, value in env.items():
         _check_env_name(name, "env")
         if not isinstance(value, str) or "\0" in value:
-            raise GatewayRefusal(f"env value of {name!r} must be a string without NUL")
-        _check_text(value, f"env value of {name!r}")
+            raise GatewayRefusal(f"env value of {_echo(name)} must be a string without NUL")
+        _check_text(value, f"env value of {_echo(name)}")
         checked[name] = value
     return checked
 
@@ -472,11 +516,10 @@ def launch_env(pass_env: Sequence[str] = ()) -> dict[str, str]:
     The match is case-insensitive.
     """
     names: list[str] = list(LAUNCH_ENV_NAMES)
-    fixed = {n.upper() for n in LAUNCH_ENV_NAMES}
     for name in pass_env:
-        _check_env_name(name, "pass_env")
-        if name.upper() in fixed:
-            raise GatewayRefusal(f"pass_env name {name!r} is already in the launch environment")
+        reason = pass_env_refusal(name)
+        if reason:
+            raise GatewayRefusal(f"pass_env name {_echo(name)} {reason}")
         names.append(name)
     return {n: os.environ[n] for n in dict.fromkeys(names) if n in os.environ}
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -17,6 +18,7 @@ import pytest
 
 from review_watch import gateway
 from review_watch.gateway import GatewayRefusal, Launch, Outcome
+from tests import pass_env_corpus
 from tests.fakegateway import FakeGateway
 
 PY = sys.executable
@@ -1114,3 +1116,113 @@ def test_gatectl_check_refuses_a_diverging_timeout_arg(
     with pytest.raises(GatewayRefusal):
         gateway.gatectl(["g"], ["check", "p", *extra], gate_timeout=60)
     assert fake_gateway.calls == []
+
+
+# #65: one public predicate for the refused pass_env names (config validation uses it too).
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.REFUSED + pass_env_corpus.MALFORMED)
+def test_pass_env_refusal_reports_a_reason_for_refused_and_malformed(name: str) -> None:
+    assert gateway.pass_env_refusal(name)
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.ALLOWED)
+def test_pass_env_refusal_allows_the_allowed_corpus(name: str) -> None:
+    assert gateway.pass_env_refusal(name) is None
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.CORPUS)
+def test_launch_env_agrees_with_the_predicate(name: str) -> None:
+    refused = gateway.pass_env_refusal(name) is not None
+    try:
+        gateway.launch_env([name])
+    except GatewayRefusal:
+        assert refused
+    else:
+        assert not refused
+
+
+@pytest.mark.parametrize("bad", [None, 1, b"A", ["A"]])
+def test_pass_env_refusal_rejects_non_strings(bad: object) -> None:
+    assert gateway.pass_env_refusal(bad)
+
+
+# #65 round 1: one refused-names list, bounded and safe echoes, ASCII-only folding.
+
+
+def test_blocklist_does_not_fold_non_ascii_letters() -> None:
+    assert gateway._BLOCKED_ENV.match("\u017fhellopts") is None  # long s folds to S
+    assert gateway._BLOCKED_ENV.match("SSL\u212aEYLOGFILE") is None  # Kelvin sign folds to K
+    assert gateway._BLOCKED_ENV.match("sslkeylogfile") is not None
+
+
+@pytest.mark.parametrize("name", ["PATH", "LANG", "TZ", "home"])
+def test_launch_env_names_are_refused_with_the_always_passed_reason(name: str) -> None:
+    reason = gateway.pass_env_refusal(name)
+    assert reason == "is always passed to the child (the launch environment)"
+
+
+_HOSTILE_NAMES = [
+    "A" * 100_000,
+    "A\x1b]52;c;ZZZZ\x07",
+    "A\x00B",
+    "A\nB",
+    "\u202eA",
+    "A\ud800",
+    "\x1b[2J",
+]
+
+
+@pytest.mark.parametrize("name", _HOSTILE_NAMES)
+def test_launch_env_refusal_message_is_bounded_and_printable(name: str) -> None:
+    with pytest.raises(GatewayRefusal) as exc:
+        gateway.launch_env([name])
+    msg = str(exc.value)
+    assert len(msg) < 300
+    assert msg.isascii() and msg.isprintable()
+
+
+@pytest.mark.parametrize("name", [*_HOSTILE_NAMES[1:], "LD_" + "A" * 100_000])
+def test_run_env_refusal_message_is_bounded_and_printable(name: str) -> None:
+    with pytest.raises(GatewayRefusal) as exc:
+        gateway._check_env({name: "x"})
+    msg = str(exc.value)
+    assert len(msg) < 300
+    assert msg.isascii() and msg.isprintable()
+
+
+def test_run_env_value_message_echoes_a_long_valid_name_bounded() -> None:
+    with pytest.raises(GatewayRefusal) as exc:
+        gateway._check_env({"A" * 100_000: "x\0"})
+    assert len(str(exc.value)) < 300
+
+
+_INTERFACE = Path(__file__).resolve().parent.parent / "docs" / "interface.md"
+
+
+def _interface_pass_env_names() -> list[str]:
+    lines = _INTERFACE.read_text().splitlines()
+    row = next(ln for ln in lines if ln.startswith("| `jobs.pass_env`"))
+    refused_part = row.split("(`GIT_ASKPASS`")[0]
+    return re.findall(r"`([A-Z0-9_*]+)`", refused_part.split("|")[3])
+
+
+def test_interface_row_names_are_all_refused() -> None:
+    names = _interface_pass_env_names()
+    assert len(names) > 40
+    for n in names:
+        stem = n.rstrip("*")
+        sample = n if "*" not in n else stem + ("Y" if stem.endswith("_") else "_Y")
+        assert gateway.pass_env_refusal(sample), n
+
+
+def test_every_blocked_name_and_prefix_is_in_the_interface_row() -> None:
+    prose = set(_interface_pass_env_names())
+    assert set(gateway.LAUNCH_ENV_NAMES) <= prose
+    assert set(gateway.BLOCKED_ENV_EXACT) <= prose
+    assert {p + "*" for p in gateway.BLOCKED_ENV_PREFIXES} <= prose
+    assert prose == (
+        set(gateway.LAUNCH_ENV_NAMES)
+        | set(gateway.BLOCKED_ENV_EXACT)
+        | {p + "*" for p in gateway.BLOCKED_ENV_PREFIXES}
+    )
