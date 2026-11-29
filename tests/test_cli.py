@@ -41,7 +41,9 @@ COMMANDS = [
 
 # Commands whose handler is still the stub (an implemented command is tested in its own file).
 STUBBED = [
-    name for name in COMMANDS if name not in ("cron", "poll", "list", "show", "status", "logs")
+    name
+    for name in COMMANDS
+    if name not in ("cron", "poll", "list", "show", "status", "logs", "export", "prune")
 ]
 
 # One valid invocation per command (a flag from every row of the interface table).
@@ -184,8 +186,8 @@ def test_global_flags_are_taken_by_cron(run: Run, monkeypatch: pytest.MonkeyPatc
 
 
 def test_global_flags_also_work_before_the_command(run: Run) -> None:
-    code, out, _ = run("--json", "--verbose", "export")
-    assert envelope(out)["details"]["command"] == "export"
+    code, out, _ = run("--json", "--verbose", "browse")
+    assert envelope(out)["details"]["command"] == "browse"
 
 
 # --- argv edge cases ------------------------------------------------------------------
@@ -266,14 +268,14 @@ def test_decision_id_may_start_with_a_dash_after_an_equals_sign(
 
 def test_sixteen_decision_ids_pass_and_seventeen_fail(run: Run) -> None:
     ids = lambda n: [x for i in range(n) for x in ("--decision-id", f"d{i}")]  # noqa: E731
-    assert run("export", *ids(16), "--json")[2] == ""
-    assert envelope(run("export", *ids(16), "--json")[1])["details"]["not_implemented"]
-    code, out, _ = run("export", *ids(17), "--json")
+    assert run("browse", *ids(16), "--json")[2] == ""
+    assert envelope(run("browse", *ids(16), "--json")[1])["details"]["not_implemented"]
+    code, out, _ = run("browse", *ids(17), "--json")
     assert code == 2 and "not_implemented" not in out
 
 
 def test_repeated_decision_ids_are_not_a_duplicate_flag(run: Run) -> None:
-    code, out, _ = run("export", "--decision-id", "a", "--decision-id", "a", "--json")
+    code, out, _ = run("browse", "--decision-id", "a", "--decision-id", "a", "--json")
     assert envelope(out)["details"]["not_implemented"] is True
 
 
@@ -394,7 +396,7 @@ def test_quiet_suppresses_human_result_output_but_not_json(
 
 
 def test_quiet_does_not_hide_errors(run: Run) -> None:
-    code, out, err = run("export", "--quiet")
+    code, out, err = run("browse", "--quiet")
     assert code == 2 and err
 
 
@@ -760,9 +762,9 @@ def test_decision_ids_merge_before_and_after_the_command(
 
 
 def test_decision_id_cap_applies_to_the_merged_total(run: Run) -> None:
-    code, out, _ = run(*_ids("a", 9), "export", *_ids("b", 8), "--json")
+    code, out, _ = run(*_ids("a", 9), "browse", *_ids("b", 8), "--json")
     assert code == 2 and "not_implemented" not in out
-    code, out, _ = run(*_ids("a", 8), "export", *_ids("b", 8), "--json")
+    code, out, _ = run(*_ids("a", 8), "browse", *_ids("b", 8), "--json")
     assert envelope(out)["details"]["not_implemented"] is True
 
 
@@ -782,7 +784,7 @@ def test_text_values_reject_unicode_controls_and_blank_text(run: Run, text: str)
 
 def test_text_values_allow_zero_width_joiners(run: Run) -> None:
     for text in ("a\u200db", "a\u200cb"):
-        for argv in (["logs", text], ["export", "--since", text]):
+        for argv in (["logs", text], ["browse", "--focus", text]):
             code, out, _ = run("--json", *argv)
             if argv[0] == "logs":  # implemented: the text is only a bad reference
                 assert "not_implemented" not in out, argv

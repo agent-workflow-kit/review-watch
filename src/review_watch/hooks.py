@@ -891,8 +891,13 @@ _META_SET: Final = (
 _META_DEL: Final = "DELETE FROM meta WHERE key = ?"
 
 
-def _meta_key(event_id: str) -> str:
-    return "ob:" + hashlib.sha256(event_id.encode("utf-8", "surrogateescape")).hexdigest()[:40]
+OUTBOX_META_PREFIX: Final = "ob:"
+
+
+def outbox_meta_key(event_id: str) -> str:
+    """The ``meta`` key of an outbox row's delivery backoff record."""
+    digest = hashlib.sha256(event_id.encode("utf-8", "surrogateescape")).hexdigest()
+    return OUTBOX_META_PREFIX + digest[:40]
 
 
 def _count(value: object) -> int:
@@ -1003,7 +1008,7 @@ class OutboxDeliverer:
     # -- state in meta ---------------------------------------------------------------------
 
     def _state(self, event_id: str) -> dict[str, Any]:
-        found = self.store.conn.execute(_META_GET, (_meta_key(event_id),)).fetchone()
+        found = self.store.conn.execute(_META_GET, (outbox_meta_key(event_id),)).fetchone()
         if found is None:
             return {}
         try:
@@ -1015,12 +1020,12 @@ class OutboxDeliverer:
     def _save(self, event_id: str, doc: Mapping[str, Any]) -> None:
         with self.store.transaction():
             self.store.conn.execute(
-                _META_SET, (_meta_key(event_id), json.dumps(doc), self.store.now())
+                _META_SET, (outbox_meta_key(event_id), json.dumps(doc), self.store.now())
             )
 
     def _forget(self, event_id: str) -> None:
         with self.store.transaction():
-            self.store.conn.execute(_META_DEL, (_meta_key(event_id),))
+            self.store.conn.execute(_META_DEL, (outbox_meta_key(event_id),))
 
     def _due(self, row: OutboxEvent, now: datetime) -> bool:
         """False while the row's backoff runs. A stamp beyond one cap ahead is pulled in."""
