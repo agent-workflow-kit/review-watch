@@ -5,13 +5,10 @@ typed calls only (``crontab -l`` and ``crontab -``) from a string held in memory
 never reach the real crontab, and it refuses any other argv.
 
 Behaviours a test can switch: ``text`` (None means "no crontab for user"), ``read_failure`` and
-``write_failure`` (a ready ``Result`` for that call), ``before_write`` (a hook that runs just
-before a write, to change the table under the caller), and ``reads`` / ``writes`` (what was asked).
+``write_failure`` (a ready ``Result`` for that call), and ``reads`` / ``writes`` (what was asked).
 """
 
 from __future__ import annotations
-
-from collections.abc import Callable
 
 from review_watch.gateway import Call, Outcome, Result
 
@@ -23,7 +20,6 @@ class FakeCrontab:
         self.writes: list[str] = []
         self.read_failure: Result | None = None
         self.write_failure: Result | None = None
-        self.before_write: Callable[[FakeCrontab], None] | None = None
 
     def _reply(self, call: Call, *, stdout: str = "", stderr: str = "", code: int = 0) -> Result:
         return Result(call.argv, Outcome.EXITED, code, stdout, stderr)
@@ -37,8 +33,6 @@ class FakeCrontab:
                 return self._reply(call, stderr="no crontab for tester\n", code=1)
             return self._reply(call, stdout=self.text)
         if call.argv == ("crontab", "-"):
-            if self.before_write is not None:
-                self.before_write(self)
             if self.write_failure is not None:
                 return self.write_failure
             stdin = (call.stdin or b"").decode("utf-8", "surrogateescape")

@@ -15,10 +15,11 @@ from typing import Any
 
 import pytest
 
-from review_watch import __version__, cli
+from review_watch import __version__, cli, cron, gateway
 from review_watch.command import CommandResult, Context
 from review_watch.errors import CliError
 from review_watch.render import Output, use_color
+from tests.fakecrontab import FakeCrontab
 from tests.schema_helpers import assert_valid
 
 COMMANDS = [
@@ -169,6 +170,15 @@ def test_global_flags_are_taken_by_every_command(run: Run, name: str) -> None:
     assert code == 2  # not_implemented, not a parse error
     code, out, _ = run(*VALID[name], "--quiet", "--json")
     assert envelope(out).get("details", {}).get("not_implemented") is True
+
+
+def test_global_flags_are_taken_by_cron(run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cron, "find_executable", lambda: "/opt/rw/bin/review-watch")
+    with gateway.use_backend(FakeCrontab("")):  # never the real crontab
+        code, _, _ = run(
+            *VALID["cron"], "--verbose", "--actor", "human:me", "--decision-id", "d1", "--json"
+        )
+    assert code == 0
 
 
 def test_global_flags_also_work_before_the_command(run: Run) -> None:

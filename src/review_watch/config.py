@@ -171,6 +171,8 @@ _QUEUE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _ACTOR_NAME = re.compile(r"[A-Za-z0-9._@-]{1,64}")
 _CRON = re.compile(r"[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}")
+# todo(#6): tighten cron.schedule validation to the field grammar cron.valid_schedule enforces
+# (month and day names only in fields 4 and 5); `cron install` already refuses the rest.
 CRON_SCHEDULE = _CRON  # the one grammar for cron.schedule, --schedule and the block parser
 _TZ = re.compile(r"[A-Za-z0-9._/+-]{1,64}")
 # todo(#6): defs.json duration allows any number of digits; the loader caps them at 9.
