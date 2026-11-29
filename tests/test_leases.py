@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import signal
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from review_watch import gateway
 from review_watch import leases as lz
 from review_watch.store import RefNotFound, Store, StoreBusy, StoreCorrupt, StoreInputError
 from tests.test_store import ROUND1, add_item, add_round
@@ -341,20 +343,24 @@ def test_renew_resets_local_age(leases, fc) -> None:
     leases.ensure_held(lease)
 
 
-def test_local_age_is_taken_before_the_database_call(db, fc, plat) -> None:
-    """The monotonic stamp must not be later than the persisted renewal moment."""
-    stamps: list[float] = []
+def test_local_age_is_taken_before_the_database_call(db, plat) -> None:
+    """The monotonic stamp is sampled before the transaction, so never later than persisted."""
 
-    class Slow(FakeClock):
-        def monotonic(self) -> float:
-            stamps.append(self.mono)
-            self.mono += 1  # every sample costs a second
-            return self.mono - 1
+    class InTransaction(FakeClock):
+        def wall(self) -> datetime:
+            self.mono += 5  # the wall clock is read inside the transaction: time passes there
+            return self.now
 
-    s = Slow()
+    s = InTransaction()
     lz_ = lz.Leases(db, clock=s.clock(), platform=plat)
+    before = s.mono
     lease = lz_.acquire("poll")
-    assert lease.local_renewed <= stamps[-1]
+    assert lease.local_renewed == before
+    assert lease.local_renewed < s.monotonic()
+    before = s.mono
+    lz_.renew(lease)
+    assert lease.local_renewed == before
+    assert lease.local_renewed < s.monotonic()
 
 
 def test_ensure_held_detects_takeover_in_the_database(leases, fc, plat, root) -> None:
@@ -567,18 +573,22 @@ def test_beat_store_busy_is_transient_until_local_age_runs_out(db, fc, plat, roo
 
 def test_heartbeat_thread_keeps_lease_and_stops_on_loss(root) -> None:
     store = Store.open(root)
-    real = lz.Leases(store, ttl=0.6)
+    real = lz.Leases(store)
     lease = real.acquire("poll")
     lost_event = threading.Event()
     hb = lz.Heartbeat(
-        lambda: lz.Leases(Store.open(root), ttl=0.6), lease, interval=0.05,
+        lambda: lz.Leases(Store.open(root)), lease, interval=0.02,
         on_lost=lambda e: lost_event.set(), close_when_done=True,
     )  # fmt: skip
     hb.start()
     try:
-        time.sleep(1.0)  # longer than the ttl: only the heartbeat keeps it
+        seen = {str(row(store, "poll")["renewed_at"])}
+        deadline = time.monotonic() + 5
+        while len(seen) < 4 and time.monotonic() < deadline:  # the first stamp plus 3 renewals
+            seen.add(str(row(store, "poll")["renewed_at"]))
+            time.sleep(0.005)
+        assert len(seen) >= 4, "the heartbeat did not renew three times within 5 s"
         assert not hb.lost.is_set()
-        assert real.inspect("poll").held  # type: ignore[union-attr]
         store.conn.execute("UPDATE leases SET token = '9.stolen'")
         assert lost_event.wait(5)
     finally:
@@ -740,3 +750,315 @@ def test_concurrent_cas_increments_lose_no_update(root, tmp_path: Path) -> None:
         assert sum(json.loads(o.read_text())["done"] for o in outs) == 60
     finally:
         reap(procs)
+
+
+# --- acceptance: a long blocking call and a lost lease ---------------------------------
+
+
+def test_lease_survives_a_twenty_minute_blocking_call_with_a_beat_every_minute(
+    leases, fc, plat, root
+) -> None:
+    """AC1 (simulated clock): nobody takes the lease while the heartbeat renews it."""
+    lease = leases.acquire(lz.round_lease_name(ROUND1))
+    hb = lz.Heartbeat(lambda: leases, lease, interval=60, clock=fc.clock())
+    rival = other(root, fc, plat)
+    for _ in range(20):
+        fc.advance(60)
+        assert hb.beat() is True
+        with pytest.raises(lz.LeaseHeld):
+            rival.acquire(lz.round_lease_name(ROUND1))
+        info = leases.inspect(lz.round_lease_name(ROUND1))
+        assert info is not None and info.held
+    leases.ensure_held(lease)
+    assert not hb.lost.is_set()
+
+
+def _pid_gone(pid: int) -> bool:
+    """No such process, or only a zombie awaiting its reaper."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return True
+    return text.rpartition(")")[2].split()[0] in ("Z", "X")
+
+
+_CHILD = (
+    "import os, subprocess, sys, time\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+    "open(sys.argv[1], 'w').write(f'{os.getpid()} {g.pid}')\n"
+    "time.sleep(120)\n"
+)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_lost_heartbeat_cancels_the_real_child_and_the_stale_holder_writes_nothing(
+    root, tmp_path: Path
+) -> None:
+    """AC3: the cancel event is the heartbeat's lost; the group dies; nothing commits."""
+    store = Store.open(root)
+    add_item(store)
+    rid = add_round(store)
+    real = lz.Leases(store)
+    lease = real.acquire(lz.round_lease_name(rid))
+    before = tuple(round_row(store, rid).values())
+    hb = lz.Heartbeat(
+        lambda: lz.Leases(Store.open(root)), lease, interval=0.02, close_when_done=True
+    )
+    pids = tmp_path / "pids"
+    results: list[gateway.Result] = []
+    caller = threading.Thread(
+        target=lambda: results.append(
+            gateway.run([sys.executable, "-c", _CHILD, str(pids)], timeout=60, cancel=hb.lost)
+        )
+    )
+    hb.start()
+    caller.start()
+    try:
+        wait_file(pids)
+        child, grandchild = (int(x) for x in pids.read_text().split())
+        assert hb.lost.wait(0.2) is False  # the lease is renewed while the child runs
+        store.conn.execute("UPDATE leases SET token = '9.taken' WHERE name = ?", (lease.name,))
+        assert hb.lost.wait(10)
+        caller.join(timeout=20)
+        assert not caller.is_alive()
+        assert results[0].outcome is gateway.Outcome.CANCELLED
+        deadline = time.monotonic() + 10
+        while not (_pid_gone(child) and _pid_gone(grandchild)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _pid_gone(child) and _pid_gone(grandchild)
+        with pytest.raises(lz.LeaseLost):
+            real.commit_round(
+                rid, expected_rev=0, expected_state="queued", updates={"phase": "x"}, lease=lease
+            )
+        assert tuple(round_row(store, rid).values()) == before
+    finally:
+        hb.stop()
+        for pid in (locals().get("child"), locals().get("grandchild")):
+            if pid and not _pid_gone(pid):  # pragma: no cover
+                os.kill(pid, signal.SIGKILL)  # exact pids this test started
+        store.close()
+
+
+# --- two writers behind a barrier --------------------------------------------------------
+
+
+def test_two_writers_from_the_same_rev_exactly_one_wins(root) -> None:
+    with Store.open(root) as store:
+        add_item(store)
+        rid = add_round(store)
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+
+    def writer(phase: str) -> None:
+        with Store.open(root) as s:
+            lz_ = lz.Leases(s)
+            barrier.wait(timeout=10)
+            try:
+                outcomes.append(
+                    lz_.commit_round(
+                        rid, expected_rev=0, expected_state="queued", updates={"phase": phase}
+                    )
+                )
+            except lz.CasLost as error:
+                outcomes.append(error)
+
+    threads = [threading.Thread(target=writer, args=(p,)) for p in ("a", "b")]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    wins = [o for o in outcomes if o == 1 and not isinstance(o, Exception)]
+    losses = [o for o in outcomes if isinstance(o, lz.CasLost)]
+    assert len(wins) == 1 and len(losses) == 1
+    assert losses[0].details["rev"] == 1
+    with Store.open(root) as store:
+        assert round_row(store, rid)["rev"] == 1
+
+
+# --- SQL construction guard and column validation ---------------------------------------
+
+
+def test_every_execute_in_leases_takes_a_constant_or_one_named_exception() -> None:
+    """No SQL text is built from input: ``execute`` gets a literal or an UPPER_CASE constant.
+
+    The one exception is ``sql`` in ``commit_round``, whose column names are validated against
+    ``PRAGMA table_info(rounds)`` by ``_checked_updates`` and double-quoted.
+    """
+    source = Path(lz.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    found = 0
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(func):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("execute", "executemany", "executescript")
+            ):
+                continue
+            found += 1
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                continue
+            if isinstance(first, ast.Name) and first.id.lstrip("_").isupper():
+                continue
+            assert (
+                isinstance(first, ast.Name) and first.id == "sql" and func.name == "commit_round"
+            ), f"execute() in {func.name} line {node.lineno} is not a constant"
+    assert found >= 8
+
+
+@pytest.mark.parametrize(
+    "column", ["nope", "rev", "updated_at", 'ph"ase', "pha se", "REV", "Phase", "phase;", ""]
+)
+def test_unknown_protected_or_odd_columns_are_refused_before_any_statement(
+    leases, db, rnd, column
+) -> None:
+    statements: list[str] = []
+    db.conn.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(StoreInputError):
+            leases.commit_round(rnd, expected_rev=0, expected_state="queued", updates={column: "x"})
+    finally:
+        db.conn.set_trace_callback(None)
+    assert not any(s.lstrip().upper().startswith("UPDATE") for s in statements)
+    assert round_row(db)["rev"] == 0
+
+
+# --- a damaged leases row ---------------------------------------------------------------
+
+
+def test_huge_holder_pid_in_a_row_is_a_corrupt_row(leases, db) -> None:
+    leases.acquire("poll")
+    db.conn.execute("UPDATE leases SET holder_pid = ?", (2**40,))
+    with pytest.raises(StoreCorrupt) as info:
+        leases.acquire("poll")
+    assert info.value.reason == "lease_row_invalid"
+    with pytest.raises(StoreCorrupt):
+        leases.inspect("poll")
+
+
+def test_system_platform_never_raises_for_an_out_of_range_pid() -> None:
+    assert lz.SystemPlatform().is_alive(2**40, "linux:x:1") is False
+
+
+# --- out-of-range inputs ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"attempt": 2**63},
+        {"attempt": -(2**63) - 1},
+        {"phase": "\ud800"},
+        {"phase": "ok\udfff"},
+    ],
+)
+def test_out_of_range_values_are_input_errors_and_change_nothing(leases, db, rnd, updates) -> None:
+    with pytest.raises(StoreInputError):
+        leases.commit_round(rnd, expected_rev=0, expected_state="queued", updates=updates)
+    assert round_row(db)["rev"] == 0
+
+
+def test_signed_64_bit_extremes_are_accepted(leases, db, rnd) -> None:
+    leases.commit_round(
+        rnd, expected_rev=0, expected_state="queued", updates={"attempt": 2**63 - 1}
+    )
+    assert round_row(db)["attempt"] == 2**63 - 1
+
+
+@pytest.mark.parametrize("rev", [2**63, 2**64])
+def test_huge_expected_rev_is_an_input_error(leases, rnd, rev) -> None:
+    with pytest.raises(StoreInputError):
+        leases.commit_round(rnd, expected_rev=rev, expected_state="queued", updates={"phase": "x"})
+
+
+def test_unencodable_expected_state_is_an_input_error(leases, rnd) -> None:
+    with pytest.raises(StoreInputError):
+        leases.commit_round(rnd, expected_rev=0, expected_state="\ud800", updates={"phase": "x"})
+
+
+def test_ttl_is_capped(db, fc, plat) -> None:
+    lz.Leases(db, clock=fc.clock(), platform=plat, ttl=86400)
+    with pytest.raises(StoreInputError):
+        lz.Leases(db, clock=fc.clock(), platform=plat, ttl=86401)
+
+
+def test_round_ids_follow_the_shared_grammar() -> None:
+    for bad in ("rw-abcdefgh#0", "rw-abcdefgh#01", "rw-abcdefgh", "round 1", "x#1"):
+        with pytest.raises(StoreInputError):
+            lz.round_lease_name(bad)
+
+
+def test_commit_round_checks_the_round_id_grammar(leases) -> None:
+    with pytest.raises(StoreInputError):
+        leases.commit_round(
+            "rw-abcdefgh#01", expected_rev=0, expected_state="queued", updates={"phase": "x"}
+        )
+
+
+# --- default clock ------------------------------------------------------------------------
+
+
+def test_default_monotonic_clock_is_callable_and_never_goes_back() -> None:
+    first = lz.SYSTEM_CLOCK.monotonic()
+    second = lz.SYSTEM_CLOCK.monotonic()
+    assert isinstance(first, float) and second >= first
+    if sys.platform.startswith("linux"):  # counts suspend, unlike time.monotonic
+        assert abs(second - time.clock_gettime(time.CLOCK_BOOTTIME)) < 5
+
+
+# --- heartbeat parameters and failure containment ---------------------------------------
+
+
+@pytest.mark.parametrize("interval", [float("nan"), float("inf"), 300, 301, 86401, 0, -1, True])
+def test_heartbeat_interval_must_be_finite_and_below_the_ttl(leases, interval) -> None:
+    lease = leases.acquire("poll")
+    with pytest.raises(StoreInputError):
+        lz.Heartbeat(lambda: leases, lease, interval=interval)  # type: ignore[arg-type]
+
+
+def test_any_exception_in_the_heartbeat_loop_is_a_loss(leases) -> None:
+    lease = leases.acquire("poll")
+    seen: list[lz.LeaseLost] = []
+    hb = lz.Heartbeat(lambda: leases, lease, interval=0.01, on_lost=seen.append)
+
+    class Broken:
+        def wait(self, timeout: float) -> bool:
+            raise RuntimeError("wait broke")
+
+        def set(self) -> None:
+            pass
+
+        def is_set(self) -> bool:
+            return False
+
+    hb._stop = Broken()  # type: ignore[assignment]
+    hb._run()
+    assert hb.lost.is_set() and len(seen) == 1
+    assert isinstance(hb.error, lz.LeaseLost)
+
+
+def test_a_beat_after_stop_does_not_cancel_a_finished_call(leases, db) -> None:
+    lease = leases.acquire("poll")
+    called: list[lz.LeaseLost] = []
+    hb = lz.Heartbeat(lambda: leases, lease, interval=0.01, on_lost=called.append)
+    leases.release(lease)  # released first ...
+    hb.stop()  # ... then stopped: a beat racing the two must stay silent
+    assert hb.beat() is False
+    assert not hb.lost.is_set() and called == [] and hb.error is None
+
+
+def test_on_lost_exceptions_are_contained_and_recorded(leases, fc, plat, root) -> None:
+    old = leases.acquire("poll")
+    fc.advance(301)
+    other(root, fc, plat).acquire("poll")
+
+    def boom(error: lz.LeaseLost) -> None:
+        raise ValueError("callback broke")
+
+    hb = lz.Heartbeat(lambda: leases, old, interval=0.01, on_lost=boom)
+    assert hb.beat() is False
+    assert hb.lost.is_set()
+    assert isinstance(hb.callback_error, ValueError)

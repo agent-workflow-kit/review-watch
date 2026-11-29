@@ -59,7 +59,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from .sanitize import is_valid_id  # noqa: F401  (round ids are validated by the same grammar)
+from .sanitize import is_valid_id
 from .store import (
     RefNotFound,
     Store,
@@ -77,13 +77,16 @@ TERMINAL_ROUND_STATES: Final = ("posted", "failed", "rejected", "closed")
 _NAME_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#@/+=-]{0,199}")
 _TOKEN_RE: Final = re.compile(r"([0-9]{1,15})\.([0-9a-f]{32}|released)")
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
-_ROUND_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._#@+=-]{0,199}")
 # Columns a CAS commit never sets: identity, the CAS counter and the stamp it maintains.
 _PROTECTED_ROUND_COLUMNS: Final = frozenset(
     {"id", "item_id", "n", "rev", "created_at", "updated_at"}
 )
 _MAX_JOIN_SECONDS: Final = 10.0
 _FUTURE_GRACE_SECONDS: Final = 5.0
+MAX_TTL_SECONDS: Final = 86400.0
+_MAX_PID: Final = 2**31 - 1  # pid_t is a signed 32-bit integer
+_INT64_MIN: Final = -(2**63)
+_INT64_MAX: Final = 2**63 - 1
 
 
 # --- errors ----------------------------------------------------------------------------
@@ -121,12 +124,24 @@ class CasLost(LeaseError):
 # --- clocks and process identity -------------------------------------------------------
 
 
+def _default_monotonic() -> float:
+    """Monotonic seconds that keep counting while the machine sleeps where the OS offers it.
+
+    ``time.monotonic`` stops during suspend on Linux, so a holder that slept past its expiry
+    would still believe it holds the lease; ``CLOCK_BOOTTIME`` counts the suspended time.
+    """
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    if boottime is not None:
+        return time.clock_gettime(boottime)
+    return time.monotonic()
+
+
 @dataclass(frozen=True)
 class Clock:
     """Wall-clock UTC (persisted values only) and a monotonic clock (local reasoning)."""
 
     wall: Callable[[], datetime] = lambda: datetime.now(UTC)
-    monotonic: Callable[[], float] = time.monotonic
+    monotonic: Callable[[], float] = _default_monotonic
 
 
 SYSTEM_CLOCK: Final = Clock()
@@ -190,7 +205,7 @@ class SystemPlatform:
             return False
         except PermissionError:
             pass  # exists, owned by someone else
-        except OSError:
+        except (OSError, OverflowError):  # a pid no process can have is not alive
             return False
         stat = _proc_stat(pid)
         if stat is not None and stat[0] in ("Z", "X", "x"):
@@ -243,9 +258,16 @@ def check_lease_name(name: object) -> str:
 
 def round_lease_name(round_id: str) -> str:
     """The lease name of a round: ``round:<round id>``."""
-    if not isinstance(round_id, str) or _ROUND_ID_RE.fullmatch(round_id) is None:
+    if not is_valid_id("round_id", round_id):
         raise StoreInputError("round id is not a valid identifier")
     return f"round:{round_id}"
+
+
+def _check_encodable(value: str, what: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:  # a lone surrogate cannot be stored
+        raise StoreInputError(f"{what} is not valid UTF-8 text") from error
 
 
 def _parse_ts(value: object, what: str) -> datetime:
@@ -301,9 +323,9 @@ class Leases:
             isinstance(ttl, bool)
             or not isinstance(ttl, (int, float))
             or not math.isfinite(ttl)
-            or ttl <= 0
+            or not 0 < ttl <= MAX_TTL_SECONDS
         ):
-            raise StoreInputError("ttl must be a positive finite number of seconds")
+            raise StoreInputError(f"ttl must be above 0 and at most {MAX_TTL_SECONDS:.0f} seconds")
         self.store = store
         self.clock = clock
         self.platform: Platform = platform or SystemPlatform()
@@ -324,7 +346,7 @@ class Leases:
         _name, pid, start, token, renewed, expires = found
         fence = _parse_fence(token)
         _parse_ts(renewed, "renewed_at")
-        if not isinstance(pid, int) or pid < 0 or not isinstance(start, str):
+        if not isinstance(pid, int) or not 0 <= pid <= _MAX_PID or not isinstance(start, str):
             raise StoreCorrupt("leases holder columns are malformed", reason="lease_row_invalid")
         return _Row(
             name=name,
@@ -523,12 +545,13 @@ class Leases:
 
         A caller that has no lease (a human action on a round nobody holds) passes none.
         """
-        if not isinstance(round_id, str) or _ROUND_ID_RE.fullmatch(round_id) is None:
+        if not is_valid_id("round_id", round_id):
             raise StoreInputError("round id is not a valid identifier")
-        if type(expected_rev) is not int or expected_rev < 0:
-            raise StoreInputError("expected_rev must be a non-negative integer")
+        if type(expected_rev) is not int or not 0 <= expected_rev < _INT64_MAX:
+            raise StoreInputError("expected_rev must be a non-negative 63-bit integer")
         if not isinstance(expected_state, str) or not expected_state:
             raise StoreInputError("expected_state must be a non-empty string")
+        _check_encodable(expected_state, "expected_state")
         columns = self._checked_updates(updates)
         sets = ", ".join(f'"{c}" = ?' for c in columns)
         placeholders = ", ".join("?" for _ in TERMINAL_ROUND_STATES)
@@ -553,6 +576,8 @@ class Leases:
                 cur = conn.execute(sql, args)
             except sqlite3.IntegrityError as error:
                 raise StoreInputError(f"update violates a rounds constraint: {error}") from error
+            except (sqlite3.DataError, OverflowError) as error:
+                raise StoreInputError(f"update value out of range: {error}") from error
             if cur.rowcount == 1:
                 return expected_rev + 1
             now_row = conn.execute(
@@ -582,6 +607,10 @@ class Leases:
                 raise StoreInputError(f"{column!r} is not an updatable rounds column")
             if value is not None and type(value) not in (str, int):
                 raise StoreInputError(f"value for {column} must be a str, an int or None")
+            if isinstance(value, str):
+                _check_encodable(value, f"value for {column}")
+            elif isinstance(value, int) and not _INT64_MIN <= value <= _INT64_MAX:
+                raise StoreInputError(f"value for {column} is outside the signed 64-bit range")
             columns.append(column)
         return columns
 
@@ -597,7 +626,13 @@ class Heartbeat:
     On :class:`LeaseLost` (taken over) it sets :attr:`lost`, stores :attr:`error`, calls
     ``on_lost`` once and stops: the holder must then stop at once and write nothing more.
     A transient store failure (busy, I/O) is retried at the next tick, but once the lease's
-    local monotonic age reaches its ``ttl`` the heartbeat declares it lost itself.
+    local monotonic age reaches its ``ttl`` the heartbeat declares it lost itself. Any other
+    failure of the loop (including the wait) counts as a loss too.
+
+    ``interval`` must be finite and shorter than the lease's ``ttl``. Stop the heartbeat
+    *before* releasing the lease: once :meth:`stop` was called a beat never reports a loss and
+    never calls ``on_lost``, so a beat racing the end of the work cannot cancel a finished
+    call. An exception raised by ``on_lost`` is contained and kept in :attr:`callback_error`.
     """
 
     def __init__(
@@ -610,8 +645,13 @@ class Heartbeat:
         clock: Clock = SYSTEM_CLOCK,
         close_when_done: bool = False,
     ) -> None:
-        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
-            raise StoreInputError("interval must be a positive number of seconds")
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
+            or not 0 < interval < min(lease.ttl, MAX_TTL_SECONDS)
+        ):
+            raise StoreInputError("interval must be above 0 and shorter than the lease ttl")
         self._open = open_leases
         self._leases: Leases | None = None
         self.lease = lease
@@ -623,6 +663,7 @@ class Heartbeat:
         self._thread: threading.Thread | None = None
         self.lost = threading.Event()
         self.error: LeaseLost | None = None
+        self.callback_error: Exception | None = None
 
     def beat(self) -> bool:
         """One renewal. True while the lease is (still believed) held; False once lost."""
@@ -647,16 +688,25 @@ class Heartbeat:
         return False
 
     def _lose(self, error: LeaseLost) -> None:
+        if self._stop.is_set():
+            return  # stopped on purpose (before release): nothing is lost, nothing to cancel
         self.error = error
         self.lost.set()
         if self._on_lost is not None:
-            self._on_lost(error)
+            try:
+                self._on_lost(error)
+            except Exception as callback:  # a broken callback must not kill the thread
+                self.callback_error = callback
 
     def _run(self) -> None:
         try:
             while not self._stop.wait(self.interval):
                 if not self.beat():
                     break
+        except Exception as error:  # a crashed heartbeat must never look healthy
+            lost = Leases._aged_out(self.lease)
+            lost.__cause__ = error
+            self._lose(lost)
         finally:
             if self._close and self._leases is not None:
                 try:
