@@ -260,7 +260,7 @@ def _write_error(code: str, **fields: Any) -> dict[str, Any]:
     behavior: dict[str, Any] = {"error": error(code, **fields)}
     if lands is not None:
         behavior["lands"] = lands
-    return fault(command="review", mode="write", **behavior)
+    return fault(command="review", mode="write", nth=1, **behavior)
 
 
 def _unknown_then_veto() -> dict[str, Any]:

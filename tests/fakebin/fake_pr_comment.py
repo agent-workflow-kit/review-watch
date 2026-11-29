@@ -1675,19 +1675,23 @@ def fail_from(spec: dict[str, Any], backend: str | None) -> Fail:
         raise ValueError(f"unknown error fields {sorted(unknown)}")
     code, message = spec["code"], spec.get("message", spec["code"])
     details = spec.get("details")
-    lower = spec.get("lower_error")
+    absent = object()
+    lower = spec.get("lower_error", absent)
     kwargs: dict[str, Any] = {}
     if code == "audit_failed":
         kwargs.update(from_forgectl=True, write=audit_failed_pair(details))
-        lower = lower or {"code": code, "message": message, "details": details}
+        if lower is absent:
+            lower = {"code": code, "message": message, "details": details}
         details = None
-    elif code in LOWER_CODES and lower is None:
+    elif code in LOWER_CODES and lower is absent:
         lower = {"code": code, "message": message}
         for k in ("reason", "details", "retry_after"):
             if spec.get(k) is not None:
                 lower[k] = spec[k]
     elif spec.get("write") is not None:
         kwargs["write"] = tuple(spec["write"])
+    if lower is absent:
+        lower = None
     return Fail(code, message, reason=spec.get("reason"), details=details,
                 retry_after=spec.get("retry_after"), backend=backend, lower_error=lower,
                 hook=spec.get("hook"), hook_stderr=spec.get("hook_stderr"),
