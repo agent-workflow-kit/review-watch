@@ -160,7 +160,9 @@ def _start(ctx: Context) -> _Start:
                 reason="revision_changed",
                 details={"revision": base.n},
             )
-        if len(revisions) >= MAX_REVISIONS_PER_ROUND:
+        # Editor mode only: a --draft-file that equals the latest revision stores nothing, so a
+        # full round leaves the limit to the late check (when something would be stored).
+        if args.draft_file is None and len(revisions) >= MAX_REVISIONS_PER_ROUND:
             raise _invalid(
                 None,
                 "revision_limit",
@@ -461,7 +463,9 @@ def _with_path(error: CliError | StoreError, keep: Path) -> CliError:
     out = error if isinstance(error, CliError) else to_cli_error(error)
     if "path" not in out.details:
         out.details["path"] = str(keep)
-        out.message = safe_line(f"{out.message}; your edit is kept in {keep}", MESSAGE_MAX)
+        suffix = f"; your edit is kept in {keep}"
+        head = safe_line(out.message, MESSAGE_MAX - len(suffix))
+        out.message = safe_line(f"{head}{suffix}", MESSAGE_MAX)
     return out
 
 

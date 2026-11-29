@@ -277,6 +277,19 @@ def test_the_revision_limit_is_refused(world: World, tmp_path: Path) -> None:
     assert len(world.revisions()) == 50
 
 
+def test_an_unchanged_draft_file_on_a_full_round_stores_nothing(
+    world: World, tmp_path: Path
+) -> None:
+    with Store.open(world.e.root) as s:
+        for i in range(48):
+            s.add_revision(world.rid, "edit", f'{{"n": {i}}}'.encode(), author="human:me")
+        s.add_revision(world.rid, "edit", json.dumps(world.rev1()).encode(), author="human:me")
+    assert len(world.revisions()) == 50
+    code, out = world.edit("--draft-file", str(world.file(tmp_path, world.rev1())))
+    assert code == 0 and out["changed"] is False and out["revision"] == 50
+    assert len(world.revisions()) == 50
+
+
 def test_base_revision_must_be_the_latest(world: World, tmp_path: Path) -> None:
     path = str(world.file(tmp_path, changed(world.rev1(), body="x")))
     code, out = world.edit("--draft-file", path, "--base-revision", "2")
@@ -635,6 +648,7 @@ def test_a_full_round_is_refused_before_the_editor_opens(
 def test_a_store_failure_after_the_editor_keeps_and_names_the_file(
     world: World, tty: None, monkeypatch: pytest.MonkeyPatch, which: str
 ) -> None:
+    from review_watch import leases as leases_mod
     from review_watch import store as store_mod
 
     monkeypatch.setenv("EDITOR", "ed")
@@ -642,7 +656,7 @@ def test_a_store_failure_after_the_editor_keeps_and_names_the_file(
     raised: dict[str, Exception] = {
         "limit": store_mod.RevisionLimit("full"),
         "busy": store_mod.StoreBusy("busy"),
-        "lease": store_mod.StoreError("lease", reason="lease_lost"),
+        "lease": leases_mod.LeaseLost("lease"),
     }
 
     def boom(*a: Any, **k: Any) -> Any:
@@ -655,8 +669,30 @@ def test_a_store_failure_after_the_editor_keeps_and_names_the_file(
     assert str(kept) in out["error"]["message"]
     if which == "limit":
         assert (code, *reason(out)) == (2, "usage", "invalid_draft")
+        assert out["error"]["details"]["cause"] == "revision_limit"
     if which == "busy":
         assert (code, *reason(out)) == (12, "failed", "store_busy")
+    if which == "lease":
+        assert (code, *reason(out)) == (20, "refused", "lease_lost")
+
+
+def test_a_long_store_failure_message_still_names_the_kept_file(
+    world: World, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch import leases as leases_mod
+    from review_watch import store as store_mod
+
+    monkeypatch.setenv("EDITOR", "ed")
+    _edit_body(world)
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise leases_mod.LeaseLost("x" * 2000)
+
+    monkeypatch.setattr(store_mod.Store, "add_revision", boom)
+    code, out = world.edit_tty()
+    (kept,) = private_files(world)
+    assert code != 0 and str(kept) in out["error"]["message"]
+    assert out["error"]["message"].endswith(f"your edit is kept in {kept}")
 
 
 def test_an_interrupt_after_the_editor_names_the_kept_file_on_stderr(
