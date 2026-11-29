@@ -616,3 +616,21 @@ def test_calls_are_recorded_with_command_and_env(tool: FakeTool) -> None:
 def test_the_shim_runs_the_fake_isolated(tool: FakeTool) -> None:
     shim = tool.state_dir.parent.parent / "bin" / "review-run"
     assert " -I " in shim.read_text(encoding="utf-8")
+
+
+def test_state_is_kept_in_the_state_dir_and_a_failed_call_changes_nothing(tool: FakeTool) -> None:
+    scenario_before = (tool.state_dir / "scenario.json").read_text(encoding="utf-8")
+    launch()
+    saved = json.loads((tool.state_dir / "state.json").read_text(encoding="utf-8"))
+    assert len(saved["created"]) == 1
+    # a call that fails after allocating an id (the previous run is of another PR) saves nothing
+    rr(
+        "run",
+        "github.com/o/r#9",
+        "--json",
+        "--no-wait",
+        "--previous",
+        saved["created"][0]["run_id"],
+    )
+    assert json.loads((tool.state_dir / "state.json").read_text(encoding="utf-8")) == saved
+    assert (tool.state_dir / "scenario.json").read_text(encoding="utf-8") == scenario_before

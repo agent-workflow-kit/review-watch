@@ -17,6 +17,9 @@ Convention every fake (forgectl, review-run, jobsctl, pr-comment, gatectl) follo
   (crontab, tmux, ssh-add, launchctl); those are never run, even as fakes. Tool names are
   lower-case (``[a-z0-9][a-z0-9_-]*``, so ``Tmux`` and ``tmux.exe`` are refused too) and never
   ``sh``, ``bash``, ``zsh``, ``dash``, ``env`` or ``python*``.
+- A fake that must remember what an earlier call did (a created run or job) keeps it with
+  ``FakeRun.state()`` (``<state_dir>/state.json``, saved only when the call succeeds); the scenario
+  file stays the test's and is never written by the fake.
 - A fake that reads stdin records it (``FakeRun.record(stdin=...)``, ``Invocation.stdin``).
 - Everything lives in per-test temp dirs; nothing is written elsewhere. Decoding is UTF-8 with
   surrogateescape.
