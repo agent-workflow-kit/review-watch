@@ -39,7 +39,7 @@ MODULES = parse_module_map((ROOT / "docs" / "plan.md").read_text(encoding="utf-8
 
 
 def test_module_map_parser_finds_every_row() -> None:
-    assert len(MODULES) == 20
+    assert len(MODULES) == 21
     assert {"sanitize", "log", "audit"} <= set(MODULES)
 
 
