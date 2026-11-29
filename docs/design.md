@@ -78,7 +78,8 @@ No third-party behavior is wrapped directly: git-host behavior is forgectl's, an
 | `config` | Pydantic models, drop-ins, precedence, per-repo overrides, the stricter-only rule |
 | `store` | SQLite access, migrations, leases with a heartbeat, compare-and-set transitions |
 | `discover` | host listing, snapshots, scope, identity, skip rules, item matching |
-| `tiers` | deterministic risk tiers, the path matcher, fact binding and the hard rules |
+| `pathmatch` | the one path matcher and glob validator: `compile_veto`, `compile_allowlist`, `compile_repo_id`, `matches_any`, `all_match`, `check_path` |
+| `tiers` | deterministic risk tiers, fact binding and the hard rules |
 | `rounds` | the state machine, caps, the daily limit, retries, staleness |
 | `launch` | jobsctl submission or inline `--no-wait` starts, capacity |
 | `finalize` | reading review-run, the run-outcomes table, copying drafts, resolving held jobs, cancel |

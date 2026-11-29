@@ -32,7 +32,10 @@ __all__ = [
     "InvalidPath",
     "all_match",
     "check_path",
+    "compile_allowlist",
     "compile_glob",
+    "compile_repo_id",
+    "compile_veto",
     "matches_any",
     "validate_allowlist_glob",
     "validate_glob",
@@ -76,7 +79,9 @@ def validate_glob(pattern: str) -> str:
         raise ValueError("must not have a . or .. segment")
     for seg in segments:
         if _DOUBLE in seg and seg != _DOUBLE:
-            raise ValueError("** is allowed only as a whole segment")
+            raise ValueError(
+                "`**` may appear only as a whole segment, and a segment may have at most three `*`"
+            )
         if seg != _DOUBLE and seg.count("*") > 3:
             raise ValueError("a segment may have at most three *")
     if segments.count(_DOUBLE) > 3:
@@ -95,12 +100,16 @@ def validate_allowlist_glob(pattern: str) -> str:
 def check_path(path: str) -> str:
     """Return ``path`` if it is a plain repo-relative path; raise :class:`InvalidPath` if not.
 
-    Refused: empty, longer than 4096 characters, starting with ``"`` (a quoted path), any
-    backslash, any control (Cc) or surrogate (Cs) character (this covers NUL, newline and
-    DEL), a leading or trailing ``/``, an empty segment, and a ``.`` or ``..`` segment.
+    Refused: a non-``str`` (``None``, ``int``, ``bytes``), empty, longer than 4096 characters
+    (characters, not bytes), starting with ``"`` (a quoted path), any backslash, any control
+    (Cc) or lone surrogate (Cs) character (this covers NUL, newline and DEL), a leading or
+    trailing ``/``, an empty segment, and a ``.`` or ``..`` segment.
     Git never reports such a path; accepting one could make a veto compare against a
-    different path than the one acted on.
+    different path than the one acted on. This is not a sanitizer: bidirectional marks pass,
+    and there is no Unicode normalization.
     """
+    if not isinstance(path, str):
+        raise InvalidPath(f"path is not a string ({type(path).__name__})")
     if not path:
         raise InvalidPath("path is empty")
     if len(path) > MAX_PATH_CHARS:
@@ -148,15 +157,30 @@ def _segment_match(pat: str, text: str) -> bool:
 
 @dataclass(frozen=True)
 class Glob:
-    """A validated, compiled glob. Build with :func:`compile_glob`."""
+    """A validated, compiled glob. Build with :func:`compile_veto`, :func:`compile_allowlist`
+    or :func:`compile_repo_id`; a hand-built one is revalidated and must be consistent."""
 
     pattern: str
     segments: tuple[str, ...]
     fold: bool
 
+    def __post_init__(self) -> None:
+        validate_glob(self.pattern)
+        text = self.pattern.translate(_FOLD) if self.fold else self.pattern
+        base = tuple(text.split("/"))
+        allowed = [base]
+        if "/" not in self.pattern:
+            allowed.append((_DOUBLE, *base))
+        if self.segments not in allowed:
+            raise ValueError("segments do not match the pattern and fold flag")
+
     def matches(self, path: str) -> bool:
         """Whether ``path`` matches; :class:`InvalidPath` if the path fails the raw check."""
         check_path(path)
+        return self._matches(path)
+
+    def _matches(self, path: str) -> bool:
+        """Match an already checked path (callers validate once, not once per glob)."""
         text = path.translate(_FOLD) if self.fold else path
         segs = self.segments
         n = len(segs)
@@ -186,7 +210,9 @@ class Glob:
 def compile_glob(
     pattern: str, *, fold: bool, any_depth: bool = True, require_slash: bool = False
 ) -> Glob:
-    """Validate and compile ``pattern``; ``ValueError`` if it breaks a validation rule.
+    """General compiler behind the three fixed constructors; callers use those instead.
+
+    Validate and compile ``pattern``; ``ValueError`` if it breaks a validation rule.
 
     ``fold`` is ASCII case folding (vetoes and repo ids: True; ``auto_approve.paths``: False).
     ``any_depth`` is the rule that a pattern without ``/`` matches the last segment anywhere
@@ -203,7 +229,31 @@ def compile_glob(
     return Glob(pattern, segments, fold)
 
 
+def compile_veto(pattern: str) -> Glob:
+    """``off_limits`` and ``tiers.sensitive_globs``: ASCII-folded, any depth without ``/``."""
+    return compile_glob(pattern, fold=True, any_depth=True)
+
+
+def compile_allowlist(pattern: str) -> Glob:
+    """``auto_approve.paths``: exact (no folding), anchored, the entry must contain ``/``."""
+    return compile_glob(pattern, fold=False, any_depth=False, require_slash=True)
+
+
+def compile_repo_id(pattern: str) -> Glob:
+    """Repo-id globs (``include``, ``exclude``): ASCII-folded, no any-depth rule."""
+    return compile_glob(pattern, fold=True, any_depth=False)
+
+
 def _paths(path: str, previous_path: str | None) -> list[str]:
+    """The changed paths, all checked (a bad one raises).
+
+    ``previous_path=None`` means "not a rename", so it cannot be told from a rename whose
+    previous path is missing. Callers must treat ``status == "renamed"`` with a null
+    ``previous_path`` as a failed raw-path check (``input_missing`` in the tier,
+    ``facts_unbound`` in the hard rules) before calling.
+    """
+    # todo(#18): tiers must reject renamed with null previous_path (input_missing)
+    # todo(#19): hard rules must reject renamed with null previous_path (facts_unbound)
     paths = [path] if previous_path is None else [path, previous_path]
     for p in paths:  # check both before matching anything: a bad one must raise
         check_path(p)
@@ -213,7 +263,7 @@ def _paths(path: str, previous_path: str | None) -> list[str]:
 def matches_any(globs: Iterable[Glob], path: str, previous_path: str | None = None) -> bool:
     """Veto question: does any glob match ``path`` or, for a rename, ``previous_path``?"""
     paths = _paths(path, previous_path)
-    return any(g.matches(p) for g in globs for p in paths)
+    return any(g._matches(p) for g in globs for p in paths)
 
 
 def all_match(globs: Sequence[Glob], path: str, previous_path: str | None = None) -> bool:
@@ -223,4 +273,4 @@ def all_match(globs: Sequence[Glob], path: str, previous_path: str | None = None
     globs nothing is covered.
     """
     paths = _paths(path, previous_path)
-    return all(any(g.matches(p) for g in globs) for p in paths)
+    return all(any(g._matches(p) for g in globs) for p in paths)

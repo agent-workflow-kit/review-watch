@@ -447,3 +447,79 @@ def test_fold_property_matches_lowercased_reference_for_ascii() -> None:
         assert compile_glob(p, fold=True, any_depth=False).matches(s) == _ref(
             p.lower(), s.lower(), False
         )
+
+
+# --- round 1 review items -------------------------------------------------------------------
+
+
+def test_default_off_limits_match_the_issue_golden_paths() -> None:
+    from review_watch.config import DEFAULT_OFF_LIMITS
+
+    globs = [compile_glob(p, fold=True) for p in DEFAULT_OFF_LIMITS]
+    for path in [
+        "src/Auth/login.py",
+        "sub/.vscode/tasks.json",
+        "packages/a/.cursor/rules/x.mdc",
+        "packages/a/.husky/pre-commit",
+        "sub/.devcontainer/devcontainer.json",
+        ".gemini/settings.json",
+        ".windsurfrules",
+        ".circleci/config.yml",
+    ]:
+        assert matches_any(globs, path), path
+    assert not matches_any(globs, "sub/.circleci/config.yml")
+
+
+def test_compile_veto_folds_and_matches_at_any_depth() -> None:
+    g = pm.compile_veto("secret.txt")
+    assert g.matches("a/b/SECRET.txt")
+    assert pm.compile_veto("docs/**").matches("Docs/x.md")
+    assert not pm.compile_veto("docs/**").matches("a/docs/x.md")  # slash: anchored
+
+
+def test_compile_allowlist_is_exact_anchored_and_needs_a_slash() -> None:
+    g = pm.compile_allowlist("docs/**")
+    assert g.matches("docs/x.md")
+    assert not g.matches("Docs/x.md")
+    assert not g.matches("a/docs/x.md")
+    with pytest.raises(ValueError, match="/"):
+        pm.compile_allowlist("x.md")
+
+
+def test_compile_repo_id_folds_and_has_no_any_depth() -> None:
+    g = pm.compile_repo_id("secret")
+    assert g.matches("SECRET")
+    assert not g.matches("h/secret")
+    assert pm.compile_repo_id("Git.Example.com/**").matches("git.example.com/o/r")
+    with pytest.raises(ValueError):
+        pm.compile_repo_id("a/{b}")
+
+
+@pytest.mark.parametrize("value", [None, 5, b"a/b", ["a"]])
+def test_non_str_paths_raise_invalid_path(value: object) -> None:
+    with pytest.raises(InvalidPath):
+        check_path(value)  # type: ignore[arg-type]
+    g = [pm.compile_veto("a")]
+    with pytest.raises(InvalidPath):
+        matches_any(g, value, "a")  # type: ignore[arg-type]
+    if value is not None:  # None as previous_path means "not a rename"
+        with pytest.raises(InvalidPath):
+            matches_any(g, "a", value)  # type: ignore[arg-type]
+        with pytest.raises(InvalidPath):
+            pm.all_match(g, "a", value)  # type: ignore[arg-type]
+
+
+def test_hand_built_glob_with_inconsistent_segments_is_refused() -> None:
+    with pytest.raises(ValueError):
+        pm.Glob("a/b", ("a", "c"), False)
+    with pytest.raises(ValueError):
+        pm.Glob("a[b]", ("a[b]",), False)
+    with pytest.raises(ValueError):
+        pm.Glob("A/b", ("A", "b"), True)  # fold=True needs folded segments
+    assert pm.Glob("A/b", ("a", "b"), True).matches("a/b")  # a consistent one is accepted
+    assert pm.Glob("a", ("**", "a"), False).matches("x/a")
+
+
+def test_triple_star_message_is_precise() -> None:
+    with pytest.raises(ValueError, match="only as a whole segment.*at most three"):
+        validate_glob("***")
