@@ -629,10 +629,16 @@ class Heartbeat:
     local monotonic age reaches its ``ttl`` the heartbeat declares it lost itself. Any other
     failure of the loop (including the wait) counts as a loss too.
 
-    ``interval`` must be finite and shorter than the lease's ``ttl``. Stop the heartbeat
+    ``interval`` must be finite, above 0 and at most half the lease's ``ttl`` (so one missed
+    beat still leaves time to renew). Stop the heartbeat
     *before* releasing the lease: once :meth:`stop` was called a beat never reports a loss and
     never calls ``on_lost``, so a beat racing the end of the work cannot cancel a finished
     call. An exception raised by ``on_lost`` is contained and kept in :attr:`callback_error`.
+
+    After :meth:`stop`, :attr:`lost`, :attr:`error` and the return value of :meth:`beat` are
+    not authoritative: a takeover seen by a beat in flight is dropped, and a release followed
+    by stop must not look like a loss. Callers rely on ``commit_round(lease=...)`` or
+    ``ensure_held`` for the final word on whether the lease is still held.
     """
 
     def __init__(
@@ -649,9 +655,9 @@ class Heartbeat:
             isinstance(interval, bool)
             or not isinstance(interval, (int, float))
             or not math.isfinite(interval)
-            or not 0 < interval < min(lease.ttl, MAX_TTL_SECONDS)
+            or not 0 < interval <= min(lease.ttl, MAX_TTL_SECONDS) / 2
         ):
-            raise StoreInputError("interval must be above 0 and shorter than the lease ttl")
+            raise StoreInputError("interval must be above 0 and at most half the lease ttl")
         self._open = open_leases
         self._leases: Leases | None = None
         self.lease = lease
@@ -666,7 +672,11 @@ class Heartbeat:
         self.callback_error: Exception | None = None
 
     def beat(self) -> bool:
-        """One renewal. True while the lease is (still believed) held; False once lost."""
+        """One renewal. True while the lease is (still believed) held; False once lost.
+
+        Before :meth:`stop` only: after stop a loss is not recorded (see :meth:`_lose`), so the
+        return value is then not authoritative; use ``commit_round(lease=...)``/``ensure_held``.
+        """
         if self.lost.is_set():
             return False
         try:
@@ -689,7 +699,10 @@ class Heartbeat:
 
     def _lose(self, error: LeaseLost) -> None:
         if self._stop.is_set():
-            return  # stopped on purpose (before release): nothing is lost, nothing to cancel
+            # Stopped on purpose (before release): nothing is lost, nothing to cancel. This also
+            # drops a takeover seen by a beat in flight; after stop() ``lost``/``error`` are not
+            # authoritative, ``commit_round(lease=...)``/``ensure_held`` decide.
+            return
         self.error = error
         self.lost.set()
         if self._on_lost is not None:

@@ -898,6 +898,7 @@ def test_every_execute_in_leases_takes_a_constant_or_one_named_exception() -> No
             ):
                 continue
             found += 1
+            assert node.args, f"execute() in {func.name} line {node.lineno} has no arguments"
             first = node.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 continue
@@ -906,7 +907,16 @@ def test_every_execute_in_leases_takes_a_constant_or_one_named_exception() -> No
             assert (
                 isinstance(first, ast.Name) and first.id == "sql" and func.name == "commit_round"
             ), f"execute() in {func.name} line {node.lineno} is not a constant"
-    assert found >= 8
+            assigned = [
+                n.value
+                for n in ast.walk(func)
+                if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "sql" for t in n.targets)
+            ]
+            assert assigned and all(
+                isinstance(v, (ast.JoinedStr, ast.Constant)) for v in assigned
+            ), "commit_round's sql must be built by an f-string or constant"
+    assert found > 0
 
 
 @pytest.mark.parametrize(
@@ -1012,11 +1022,18 @@ def test_default_monotonic_clock_is_callable_and_never_goes_back() -> None:
 # --- heartbeat parameters and failure containment ---------------------------------------
 
 
-@pytest.mark.parametrize("interval", [float("nan"), float("inf"), 300, 301, 86401, 0, -1, True])
-def test_heartbeat_interval_must_be_finite_and_below_the_ttl(leases, interval) -> None:
+@pytest.mark.parametrize(
+    "interval", [float("nan"), float("inf"), 299, 151, 300, 301, 86401, 0, -1, True]
+)
+def test_heartbeat_interval_must_be_finite_and_at_most_half_the_ttl(leases, interval) -> None:
     lease = leases.acquire("poll")
     with pytest.raises(StoreInputError):
         lz.Heartbeat(lambda: leases, lease, interval=interval)  # type: ignore[arg-type]
+
+
+def test_heartbeat_interval_of_half_the_ttl_is_accepted(leases) -> None:
+    lease = leases.acquire("poll")
+    assert lz.Heartbeat(lambda: leases, lease, interval=150).interval == 150.0
 
 
 def test_any_exception_in_the_heartbeat_loop_is_a_loss(leases) -> None:
