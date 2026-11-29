@@ -39,6 +39,8 @@ from .command import CommandResult, Context, Handler
 from .config import load_config
 from .cron import cron_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
+from .poll import poll_command
+from .readcmds import list_command, show_command, status_command
 from .render import PROG, Output
 from .sanitize import is_valid_id
 
@@ -420,11 +422,11 @@ def not_implemented(ctx: Context) -> CommandResult:
 
 HANDLERS: dict[str, Handler] = {name: not_implemented for name in COMMANDS}
 HANDLERS["cron"] = cron_command
+HANDLERS["poll"] = poll_command
+HANDLERS["list"] = list_command
+HANDLERS["show"] = show_command
+HANDLERS["status"] = status_command
 # Registration: one line per command, added by the issue that owns it (import above, line here).
-#   HANDLERS["poll"] = poll_command        # TODO(#28) the poll cycle; #16 for --no-start
-#   HANDLERS["list"] = list_command        # TODO(#16)
-#   HANDLERS["show"] = show_command        # TODO(#16)
-#   HANDLERS["status"] = status_command    # TODO(#16)
 #   HANDLERS["logs"] = logs_command        # TODO(#28)
 #   HANDLERS["edit"] = edit_command        # TODO(#30)
 #   HANDLERS["accept"] = accept_command    # TODO(#31)
@@ -434,8 +436,8 @@ HANDLERS["cron"] = cron_command
 #   HANDLERS["export"] = export_command    # TODO(#35)
 #   HANDLERS["prune"] = prune_command      # TODO(#35)
 #   HANDLERS["browse"] = browse_command    # TODO(#36)
-# The store's errors are already mapped (errors.py). Handlers open the store themselves;
-# TODO(#16): decide there whether list and status print empty or exit 10 on a missing store.
+# The store's errors are already mapped (errors.py). Handlers open the store themselves.
+# poll: --no-start only (#16); the full cycle is TODO(#28).
 
 
 # --- the run ---------------------------------------------------------------------------

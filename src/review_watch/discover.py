@@ -912,6 +912,54 @@ def _fetch_snapshot(
     )  # fmt: skip
 
 
+@dataclass(frozen=True)
+class PrRead:
+    """One ``forgectl show`` of a pull request, bound to the item it was asked for: the same
+    ``pr_id``, a state of ``open``, ``closed`` or ``merged``. Only what the item closure reads
+    is kept (no title, no body)."""
+
+    pr: str
+    pr_id: str
+    state: str
+
+
+def fetch_pr_read(
+    cmd: Sequence[str],
+    pr: str,
+    pr_id: str,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> PrRead | HostFailure:
+    """``forgectl show <pr> --json`` for a stored item's pull request (item closure).
+
+    A failure (an error, a timeout, a reply that breaks the contract or names another
+    ``pr_id``) is a :class:`HostFailure` for this one read; nothing is inferred from it.
+    ``tool_missing`` raises.
+    """
+    host = pr.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        if len(pr) > MAX_REPO_ID_CHARS + 16 or _PR_RE.fullmatch(pr) is None:
+            return _failure(host, "invalid_pr", "not a valid pull request reference", health)
+        reply = _call(cmd, ["--json", "show", pr], host, health, cancel)
+        if reply.failure is not None:
+            return reply.failure
+        assert reply.doc is not None
+        if reply.partial:
+            return _failure(host, "partial_results", "forgectl reported partial results", health)
+        doc = reply.doc
+        got_id = validate_id("pr_id", _need(doc, "pr_id", "show"), lower_tool=TOOL, field="pr_id")
+        if got_id != pr_id:
+            raise _mismatch("pr_id", "binding", got_id)
+        state = _need(doc, "state", "show")
+        if not isinstance(state, str) or state not in _SNAPSHOT_STATES:
+            raise _mismatch("state", "state", state)
+        return PrRead(pr=pr, pr_id=got_id, state=state)
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
 # --- the cycle's discovery --------------------------------------------------------------------
 
 
