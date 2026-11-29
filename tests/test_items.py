@@ -1390,6 +1390,34 @@ def test_hook_veto_survives_another_skip_at_the_same_head(book: it.Items) -> Non
     assert (got.state, got.skip_reason, got.vetoed_head) == ("skipped", "hook_veto", SHA)
 
 
+@pytest.mark.parametrize(
+    "mutate,cand,reason",
+    [
+        (
+            lambda d: d.update(author={"id": "1001", "login": "a", "is_bot": True}),
+            lambda: candidate(updated_at=T1, author_is_bot=True),
+            "bot_author",
+        ),
+        (
+            lambda d: d.update(author={"id": "9000", "login": "a", "is_bot": False}),
+            lambda: candidate(updated_at=T1, author_id="9000"),
+            "own_pr",
+        ),
+    ],
+)
+def test_permanent_skip_displaces_a_veto_at_the_same_head(
+    book: it.Items, mutate: Any, cand: Any, reason: str
+) -> None:
+    apply(book)
+    item = only(book).id
+    go(book, item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
+    d = doc()
+    mutate(d)
+    apply(book, taken(d, cand(), updated=T1))
+    got = book.get(item)
+    assert (got.state, got.skip_reason) == ("skipped", reason)
+
+
 def test_hook_veto_is_replaced_by_a_skip_at_a_new_head(book: it.Items) -> None:
     apply(book)
     item = only(book).id

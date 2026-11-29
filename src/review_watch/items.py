@@ -1119,8 +1119,8 @@ class Items:
             )
             if decision.outcome == "skip" and decision.reason not in {None, item.skip_reason}:
                 assert decision.reason is not None
-                if veto_holds:
-                    return []  # another skip reason never displaces a veto at the same head
+                if veto_holds and decision.reason not in PERMANENT_SKIPS:
+                    return []  # a transient skip never displaces a veto at the same head
                 return [self._reskip(item, decision.reason)]
             if decision.outcome == "open":
                 if veto_holds:
