@@ -1,0 +1,115 @@
+{
+  "tool": "pr-comment",
+  "tag": "v0.39.1",
+  "commit": "80b83ab33c7580ab8ece2305cc3df5bae7b3b780",
+  "files": {
+    "defs.json": {
+      "source": "schemas/defs.json",
+      "sha256": "20cb1692802be2118d5b7bb0ca545a38d86000434d7e7fcfa68af12df61a8c9d"
+    },
+    "review-draft.json": {
+      "source": "schemas/review-draft.json",
+      "sha256": "e47d92ccdaa023dba510f1e8c3fce58b4ff9dcd0dbb4f55f6eeaff8c7b01369e"
+    },
+    "cli/review.json": {
+      "source": "schemas/cli/review.json",
+      "sha256": "6f097d2923304279385f99249c16a428dc9e5cc7847e950122ac3c8967c3630c"
+    },
+    "cli/draft-check.json": {
+      "source": "schemas/cli/draft-check.json",
+      "sha256": "a280706948885bc9a7acaff1aa47924710b9eb4ec7eaebc41e916af70ec7dc7f"
+    },
+    "cli/error.json": {
+      "source": "schemas/cli/error.json",
+      "sha256": "5712814ccd76e66b7069a841d163de4e4900f3e7a936cbab29031eef87f80267"
+    },
+    "golden/review-result.json": {
+      "source": "tests/golden/review/result.json",
+      "sha256": "27120c69cd7f9bffb986b97ef6393c515dde2c53d6f9c8b118213bffc4cb2ea2"
+    },
+    "golden/review-dry-run.json": {
+      "source": "tests/golden/review/dry-run.json",
+      "sha256": "392e38e031ed7645f217fcf3353fa3180548753f04760b8531529db2bb0c8092"
+    },
+    "golden/review-approve-dry-run.json": {
+      "source": "tests/golden/review/approve-dry-run.json",
+      "sha256": "e228ef4df5245b96aee55ccafe46e5e45185eb918cac0711f5c0a5b497f79f88"
+    },
+    "golden/draft-check-valid.json": {
+      "source": "tests/golden/draft/check-valid.json",
+      "sha256": "a5401e74f1f2a73b3227ba6bf1272e19514ffd204ff7485bd0f11773db3e46ee"
+    },
+    "golden/draft-check-schema-error.json": {
+      "source": "tests/golden/draft/check-schema-error.json",
+      "sha256": "6166efe31617c0387e874e0ad76a7ee576dc19efd3b21d3e81a77ed12ccb5ebc"
+    },
+    "golden/draft-check-invalid-text.json": {
+      "source": "tests/golden/draft/check-invalid-text.json",
+      "sha256": "238a859bfd51756546414b2588b96a036dcd574495e013725074d5d2927fd5f5"
+    },
+    "golden/draft-check-unreadable.json": {
+      "source": "tests/golden/draft/check-unreadable.json",
+      "sha256": "cef6b7b52f1ff1604561e71dc845838ff69daa0c04aa8f42bde874d2c7d2d785"
+    },
+    "golden/draft-rule-errors.json": {
+      "source": "tests/golden/draft/rule-errors.json",
+      "sha256": "7cced60ff53a4599bf4d682ca47e98aa40c760d384fd6d1a5a2cd306f358730a"
+    },
+    "golden/draft-error-envelope.json": {
+      "source": "tests/golden/draft/error-envelope.json",
+      "sha256": "b8d11baba06c28c9a1bcff914a28ecbfb5d691825fedaa1be25569c8e52dc217"
+    },
+    "golden/error-exit-01-internal.json": {
+      "source": "tests/golden/errors/exit-01-internal.json",
+      "sha256": "817df9ea51c50ec82901095ac1fd6c08c4ca8bc5215c08b63811b996429a0ee2"
+    },
+    "golden/error-exit-02-invalid-draft.json": {
+      "source": "tests/golden/errors/exit-02-invalid-draft.json",
+      "sha256": "fbeb7e4ebc89af631abf0b6c643376b77ba4390232f713508f4ba865ae2c742e"
+    },
+    "golden/error-exit-02-usage.json": {
+      "source": "tests/golden/errors/exit-02-usage.json",
+      "sha256": "5c37a00fee060daeb399dcb278ad68853c26a4b71926ebfdbbb1ad663631331b"
+    },
+    "golden/error-exit-10-not-found.json": {
+      "source": "tests/golden/errors/exit-10-not-found.json",
+      "sha256": "d97b038414cb4fc747270ff2983f019242a433b5bcd657feabc78af453c46a7e"
+    },
+    "golden/error-exit-11-vetoed.json": {
+      "source": "tests/golden/errors/exit-11-vetoed.json",
+      "sha256": "51ed1fb5fc6374a7e67d5050028dde32a9cc30e235799cf06cc2259e7e290122"
+    },
+    "golden/error-exit-12-host-rejected-leftover.json": {
+      "source": "tests/golden/errors/exit-12-host-rejected-leftover.json",
+      "sha256": "e156e30a6b23ce25ba8d860b25d8498b0ec164d3e73828dbcfeeec8323249b98"
+    },
+    "golden/error-exit-12-outcome-partial-github.json": {
+      "source": "tests/golden/errors/exit-12-outcome-partial-github.json",
+      "sha256": "8510195f405ef0c2adbd0f76f164dfdafd2748cd9f799b10f8760be80a5ab0c5"
+    },
+    "golden/error-exit-12-outcome-partial-gitlab.json": {
+      "source": "tests/golden/errors/exit-12-outcome-partial-gitlab.json",
+      "sha256": "2232e012587b942f8ec6e4effe90f4b1f548e4377bf3d9a75d5700a309564043"
+    },
+    "golden/error-exit-12-outcome-unknown.json": {
+      "source": "tests/golden/errors/exit-12-outcome-unknown.json",
+      "sha256": "c172a212f42afafc445e840e50430a2abb7b311abc582358012449d571b934ee"
+    },
+    "golden/error-exit-12-rate-limited.json": {
+      "source": "tests/golden/errors/exit-12-rate-limited.json",
+      "sha256": "ae65b62739a6482e29408241e29e7cb2c4642cddeca92fd56506b59fd2137d3b"
+    },
+    "golden/error-exit-13-confirmation-required.json": {
+      "source": "tests/golden/errors/exit-13-confirmation-required.json",
+      "sha256": "b861d052495f1e9ffa231d032b6ff1dc23bf1ccff623a463ad1c7d58f7148576"
+    },
+    "golden/error-exit-13-escalated.json": {
+      "source": "tests/golden/errors/exit-13-escalated.json",
+      "sha256": "db1581046263b57cfba4f80b278551404ea662ba8bd057e2ab08a881eaac45c7"
+    },
+    "golden/error-exit-20-stale-head.json": {
+      "source": "tests/golden/errors/exit-20-stale-head.json",
+      "sha256": "67bd58bf9cc0d14320a25d0a53fb18836c232abb0411b10a39c785e4bc1164e5"
+    }
+  }
+}
