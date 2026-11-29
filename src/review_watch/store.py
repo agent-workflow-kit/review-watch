@@ -439,8 +439,36 @@ _V1: Final = Migration(
     ),
 )
 
+# Issue #15 (items): a compare-and-set revision per item, the snapshot bookkeeping snapshot
+# selection reads (``last_snapshot_at`` is wall-clock epoch seconds, like ``prs.last_failed_at``),
+# the request state's observation time (the GitLab re-request rule), the listed ``updated_at`` of
+# a pull request (selection compares it as an instant) and ``meta`` (one-row facts such as the
+# trust fingerprint of the skip rules).
+_V2: Final = Migration(
+    2,
+    "items: revision, snapshot bookkeeping, listed updated_at, meta",
+    (
+        "ALTER TABLE items ADD COLUMN rev INTEGER NOT NULL DEFAULT 0"
+        " CHECK (typeof(rev) = 'integer' AND rev >= 0)",
+        "ALTER TABLE items ADD COLUMN last_snapshot_at REAL",
+        "ALTER TABLE items ADD COLUMN posted_since_snapshot INTEGER NOT NULL DEFAULT 0"
+        " CHECK (posted_since_snapshot IN (0, 1))",
+        "ALTER TABLE items ADD COLUMN needs_snapshot INTEGER NOT NULL DEFAULT 0"
+        " CHECK (needs_snapshot IN (0, 1))",
+        "ALTER TABLE items ADD COLUMN request_seen_at TEXT",
+        "ALTER TABLE prs ADD COLUMN listed_updated_at TEXT",
+        "ALTER TABLE prs ADD COLUMN last_failed_at REAL",
+        """CREATE TABLE meta (
+            key TEXT PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        "PRAGMA user_version = 2",
+    ),
+)
+
 # Append-only: never edit or reorder a released migration; add the next number.
-MIGRATIONS: tuple[Migration, ...] = (_V1,)
+MIGRATIONS: tuple[Migration, ...] = (_V1, _V2)
 
 
 def latest_version() -> int:
@@ -1123,6 +1151,10 @@ class Store:
 
     def _now(self) -> str:
         return check_ts(self._clock())
+
+    def now(self) -> str:
+        """The store's clock as a stored timestamp (writers of item rows use it)."""
+        return self._now()
 
     # -- references ------------------------------------------------------------------------
 
