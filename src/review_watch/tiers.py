@@ -5,8 +5,8 @@ that triggered. The tier is the maximum over independent rules. Every ambiguity 
 higher tier: an unknown, malformed or contradictory fact is tier 3 (``input_missing``), never a
 quiet default. Model output (``model_risk``) can only raise the tier.
 
-The hard rules and fact binding (``TODO(#19)``, ``TODO(#21)``) build the facts from forgectl's
-answers and import this module; nothing here reads a host, a file or the clock.
+The hard rules (``hardrules``, #19) import this module; fact binding (``TODO(#33)``) builds the
+facts from forgectl's answers. Nothing here reads a host, a file or the clock.
 """
 
 from __future__ import annotations
@@ -357,3 +357,8 @@ def compute_tier(facts: TierFacts, config: TierConfig) -> TierResult:
 
     reasons = tuple(c for c in REASON_TIER if c in r)
     return TierResult(max((REASON_TIER[c] for c in reasons), default=0), reasons)
+
+
+def over_caps(files: Sequence[object], changed_files: object) -> bool:
+    """True when matching paths is not bounded (the caps of Risk tiers); the hard rules reuse it."""
+    return _over_caps(files, changed_files)
