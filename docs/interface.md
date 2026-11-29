@@ -736,7 +736,7 @@ Both files are written by one module each (`log`, `audit`) and share these rules
 
 ### Log and audit error reasons
 
-The writers raise the reasons below. The `error_reason` enum in `schemas/` does not list them yet; #10 owns the schema change and the mapping of each to the error envelope, and until then this table is the contract.
+The writers raise the reasons below. The `error_reason` enum in `schemas/` lists the store reasons but does not list these yet; #10 owns the schema change and the mapping of each to the error envelope, and until then this table is the contract. Until the enum gains them, an audit outcome's `result.reason` for any of these (`log_busy`, `log_io`, `log_disk_full`, `invalid_record`, `record_too_large`, `hardlinked`) is written as null; a store reason is kept.
 
 | Exit | `code` | `reason` | When |
 |---|---|---|---|

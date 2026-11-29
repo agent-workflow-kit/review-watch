@@ -206,6 +206,18 @@ def test_finish_is_total_each_bad_field_is_coerced_on_its_own(
     assert errors(records(root)[1], "audit") == []
 
 
+def test_store_reason_is_kept_and_log_reason_is_coerced_in_an_outcome(
+    root: Path, audit: au.AuditWriter
+) -> None:
+    kept = begin(audit).finish({"status": "failed", "reason": "store_busy"})
+    assert kept["result"]["reason"] == "store_busy"
+    coerced = begin(audit).finish({"status": "failed", "reason": "log_busy"})
+    assert coerced["result"]["reason"] is None
+    outcomes = [r for r in records(root) if r["phase"] == "outcome"]
+    assert [r["result"]["reason"] for r in outcomes] == ["store_busy", None]
+    assert all(errors(r, "audit") == [] for r in outcomes)
+
+
 def test_finish_with_unhashable_values_never_raises_a_type_error(
     root: Path, audit: au.AuditWriter
 ) -> None:
