@@ -26,6 +26,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `discover` | 1 | host listing, snapshots, scope, identity, item matching |
 | `snapshots` | 1 | snapshot selection, the per-host budget, the deadline and the snapshot calls (on `discover`) |
 | `skiprules` | 1 | the skip rules: plain facts in, one decision out (`skip`, `open` or `undecided`), including `author_external` (reads `snapshots`; item creation and transitions belong to #15) |
+| `authorkeys` | 1 | the `<host>:<account id>` key grammar and the per-author entry keys shared by `config`, `hardrules` and `skiprules` (a neutral module, no imports from them) |
 | `items` | 1 | item keys and instances, the item state machine and its writer: matching, transitions, applying a snapshot's decisions, closing, the builders for snapshot selection (on `store`, reads `skiprules` and `snapshots`; round creation belongs to #21) |
 | `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
 | `tiers` | 2 | deterministic tiers and the tier facts (paths via `pathmatch`) |
