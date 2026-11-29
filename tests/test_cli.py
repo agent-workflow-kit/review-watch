@@ -38,6 +38,9 @@ COMMANDS = [
     "browse",
 ]
 
+# Commands whose handler is still the stub (an implemented command is tested in its own file).
+STUBBED = [name for name in COMMANDS if name != "cron"]
+
 # One valid invocation per command (a flag from every row of the interface table).
 VALID = {
     "poll": ["poll", "--repo", "git.example.com/a/b", "--no-start", "--hook", "post-draft=true"],
@@ -141,7 +144,7 @@ def test_command_table_matches_the_interface() -> None:
     assert set(cli.HANDLERS) == set(COMMANDS)
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize("name", STUBBED)
 def test_stub_exits_2_with_a_not_implemented_envelope(run: Run, name: str) -> None:
     code, out, err = run(*VALID[name], "--json")
     assert (code, err) == (2, "")
@@ -151,14 +154,14 @@ def test_stub_exits_2_with_a_not_implemented_envelope(run: Run, name: str) -> No
     assert body["details"]["not_implemented"] is True
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize("name", STUBBED)
 def test_stub_in_human_mode_prints_one_line_on_stderr_only(run: Run, name: str) -> None:
     code, out, err = run(*VALID[name])
     assert code == 2 and out == ""
     assert err.count("\n") == 1 and "not implemented" in err
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize("name", STUBBED)
 def test_global_flags_are_taken_by_every_command(run: Run, name: str) -> None:
     code, _, _ = run(
         *VALID[name], "--verbose", "--actor", "human:me", "--decision-id", "d1", "--json"

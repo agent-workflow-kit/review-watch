@@ -1,0 +1,773 @@
+"""cron install and uninstall: the block text, the crontab transformation and the commands.
+
+Nothing here runs a crontab program. The commands run against ``FakeCrontab`` (an in-process
+gateway backend); the text rules are tested as pure functions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from review_watch import cli, cron, gateway
+from review_watch.gateway import Outcome, Result
+from tests.conftest import refuse_state_changing_tool
+from tests.fakecrontab import FakeCrontab
+from tests.schema_helpers import assert_valid
+
+START = "# review-watch managed v1"
+END = "# review-watch managed end"
+EXE = "/opt/rw/bin/review-watch"
+
+
+def spec(**over: Any) -> cron.BlockSpec:
+    base: dict[str, Any] = {
+        "schedule": "*/5 * * * *",
+        "exe": EXE,
+        "env_file": None,
+        "path": ("/opt/tools/bin", "/usr/bin", "/bin"),
+        "xdg": (),
+    }
+    base.update(over)
+    return cron.BlockSpec(**base)
+
+
+def block(**over: Any) -> list[str]:
+    return cron.render_block(spec(**over))
+
+
+# --- the block text -------------------------------------------------------------------
+
+
+def test_block_golden() -> None:
+    assert block() == [
+        START,
+        "PATH=/opt/tools/bin:/usr/bin:/bin",
+        f"*/5 * * * * '{EXE}' poll --quiet",
+        END,
+    ]
+
+
+def test_block_golden_with_env_file_and_xdg() -> None:
+    lines = block(
+        env_file="/home/u/.config/review-watch/env",
+        xdg=(("XDG_CONFIG_HOME", "/home/u/.config"), ("XDG_STATE_HOME", "/home/u/.state")),
+    )
+    assert lines == [
+        START,
+        "PATH=/opt/tools/bin:/usr/bin:/bin",
+        "XDG_CONFIG_HOME=/home/u/.config",
+        "XDG_STATE_HOME=/home/u/.state",
+        f"*/5 * * * * . '/home/u/.config/review-watch/env' && '{EXE}' poll --quiet",
+        END,
+    ]
+
+
+def test_parse_back_roundtrip() -> None:
+    s = spec(
+        env_file="/a b/env",
+        exe="/opt/with space/review-watch",
+        xdg=(("XDG_CONFIG_HOME", "/c d"),),
+        schedule="0 9 * jan mon-fri",
+    )
+    assert cron.parse_block(cron.render_block(s)) == s
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"exe": "/a/it's"},
+        {"exe": "/a/100%"},
+        {"exe": "/a/$HOME/x"},
+        {"exe": "/a/`id`/x"},
+        {"exe": "/a/b\nc"},
+        {"exe": "/a/b\rc"},
+        {"exe": "/a/b\x00c"},
+        {"exe": "/a/\x7fx"},
+        {"exe": "relative/rw"},
+        {"exe": "/a/\udcffx"},
+        {"env_file": "/e/it's"},
+        {"env_file": "/e/%"},
+        {"env_file": "/e/$x"},
+        {"env_file": "/e/`x`"},
+        {"env_file": "/e/\nx"},
+        {"env_file": "env"},
+        {"path": ("/a:b",)},
+        {"path": ("/a'b",)},
+        {"path": ('/a"b',)},
+        {"path": ("/a%b",)},
+        {"path": ("/a$b",)},
+        {"path": ("/a\\b",)},
+        {"path": ("/a\nb",)},
+        {"path": (" /a",)},
+        {"path": ("/a ",)},
+        {"path": ("rel",)},
+        {"path": ()},
+        {"xdg": (("XDG_CONFIG_HOME", "/a%b"),)},
+        {"xdg": (("XDG_CONFIG_HOME", "rel"),)},
+        {"xdg": (("XDG_CONFIG_HOME", "/a\nb"),)},
+        {"xdg": (("EVIL", "/a"),)},
+        {"schedule": "* * * *"},
+        {"schedule": "* * * * * *"},
+        {"schedule": "@reboot"},
+        {"schedule": "* * * * %"},
+        {"schedule": "*/5 * * * *\n* * * * * evil"},
+        {"schedule": "* * * * * ; evil"},
+        {"schedule": "\uff11 * * * *"},
+        {"exe": "/" + "a" * 1100},
+    ],
+)
+def test_hostile_values_are_refused(bad: dict[str, Any]) -> None:
+    with pytest.raises(cron.SpecError):
+        cron.render_block(spec(**bad))
+
+
+def test_spaces_in_paths_are_accepted_and_quoted() -> None:
+    lines = block(exe="/opt/my tools/review-watch", env_file="/h/my env")
+    assert lines[-2] == ("*/5 * * * * . '/h/my env' && '/opt/my tools/review-watch' poll --quiet")
+
+
+def test_parse_block_rejects_a_changed_shape() -> None:
+    good = block()
+    for bad in (
+        [*good[:2], f"*/5 * * * * '{EXE}' poll", good[3]],
+        [good[0], good[1], f"*/5 * * * * '{EXE}' poll --quiet; evil", good[3]],
+        [good[0], good[2], good[3]],
+        good[1:],
+    ):
+        with pytest.raises(cron.SpecError):
+            cron.parse_block(bad)
+
+
+# --- install and uninstall as text transformations -------------------------------------
+
+
+FOREIGN = "MAILTO=me@example.invalid\n0 * * * * /usr/bin/backup --now\n# a comment\n"
+
+
+def test_install_into_empty() -> None:
+    plan = cron.plan_install("", block())
+    assert plan.text == "\n".join(block()) + "\n"
+    assert plan.changed and not plan.replaced
+
+
+def test_install_appends_and_preserves_everything_else_byte_for_byte() -> None:
+    plan = cron.plan_install(FOREIGN, block())
+    assert plan.text == FOREIGN + "\n".join(block()) + "\n"
+
+
+def test_install_adds_the_missing_final_newline_only_as_a_separator() -> None:
+    plan = cron.plan_install("0 * * * * x", block())
+    assert plan.text == "0 * * * * x\n" + "\n".join(block()) + "\n"
+
+
+def test_install_is_idempotent() -> None:
+    first = cron.plan_install(FOREIGN, block())
+    second = cron.plan_install(first.text, block())
+    assert second.text == first.text
+    assert not second.changed and not second.replaced
+
+
+def test_install_replaces_in_place_and_keeps_the_rest() -> None:
+    old = block(schedule="0 * * * *")
+    text = "# top\n" + "\n".join(old) + "\n1 1 * * * after\n"
+    plan = cron.plan_install(text, block())
+    assert plan.text == "# top\n" + "\n".join(block()) + "\n1 1 * * * after\n"
+    assert plan.changed and plan.replaced
+
+
+def test_replace_preserves_a_missing_final_newline_after_the_block() -> None:
+    text = "\n".join(block(schedule="0 * * * *")) + "\nlast"
+    plan = cron.plan_install(text, block())
+    assert plan.text == "\n".join(block()) + "\nlast"
+
+
+def test_replace_of_a_final_unterminated_block_terminates_it() -> None:
+    text = "x\n" + "\n".join(block(schedule="0 * * * *"))
+    assert cron.plan_install(text, block()).text == "x\n" + "\n".join(block()) + "\n"
+
+
+def test_uninstall_removes_exactly_the_block() -> None:
+    text = FOREIGN + "\n".join(block()) + "\n" + "9 9 * * * tail\n"
+    plan = cron.plan_uninstall(text)
+    assert plan.text == FOREIGN + "9 9 * * * tail\n"
+    assert plan.block == block() and plan.changed
+
+
+def test_install_then_uninstall_restores_the_original() -> None:
+    for original in ("", FOREIGN, "\n", "a\r\nb\r\n", "x" * 5000 + "\n"):
+        installed = cron.plan_install(original, block()).text
+        assert cron.plan_uninstall(installed).text == original
+
+
+def test_uninstall_without_a_block_changes_nothing() -> None:
+    plan = cron.plan_uninstall(FOREIGN)
+    assert plan.text == FOREIGN and plan.block is None and not plan.changed
+
+
+def test_uninstall_keeps_an_unterminated_last_line() -> None:
+    text = "\n".join(block()) + "\nlast"
+    assert cron.plan_uninstall(text).text == "last"
+
+
+def test_uninstall_of_the_whole_table_gives_an_empty_table() -> None:
+    assert cron.plan_uninstall("\n".join(block()) + "\n").text == ""
+
+
+def test_crlf_foreign_lines_survive() -> None:
+    text = "0 * * * * a\r\n5 * * * * b\r\n"
+    out = cron.plan_install(text, block()).text
+    assert out.startswith(text)
+    assert cron.plan_uninstall(out).text == text
+
+
+def test_markers_with_trailing_whitespace_and_cr_are_recognized() -> None:
+    text = f"{START} \t\r\nx\r\n{END}\r\nkeep\n"
+    plan = cron.plan_uninstall(text)
+    assert plan.text == "keep\n" and plan.block is not None
+
+
+def test_comments_that_only_look_like_markers_are_foreign_lines() -> None:
+    text = f" {START}\n#{START}\n# review-watch managed\n# review-watch managed ended\n x {END}\n"
+    plan = cron.plan_install(text, block())
+    assert plan.text == text + "\n".join(block()) + "\n"
+    assert cron.plan_uninstall(text).block is None
+
+
+def test_environment_assignments_are_foreign_lines() -> None:
+    text = "PATH=/x:/y\nSHELL=/bin/zsh\n"
+    out = cron.plan_install(text, block()).text
+    assert out.startswith(text) and cron.plan_uninstall(out).text == text
+
+
+@pytest.mark.parametrize(
+    ("text", "cause"),
+    [
+        (f"{START}\nPATH=/x\n", "missing_end"),
+        (f"{START}\n{START}\n{END}\n", "nested_start"),
+        (f"{END}\n", "orphan_end"),
+        (f"x\n{END}\n{START}\nPATH=/x\n{END}\n", "orphan_end"),
+        ("\n".join(block()) + "\n" + "\n".join(block()) + "\n", "duplicate_block"),
+        ("# review-watch managed v2\nx\n" + END + "\n", "foreign_version"),
+        ("# review-watch managed v\n", "foreign_version"),
+        ("# review-watch managed v1.1\n", "foreign_version"),
+        ("# review-watch managed vacation\n", "foreign_version"),
+        (f"{START}\n# review-watch managed v2\n{END}\n", "foreign_version"),
+        ("a\x00b\n", "nul"),
+        (f"{START}\n" + "x\n" * 15 + f"{END}\n", "block_too_large"),
+        (f"{START}\n" + "x" * 4097 + f"\n{END}\n", "block_too_large"),
+    ],
+)
+def test_unsafe_tables_are_refused_for_both_commands(text: str, cause: str) -> None:
+    with pytest.raises(cron.BlockProblem) as install:
+        cron.plan_install(text, block())
+    assert install.value.cause == cause
+    with pytest.raises(cron.BlockProblem) as uninstall:
+        cron.plan_uninstall(text)
+    assert uninstall.value.cause == cause
+
+
+def test_a_huge_table_is_refused_but_a_long_foreign_line_is_preserved() -> None:
+    long_line = "0 * * * * " + "x" * 100_000 + "\n"
+    out = cron.plan_install(long_line, block()).text
+    assert out.startswith(long_line)
+    with pytest.raises(cron.BlockProblem) as big:
+        cron.plan_install("# x\n" * (cron.MAX_CRONTAB_BYTES // 4 + 1), block())
+    assert big.value.cause == "too_large"
+
+
+def test_non_utf8_bytes_roundtrip_through_surrogates() -> None:
+    text = "0 * * * * echo \udcff\udcfe\n"
+    out = cron.plan_install(text, block()).text
+    assert out.startswith(text) and cron.plan_uninstall(out).text == text
+
+
+def test_stray_poll_lines_outside_the_block_are_reported() -> None:
+    assert cron.plan_install("* * * * * /x/review-watch poll\n", block()).stray_poll_line
+    assert cron.plan_install(
+        "* * * * * '/x y/review-watch' poll --quiet\n", block()
+    ).stray_poll_line
+    assert cron.plan_install("* * * * * review-watch --config c poll\n", block()).stray_poll_line
+    assert not cron.plan_install("# review-watch poll\n", block()).stray_poll_line
+    assert not cron.plan_install("* * * * * review-watch status\n", block()).stray_poll_line
+    inside = cron.plan_install("\n".join(block()) + "\n", block())
+    assert not inside.stray_poll_line
+
+
+# --- the commands ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def crontab(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeCrontab]:
+    fake = FakeCrontab("")
+    with gateway.use_backend(fake):
+        yield fake
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A tool directory holding fake executables, on PATH, and a fixed review-watch path."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("forgectl", "review-run", "pr-comment", "gatectl"):
+        path = tools / name
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools))
+    rw = tmp_path / "rwbin" / "review-watch"
+    rw.parent.mkdir()
+    rw.write_text("#!/bin/sh\n", encoding="utf-8")
+    rw.chmod(0o755)
+    monkeypatch.setattr(cron, "find_executable", lambda: str(rw))
+    return tools
+
+
+@pytest.fixture
+def config_file(tmp_path: Path) -> Path:
+    path = tmp_path / "config.yaml"
+    path.write_text("hosts:\n  - git.example.com\n", encoding="utf-8")
+    return path
+
+
+Run = Callable[..., tuple[int, Any, str]]
+
+
+@pytest.fixture
+def run(capsys: pytest.CaptureFixture[str], config_file: Path) -> Run:
+    def _run(*argv: str) -> tuple[int, Any, str]:
+        code = cli.main([*argv, "--json", "--config", str(config_file)])
+        cap = capsys.readouterr()
+        return code, json.loads(cap.out), cap.err
+
+    return _run
+
+
+def test_install_writes_the_block_and_reports_it(
+    run: Run, crontab: FakeCrontab, world: Path, tmp_path: Path
+) -> None:
+    crontab.text = FOREIGN
+    code, doc, _ = run("cron", "install")
+    assert code == 0
+    assert_valid(doc, "cli/cron-install")
+    assert doc["action"] == "install" and doc["changed"] is True
+    assert doc["replaced"] is False and doc["dry_run"] is False and doc["warnings"] == []
+    assert crontab.text == FOREIGN + "\n".join(doc["block"]) + "\n"
+    rw = str(tmp_path / "rwbin" / "review-watch")
+    assert doc["block"][0] == START and doc["block"][-1] == END
+    assert doc["block"][-2] == f"*/5 * * * * '{rw}' poll --quiet"
+    assert doc["block"][1].startswith(f"PATH={world}:")
+    assert doc["block"][1].endswith(":/usr/bin:/bin")
+    assert len(crontab.writes) == 1
+
+
+def test_path_line_is_the_resolved_tool_directories_then_the_fixed_ones(
+    run: Run, crontab: FakeCrontab, world: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    jobs = other / "myjobs"
+    jobs.write_text("#!/bin/sh\n", encoding="utf-8")
+    jobs.chmod(0o755)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"hosts: [git.example.com]\njobsctl_cmd: ['{jobs}']\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    code = cli.main(["cron", "install", "--json", "--config", str(cfg)])
+    assert code == 0
+    path = crontab.text.splitlines()[1]  # type: ignore[union-attr]
+    assert path == (
+        f"PATH={world}:{other}:{tmp_path / 'home'}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    )
+
+
+def test_second_install_is_a_noop_that_says_so(
+    run: Run,
+    crontab: FakeCrontab,
+    world: Path,
+    capsys: pytest.CaptureFixture[str],
+    config_file: Path,
+) -> None:
+    assert run("cron", "install")[0] == 0
+    code, doc, _ = run("cron", "install")
+    assert code == 0 and doc["changed"] is False and doc["replaced"] is False
+    assert len(crontab.writes) == 1
+    assert cli.main(["cron", "install", "--config", str(config_file)]) == 0
+    assert "already installed" in capsys.readouterr().out
+
+
+def test_schedule_flag_replaces_the_block(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    run("cron", "install")
+    code, doc, _ = run("cron", "install", "--schedule", "*/10 * * * *")
+    assert code == 0 and doc["changed"] is True and doc["replaced"] is True
+    assert doc["block"][-2].startswith("*/10 * * * * '")
+    assert crontab.text.count(START) == 1  # type: ignore[union-attr]
+
+
+def test_schedule_comes_from_config(
+    crontab: FakeCrontab, world: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("hosts: [git.example.com]\ncron:\n  schedule: '7 * * * *'\n", encoding="utf-8")
+    assert cli.main(["cron", "install", "--json", "--config", str(cfg)]) == 0
+    assert json.loads(capsys.readouterr().out)["block"][-2].startswith("7 * * * * '")
+
+
+def test_env_file_from_config_is_sourced_in_the_line(
+    crontab: FakeCrontab, world: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("hosts: [git.example.com]\ncron:\n  env_file: '/h/my env'\n", encoding="utf-8")
+    assert cli.main(["cron", "install", "--json", "--config", str(cfg)]) == 0
+    line = json.loads(capsys.readouterr().out)["block"][-2]
+    assert " . '/h/my env' && '" in line and line.endswith(" poll --quiet")
+
+
+@pytest.mark.parametrize("env_file", ["/h/a$b", "/h/a`b`", "relative/env"])
+def test_env_file_refusals_exit_2_config_invalid_and_write_nothing(
+    crontab: FakeCrontab,
+    world: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    env_file: str,
+) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"hosts: [git.example.com]\ncron:\n  env_file: '{env_file}'\n", encoding="utf-8")
+    assert cli.main(["cron", "install", "--json", "--config", str(cfg)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "config_invalid"
+    assert crontab.writes == []
+
+
+def test_xdg_lines_appear_when_set_and_are_refused_when_hostile(
+    run: Run, crontab: FakeCrontab, world: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "c"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "s"))
+    code, doc, _ = run("cron", "install")
+    assert code == 0
+    assert doc["block"][2:4] == [
+        f"XDG_CONFIG_HOME={tmp_path / 'c'}",
+        f"XDG_STATE_HOME={tmp_path / 's'}",
+    ]
+    monkeypatch.setenv("XDG_STATE_HOME", "/s%x")
+    code, doc, _ = run("cron", "install")
+    assert code == 2 and doc["error"]["code"] == "config_invalid"
+
+
+def test_empty_xdg_values_are_unset(
+    run: Run, crontab: FakeCrontab, world: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    monkeypatch.setenv("XDG_STATE_HOME", "")
+    code, doc, _ = run("cron", "install")
+    assert code == 0, doc
+    assert not any(line.startswith("XDG_") for line in doc["block"])
+
+
+def test_bad_schedule_flag_is_usage(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    for bad in ("* * * *", "@reboot", "* * * * * ; x", "", "a\n* * * * *"):
+        code, doc, _ = run("cron", "install", "--schedule", bad)
+        assert code == 2 and doc["error"]["code"] == "usage", bad
+    assert crontab.writes == [] and crontab.reads == 0
+
+
+def test_dry_run_changes_nothing_and_reports(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    crontab.text = FOREIGN
+    code, doc, _ = run("cron", "install", "--dry-run")
+    assert code == 0 and doc["dry_run"] is True and doc["changed"] is True
+    assert_valid(doc, "cli/cron-install")
+    assert crontab.writes == [] and crontab.text == FOREIGN
+    run("cron", "install")
+    code, doc, _ = run("cron", "install", "--dry-run")
+    assert doc["changed"] is False and doc["dry_run"] is True
+
+
+def test_stray_poll_line_warning(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    crontab.text = "* * * * * /usr/bin/review-watch poll\n"
+    code, doc, _ = run("cron", "install")
+    assert code == 0 and doc["warnings"] == ["stray_poll_line"]
+    assert_valid(doc, "cli/cron-install")
+    assert crontab.text.startswith("* * * * * /usr/bin/review-watch poll\n")
+
+
+def test_no_crontab_for_user_is_an_empty_table(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    crontab.text = None
+    code, doc, _ = run("cron", "install")
+    assert code == 0 and doc["changed"] is True
+    assert crontab.text == "\n".join(doc["block"]) + "\n"
+
+
+def test_uninstall_with_no_crontab_is_a_noop(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    crontab.text = None
+    code, doc, _ = run("cron", "uninstall")
+    assert code == 0 and doc == {
+        "action": "uninstall",
+        "dry_run": False,
+        "changed": False,
+        "block": None,
+    }
+    assert crontab.writes == []
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        Result(
+            ("crontab", "-l"),
+            Outcome.EXITED,
+            1,
+            "",
+            "crontab: you are not allowed to use this program\n",
+        ),
+        Result(("crontab", "-l"), Outcome.EXITED, 1, "some\n", "no crontab for tester\n"),
+        Result(("crontab", "-l"), Outcome.EXITED, 1, "", "no crontab for tester\nand more\n"),
+        Result(("crontab", "-l"), Outcome.EXITED, 1, "", ""),
+        Result(("crontab", "-l"), Outcome.EXITED, 2, "", "no crontab for tester\n"),
+        Result(("crontab", "-l"), Outcome.TIMEOUT, None),
+        Result(("crontab", "-l"), Outcome.OUTPUT_TOO_LARGE, None),
+        Result(("crontab", "-l"), Outcome.SPAWN_FAILED, None, detail="PermissionError"),
+    ],
+)
+def test_other_read_failures_never_read_as_an_empty_table(
+    run: Run, crontab: FakeCrontab, world: Path, result: Result
+) -> None:
+    crontab.read_failure = result
+    for action in ("install", "uninstall"):
+        code, doc, _ = run("cron", action)
+        assert code == 12 and doc["error"]["code"] == "failed"
+    assert crontab.writes == []
+
+
+def test_no_crontab_binary_is_tool_missing(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    crontab.read_failure = Result(("crontab", "-l"), Outcome.NOT_FOUND, None)
+    code, doc, _ = run("cron", "install")
+    assert code == 12 and doc["error"]["code"] == "tool_missing"
+
+
+def test_write_failure_leaves_the_original_and_exits_12(
+    run: Run, crontab: FakeCrontab, world: Path
+) -> None:
+    crontab.text = FOREIGN
+    crontab.write_failure = Result(
+        ("crontab", "-"), Outcome.EXITED, 1, "", "crontab: permission denied\n"
+    )
+    code, doc, _ = run("cron", "install")
+    assert code == 12 and doc["error"]["code"] == "failed"
+    assert crontab.text == FOREIGN and crontab.writes == []
+    crontab.write_failure = Result(("crontab", "-"), Outcome.TIMEOUT, None)
+    assert run("cron", "install")[0] == 12
+
+
+def test_a_change_between_read_and_write_aborts(
+    run: Run, crontab: FakeCrontab, world: Path
+) -> None:
+    crontab.text = FOREIGN
+
+    def concurrent(fake: FakeCrontab) -> None:
+        fake.text = "0 0 * * * someone-else\n"
+        fake.before_write = None
+
+    # The re-read runs before the write hook, so change the table on the second read instead.
+    reads = {"n": 0}
+    original = crontab.__call__
+
+    def racing(call: Any) -> Result:
+        if call.argv == ("crontab", "-l"):
+            reads["n"] += 1
+            if reads["n"] == 2:
+                crontab.text = "0 0 * * * someone-else\n"
+        return original(call)
+
+    with gateway.use_backend(racing):
+        code, doc, _ = run("cron", "install")
+    assert code == 12 and doc["error"]["code"] == "failed"
+    assert doc["error"]["details"]["cause"] == "changed_during_edit"
+    assert crontab.writes == [] and crontab.text == "0 0 * * * someone-else\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{START}\nPATH=/x\n",
+        "# review-watch managed v2\nPATH=/x\n# review-watch managed end\n",
+        f"{END}\n",
+        "\n".join(block()) + "\n" + "\n".join(block()) + "\n",
+    ],
+)
+def test_unsafe_blocks_exit_2_usage_with_a_hint_and_write_nothing(
+    run: Run, crontab: FakeCrontab, world: Path, text: str
+) -> None:
+    crontab.text = text
+    for action in ("install", "uninstall"):
+        code, doc, _ = run("cron", action)
+        assert code == 2 and doc["error"]["code"] == "usage"
+        assert "by hand" in doc["error"]["message"]
+        assert "cause" in doc["error"]["details"]
+    assert crontab.writes == [] and crontab.text == text
+
+
+def test_dry_run_still_refuses_unsafe_tables(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    crontab.text = f"{START}\n"
+    assert run("cron", "install", "--dry-run")[0] == 2
+
+
+def test_uninstall_removes_the_block_and_reports_it(
+    run: Run, crontab: FakeCrontab, world: Path
+) -> None:
+    crontab.text = FOREIGN
+    run("cron", "install")
+    code, doc, _ = run("cron", "uninstall")
+    assert code == 0
+    assert_valid(doc, "cli/cron-uninstall")
+    assert doc["changed"] is True and doc["block"][0] == START and doc["dry_run"] is False
+    assert crontab.text == FOREIGN
+    code, doc, _ = run("cron", "uninstall")
+    assert doc["changed"] is False and doc["block"] is None
+    assert_valid(doc, "cli/cron-uninstall")
+
+
+def test_uninstall_dry_run(run: Run, crontab: FakeCrontab, world: Path) -> None:
+    run("cron", "install")
+    before = crontab.text
+    code, doc, _ = run("cron", "uninstall", "--dry-run")
+    assert code == 0 and doc["dry_run"] is True and doc["changed"] is True
+    assert doc["block"] is not None and crontab.text == before
+
+
+def test_uninstall_needs_no_executable_or_tools(
+    run: Run, crontab: FakeCrontab, world: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run("cron", "install")
+    monkeypatch.setattr(cron, "find_executable", lambda: None)
+    assert run("cron", "uninstall")[0] == 0
+
+
+def test_missing_review_watch_executable_is_refused(
+    run: Run, crontab: FakeCrontab, world: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cron, "find_executable", lambda: None)
+    code, doc, _ = run("cron", "install")
+    assert code == 12 and doc["error"]["code"] == "tool_missing" and crontab.reads == 0
+
+
+def test_relative_tool_path_in_config_is_refused(
+    crontab: FakeCrontab, world: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("hosts: [git.example.com]\nforgectl_cmd: ['./bin/forgectl']\n", encoding="utf-8")
+    assert cli.main(["cron", "install", "--json", "--config", str(cfg)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "config_invalid"
+    assert crontab.writes == []
+
+
+def test_tool_directory_with_a_percent_is_refused(
+    crontab: FakeCrontab, world: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "100%"
+    bad.mkdir()
+    tool = bad / "forgectl"
+    tool.write_text("#!/bin/sh\n", encoding="utf-8")
+    tool.chmod(0o755)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"hosts: [git.example.com]\nforgectl_cmd: ['{tool}']\n", encoding="utf-8")
+    assert cli.main(["cron", "install", "--json", "--config", str(cfg)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "config_invalid"
+
+
+def test_human_output_is_not_printed_with_quiet(
+    crontab: FakeCrontab, world: Path, config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["cron", "install", "--quiet", "--config", str(config_file)]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_the_calls_are_the_two_typed_crontab_argvs(
+    run: Run, crontab: FakeCrontab, world: Path
+) -> None:
+    seen: list[tuple[str, ...]] = []
+    inner = crontab.__call__
+
+    def spy(call: Any) -> Result:
+        seen.append(call.argv)
+        return inner(call)
+
+    with gateway.use_backend(spy):
+        run("cron", "install")
+    assert seen == [("crontab", "-l"), ("crontab", "-l"), ("crontab", "-")]
+
+
+# --- executable lookup -----------------------------------------------------------------
+
+
+def test_find_executable_prefers_the_interpreter_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindir = tmp_path / "venv" / "bin"
+    bindir.mkdir(parents=True)
+    exe = bindir / "review-watch"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    monkeypatch.setattr(cron.sys, "executable", str(bindir / "python"))
+    assert cron.find_executable() == str(exe)
+
+
+def test_find_executable_falls_back_to_path_and_requires_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(cron.sys, "executable", str(empty / "python"))
+    monkeypatch.setenv("PATH", str(tmp_path / "onpath"))
+    assert cron.find_executable() is None
+    (tmp_path / "onpath").mkdir()
+    exe = tmp_path / "onpath" / "review-watch"
+    exe.write_text("x", encoding="utf-8")
+    exe.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    assert cron.find_executable() is None
+    exe.chmod(0o755)
+    assert cron.find_executable() == str(exe)
+
+
+# --- safety: no test can reach the real crontab ----------------------------------------
+
+
+def test_the_real_gateway_backend_cannot_reach_the_real_crontab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no fake backend the typed calls hit the exec guard before any program starts.
+
+    PATH is emptied first, so even a broken guard could not find a crontab by name.
+    """
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert gateway._backend is gateway._spawn
+    with pytest.raises(AssertionError, match="crontab"):
+        gateway.crontab_read()
+    with pytest.raises(AssertionError, match="crontab"):
+        gateway.crontab_write("# never written\n")
+
+
+@pytest.mark.parametrize("program", ["/usr/bin/crontab", "/bin/crontab", "crontab", "/x/CRONTAB"])
+def test_the_exec_guard_names_the_real_crontab_paths(program: str) -> None:
+    """The guard function itself (no spawn): the absolute system paths are refused by basename."""
+    with pytest.raises(AssertionError, match="crontab"):
+        refuse_state_changing_tool([program, "-l"])
+    with pytest.raises(AssertionError, match="crontab"):
+        refuse_state_changing_tool(["sh", "-c", f"{program} -l"])
+
+
+def test_the_autouse_guard_is_installed_on_popen(tmp_path: Path) -> None:
+    """A spawn of a crontab-named program (in a directory that does not exist) is refused."""
+    with pytest.raises(AssertionError, match="crontab"):
+        subprocess.Popen([str(tmp_path / "nowhere" / "crontab"), "-l"])
+
+
+def test_the_fake_crontab_refuses_any_other_argv() -> None:
+    fake = FakeCrontab("")
+    with gateway.use_backend(fake), pytest.raises(gateway.GatewayRefusal):
+        gateway.run(["crontab", "-r"], timeout=5)
+    assert os.environ.get("HOME")
