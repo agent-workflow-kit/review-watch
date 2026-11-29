@@ -486,6 +486,21 @@ def test_compile_allowlist_is_exact_anchored_and_needs_a_slash() -> None:
         pm.compile_allowlist("x.md")
 
 
+def test_allowlist_double_star_needs_at_least_one_segment() -> None:
+    g = pm.compile_allowlist("docs/**")
+    assert g.matches("docs/a") and g.matches("docs/a/b/c")
+    assert not g.matches("docs")  # a file named docs replacing a directory
+    mid = pm.compile_allowlist("x/**/y")
+    assert mid.matches("x/a/y") and mid.matches("x/a/b/y")
+    assert not mid.matches("x/y")
+    assert pm.compile_allowlist("x/**/**/y").matches("x/a/b/y")
+    assert not pm.compile_allowlist("x/**/**/y").matches("x/a/y")
+    assert pm.all_match([g], "docs/a") and not pm.all_match([g], "docs")
+    # the vetoes stay permissive: zero segments still match
+    assert pm.compile_veto("docs/**").matches("docs")
+    assert pm.compile_veto("x/**/y").matches("x/y")
+
+
 def test_compile_repo_id_folds_and_has_no_any_depth() -> None:
     g = pm.compile_repo_id("secret")
     assert g.matches("SECRET")
