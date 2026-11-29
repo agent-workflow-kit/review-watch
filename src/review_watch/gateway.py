@@ -99,7 +99,9 @@ _WRAPPERS = frozenset(
      "arch", "runuser", "fakeroot", "setpriv", "pkexec", "bwrap", "numactl", "unbuffer"}
     | _SHELLS
 )  # fmt: skip
-_CONTINUATION = re.compile(r"\\\r?\n")  # a backslash-newline pair joins two lines
+# A backslash-newline pair joins two lines, unless the backslash is itself escaped (an even run
+# of backslashes before the newline is literal backslashes, and the newline ends the command).
+_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
 # A command word that is a whole variable or parameter expansion (``$c``, ``${C:-crontab}``).
 _WHOLE_EXPANSION = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\}|[0-9@*#?$!-])\Z")
 _SHELL_META = re.compile(r"[\s;&|()`$<>]")  # a token with these is scanned as a shell string
@@ -309,7 +311,7 @@ def _check_git(argv: Sequence[str]) -> None:
 
 
 def _shell_words(text: str) -> list[str]:
-    text = _CONTINUATION.sub("", text).replace("\n", " ; ").replace("`", " ; ")
+    text = _CONTINUATION.sub(r"\1", text).replace("\n", " ; ").replace("`", " ; ")
     try:
         lex = shlex.shlex(text, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -385,7 +387,7 @@ def _scan_shell_string(text: str) -> None:
     ``VAR=x`` assignments, redirections and keywords are skipped. ``echo tmux is nice`` and
     ``git log -- crontab`` pass. Best effort: expansion tricks are not followed.
     """
-    text = _CONTINUATION.sub("", text)
+    text = _CONTINUATION.sub(r"\1", text)
     for body in _substitution_bodies(text):
         _scan_shell_string(body)
     command: list[str] = []

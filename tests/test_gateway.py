@@ -847,6 +847,33 @@ def test_backslash_newline_continuation_does_not_hide_a_refused_tool(argv: list[
 
 @pytest.mark.parametrize(
     "argv",
+    [
+        ["sh", "-c", "echo \\\\\ncrontab -l"],
+        ["sh", "-c", "true \\\\\n tmux kill-server"],
+        ["sh", "-c", "true \\\\\\\\\ntmux ls"],
+        ["sh", "-c", "echo a\\\n b \\\\\ncrontab -l"],
+    ],
+)
+def test_escaped_backslash_before_newline_is_not_a_continuation(argv: list[str]) -> None:
+    with pytest.raises(GatewayRefusal, match="refused"):
+        gateway.check_argv(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # three backslashes: an escaped backslash, then a real continuation (one word, no command).
+        ["sh", "-c", "echo a \\\\\\\ncrontab -l"],
+    ],
+)
+def test_odd_backslash_run_before_newline_is_an_escaped_backslash_then_continuation(
+    argv: list[str],
+) -> None:
+    assert gateway.check_argv(argv) == tuple(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
     [["sh", "-c", "echo a\necho b"], ["sh", "-c", "echo a \\\n  b\nls"]],
 )
 def test_plain_multiline_and_continued_commands_still_pass(argv: list[str]) -> None:
