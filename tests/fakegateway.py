@@ -1,7 +1,11 @@
-"""Fake gateway backend: records every call (argv, environment, stdin, timeout) and replies.
+"""Fake gateway backend: records every call and replies.
+
+A recorded ``Call`` carries argv, environment, stdin, timeout, cwd, the stdout cap, the
+interactive flag and the cancel event; the fake keeps the real backend's signature (``Call`` in,
+``Result`` out).
 
 Use the ``fake_gateway`` fixture. Calls pass the gateway's real validation and environment
-construction first, so a recorded ``Call`` is exactly what the real backend would have run.
+construction first.
 """
 
 from __future__ import annotations
