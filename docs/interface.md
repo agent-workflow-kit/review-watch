@@ -561,6 +561,25 @@ See TUI.
 
 There are no tool-specific codes above 21. Refusal reasons (exit 20): `not_drafted`, `not_editable`, `not_escalated`, `round_active`, `round_busy`, `round_limit`, `stale_head`, `retargeted`, `revision_changed`, `item_closed`, `needs_new_draft`, `not_rerunnable`, `not_rejectable`, and the reasons passed through from pr-comment (`stale_base`, `plan_changed`, `auto_approve_disabled`, `auto_approve_reanchored`, `not_open`, `self_approval`, `drafts_present`, `pending_review_exists`, `not_resolvable`, `too_large`, `unknown_host`) and from review-run's `resume` (`live`, `lower_refused`). `human_required` is an exit 13 reason, not an exit 20 refusal. `round_limit` is both a refusal reason and an attention reason; the daily limit is an attention reason only (a round waits for it).
 
+### Store error reasons
+
+The state store raises the reasons below. The `error_reason` enum in `schemas/` does not list them yet; the issues that wire the commands (#6, #10) extend it, and until then this table is the contract.
+
+| Exit | `code` | `reason` | When |
+|---|---|---|---|
+| 10 | `not_found` | `store_missing` | a read-only command found no state directory or no `state.db` (nothing is created) |
+| 12 | `failed` | `store_corrupt` | the file is not a review-watch database: not SQLite, empty or foreign (no review-watch schema version), a missing table, column or index, a damaged ledger, a revision whose bytes do not match its hash |
+| 12 | `failed` | `store_outdated` | a read-only command found a store older than the code; it exits until a writing command (such as `poll`) migrates it |
+| 12 | `failed` | `migration_failed` | a migration failed and was rolled back completely |
+| 12 | `failed` | `store_busy` | another process held the write lock past the busy timeout |
+| 12 | `failed` | `store_read_only` | a write was attempted through a read-only open |
+| 12 | `failed` | `store_io`, `store_disk_full` | the operating system or SQLite could not read or write the store; a full disk or quota is `store_disk_full` |
+| 12 | `state_unsafe` | `symlink`, `not_owner`, `writable_by_others`, `not_a_directory`, `not_a_file`, `inaccessible` | the state root, `tmp/` or `state.db` is unsafe or cannot be reached (`inaccessible` is a permission error); a read-only open also refuses a group or other writable `state.db` |
+| 12 | `state_unsafe` | `newer_schema` | the store was written by a newer review-watch; it is never downgraded |
+| 2 | `usage` | `invalid_draft` | a revision is over the bounds; `details.cause` is `revision_limit` (50 per round) or `revision_too_large` (8 MiB) |
+
+The store raises finer reasons for logs and tests (`not_a_database`, `unrecognized_database`, `schema_mismatch`, `bad_version`, `open_failed`, `corrupt`, `no_wal`, `revision_hash_mismatch`); a command reports every one of them as `store_corrupt`. `tmp_name_collision` and a closed store are exit 1 `internal`. A read-only command (`list`, `status`, `show`, `logs`) on a missing store, or on a zero-byte `state.db` (a first writer's file before its migration commits), exits 10 `store_missing`; whether `list` and `status` print an empty result instead is decided by the command's own issue. On an older store they exit 12 `store_outdated` until a writing command has migrated it.
+
 ## Output by exit code
 
 - `--json` prints at most one document on stdout. Exit 0 prints the command's result object. Any non-zero exit prints only the error envelope (a refused `accept --dry-run` prints no plan; `poll` exit 12 prints no report).
@@ -699,7 +718,9 @@ Scalar config keys read `REVIEW_WATCH_<KEY>` (dashes and nesting joined with `__
 
 ## Files
 
-State directory `~/.local/state/review-watch/` (respecting `XDG_STATE_HOME`): `state.db` (SQLite, WAL, private; tables `items`, `prs` (the listing values stored once per PR), `rounds`, `revisions`, `runs`, `events`, `leases`, `hosts`; additive migrations only), `audit.jsonl`, `log.jsonl`, `jobs/` (the empty working directory of every sibling child, and of jobsctl jobs), `log.lock` (the empty lock file: every append to `log.jsonl` opens the file by path and takes an exclusive `flock` on it for the write, and `prune` holds the same lock for its whole rewrite, so no record is lost and no writer keeps an unlinked file), `tmp/` (private files for editing, mode 0700, files 0600 created with `O_CREAT|O_EXCL|O_NOFOLLOW`; `prune` removes them when their round is terminal or they are older than 24 hours). `state_unsafe` is review-run's rule: a state root or `tmp/` that is a symlink, not owned by the user, or group or other writable. The store carries a schema version; a newer one exits 12 `state_unsafe` with a hint, and it never downgrades.
+State directory `~/.local/state/review-watch/` (respecting `XDG_STATE_HOME`): `state.db` (SQLite, WAL, private; tables `items`, `prs` (the listing values stored once per PR), `rounds`, `revisions`, `runs`, `events`, `leases`, `hosts`; additive migrations only), `audit.jsonl`, `log.jsonl`, `jobs/` (the empty working directory of every sibling child, and of jobsctl jobs), `log.lock` (the empty lock file: every append to `log.jsonl` opens the file by path and takes an exclusive `flock` on it for the write, and `prune` holds the same lock for its whole rewrite, so no record is lost and no writer keeps an unlinked file), `tmp/` (private files for editing, mode 0700, files 0600 created with `O_CREAT|O_EXCL|O_NOFOLLOW`; `prune` removes them when their round is terminal or they are older than 24 hours). `state_unsafe` is review-run's rule: a state root or `tmp/` that is a symlink, not owned by the user, or group or other writable. The store carries a schema version; a newer one exits 12 `state_unsafe` with a hint, and it never downgrades. A read-only open of a live WAL store may create the `state.db-shm` and `state.db-wal` sidecars; a refused store (newer, foreign or damaged) is left exactly as found.
+
+The stored round keeps the documented round object's fields as columns, with these mappings: `item` is `item_id`; `post` is `post_result`; `post_gate`, `approve_gate` and `auto_blocked_by` live together in `gate_records` (JSON); `meta` is the JSON of `meta.review_run`; `base_ref` is the documented base, and `base_sha` is an extra column for a pinned base commit that is not part of the round object. Log events carry the `level` of `log.jsonl`; hook outbox rows of a host (`poll_failed`) have no item.
 
 ## Labels
 
@@ -723,7 +744,7 @@ review-watch has no labels of its own. It passes `rw-item` and `rw-round` to rev
 
 ## Upgrades
 
-- The state database migrates forward with additive changes only; an older tool refuses a newer store.
+- The state database migrates forward with additive changes only; an older tool refuses a newer store. A read-only command on an older store exits 12 `store_outdated` until a writing command migrates it (Store error reasons).
 - Added `--json` fields are not breaking; a consumer ignores unknown fields. A change to a field's meaning, a removed field, an exit code or a hook payload key is a breaking change and follows the versioning rule in design guide section 13.
 - Pinned sibling versions: forgectl and review-run and pr-comment must be the same major and minor as the schemas copied into review-watch's tests; a mismatch exits 12 `tool_too_old` (or `lower_contract_mismatch` when a field is missing). The schemas carry no version field; the pin is by the siblings' repository versions.
 
