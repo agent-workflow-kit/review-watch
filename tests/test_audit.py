@@ -18,7 +18,7 @@ from review_watch import audit as au
 from review_watch import log as lg
 from review_watch.store import StateUnsafe
 from tests.schema_helpers import errors, load_schema
-from tests.test_log import SRC, child_env
+from tests.test_log import child_env
 
 PR = "github.com/acme/widgets#12"
 ACTOR = "human:alice"
@@ -80,7 +80,9 @@ def test_outcome_ts_never_precedes_attempted_even_if_clock_steps_back(root: Path
     assert second["ts"] >= first["ts"]
 
 
-@pytest.mark.parametrize("action", ["accept", "auto_post", "reject", "rerun", "resume", "gate_outcome"])
+@pytest.mark.parametrize(
+    "action", ["accept", "auto_post", "reject", "rerun", "resume", "gate_outcome"]
+)
 def test_every_action(root: Path, audit: au.AuditWriter, action: str) -> None:
     begin(audit, action=action).finish({"status": "noop"})
     assert all(errors(r, "audit") == [] for r in records(root))

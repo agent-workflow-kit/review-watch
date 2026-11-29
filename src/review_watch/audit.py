@@ -42,9 +42,47 @@ RESULT_FIELDS: Final = (
     "run_canceled", "job_resolved", "outcome", "lower_code", "lower_reason",
 )  # fmt: skip
 REASONS: Final = frozenset(
-    ['all_hosts_failed', 'approve_conflicts_event', 'auto_approve_disabled', 'auto_approve_reanchored', 'confirmation_required', 'drafts_present', 'human_required', 'invalid_draft', 'item_closed', 'live', 'lower_contract_mismatch', 'lower_failed', 'lower_refused', 'needs_new_draft', 'not_drafted', 'not_editable', 'not_escalated', 'not_open', 'not_rejectable', 'not_rerunnable', 'not_resolvable', 'pending_review_exists', 'plan_changed', 'retargeted', 'revision_changed', 'round_active', 'round_busy', 'round_limit', 'self_approval', 'stale_base', 'stale_head', 'state_unsafe', 'too_large', 'tool_missing', 'tool_too_old', 'unknown_host', 'usage']
+    [
+        "all_hosts_failed",
+        "approve_conflicts_event",
+        "auto_approve_disabled",
+        "auto_approve_reanchored",
+        "confirmation_required",
+        "drafts_present",
+        "human_required",
+        "invalid_draft",
+        "item_closed",
+        "live",
+        "lower_contract_mismatch",
+        "lower_failed",
+        "lower_refused",
+        "needs_new_draft",
+        "not_drafted",
+        "not_editable",
+        "not_escalated",
+        "not_open",
+        "not_rejectable",
+        "not_rerunnable",
+        "not_resolvable",
+        "pending_review_exists",
+        "plan_changed",
+        "retargeted",
+        "revision_changed",
+        "round_active",
+        "round_busy",
+        "round_limit",
+        "self_approval",
+        "stale_base",
+        "stale_head",
+        "state_unsafe",
+        "too_large",
+        "tool_missing",
+        "tool_too_old",
+        "unknown_host",
+        "usage",
+    ]
 )
-OUTCOMES: Final = frozenset(['agree', 'disagree'])
+OUTCOMES: Final = frozenset(["agree", "disagree"])
 ATTEMPT_ID_RE: Final = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 ACTOR_RE: Final = re.compile(r"^(human|auto):[A-Za-z0-9._@-]{1,64}$")
 _SHA_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -205,7 +243,11 @@ class AuditWriter:
         """Write the ``attempted`` record (durably) and return its open pair."""
         if action not in ACTIONS:
             raise _fail("action is not a known audit action")
-        ident = new_attempt_id() if attempt_id is None else _need(attempt_id, ATTEMPT_ID_RE, "attempt_id")
+        ident = (
+            new_attempt_id()
+            if attempt_id is None
+            else _need(attempt_id, ATTEMPT_ID_RE, "attempt_id")
+        )
         base: dict[str, Any] = {
             "attempt_id": ident,
             "actor": _need(actor, ACTOR_RE, "actor"),

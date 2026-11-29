@@ -201,17 +201,13 @@ def clean_value(value: object, depth: int = 0) -> Any:
 
 
 def check_pr(value: object) -> str:
-    if (
-        not isinstance(value, str)
-        or len(value) > _MAX_PR_LENGTH
-        or PR_RE.fullmatch(value) is None
-    ):
+    if not isinstance(value, str) or len(value) > _MAX_PR_LENGTH or PR_RE.fullmatch(value) is None:
         raise LogRecordInvalid("pr is not a canonical host/project#N")
     return value
 
 
 def check_id_fields(fields: Mapping[str, Any]) -> None:
-    """Refuse an identifier field that does not match its grammar (``None`` is left to the schema)."""
+    """Refuse an identifier field outside its grammar (``None`` is left to the schema)."""
     for name, value in fields.items():
         if value is None:
             continue
@@ -266,7 +262,9 @@ def _check_fd(fd: int, path: Path, *, tighten: bool) -> os.stat_result:
     if not stat.S_ISREG(info.st_mode):
         raise StateUnsafe(f"{path} is unsafe: it is not a regular file", reason="not_a_file")
     if info.st_uid != os.geteuid():
-        raise StateUnsafe(f"{path} is unsafe: it is not owned by the current user", reason="not_owner")
+        raise StateUnsafe(
+            f"{path} is unsafe: it is not owned by the current user", reason="not_owner"
+        )
     if info.st_nlink != 1:
         raise StateUnsafe(f"{path} is unsafe: it has several hard links", reason="hardlinked")
     if tighten and stat.S_IMODE(info.st_mode) != 0o600:
@@ -275,7 +273,7 @@ def _check_fd(fd: int, path: Path, *, tighten: bool) -> os.stat_result:
 
 
 def open_state_file(root: Path, name: str, *, append: bool) -> int:
-    """Open (creating, mode 0600) ``<root>/<name>``; never follows a symlink; owner and type checked.
+    """Open (creating, mode 0600) ``<root>/<name>``; no symlink is followed; owner and type checked.
 
     The caller closes the descriptor. ``append`` adds ``O_APPEND``.
     """

@@ -18,7 +18,6 @@ from typing import Any
 import pytest
 
 from review_watch import log as lg
-from review_watch.sanitize import GRAMMARS
 from review_watch.store import StateUnsafe, StoreError
 from tests.schema_helpers import errors, load_schema
 
@@ -38,7 +37,13 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "already_running": False,
     },
     "item_state": {"item": ITEM, "pr": PR, "from": "open", "to": "skipped", "reason": "draft"},
-    "round_state": {"round": ROUND, "from": "queued", "to": "running", "reason": "started", "tier": 1},
+    "round_state": {
+        "round": ROUND,
+        "from": "queued",
+        "to": "running",
+        "reason": "started",
+        "tier": 1,
+    },
     "round_not_created": {"item": ITEM, "pr": PR, "reason": "round_limit"},
     "gate_call": {"round": ROUND, "policy": "auto_post", "exit_code": 0, "duration_ms": 12},
     "hook_result": {"hook": "post-draft", "exit_code": 0, "timed_out": False, "round": ROUND},
@@ -265,7 +270,7 @@ def test_torn_last_line_is_isolated_by_the_next_append(root: Path, writer: lg.Lo
 def test_reader_skips_garbage_and_non_objects(root: Path, writer: lg.LogWriter) -> None:
     writer.write("warning", "info", code="a")
     with open(root / "log.jsonl", "ab") as handle:
-        handle.write(b"\n[1,2]\n\xff\xfe\n\"s\"\n\n")
+        handle.write(b'\n[1,2]\n\xff\xfe\n"s"\n\n')
     writer.write("warning", "info", code="b")
     result = lg.read_log(root)
     assert [r["code"] for r in result.records] == ["a", "b"]
