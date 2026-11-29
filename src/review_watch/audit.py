@@ -159,6 +159,9 @@ RESULT_SPECS: Final[Mapping[str, Spec]] = {
 INPUT_FIELDS: Final = tuple(INPUT_SPECS)
 RESULT_FIELDS: Final = tuple(RESULT_SPECS)
 
+_RECORD_KEYS: Final = frozenset(
+    ("ts", "phase", "attempt_id", "actor", "decision_id", "target", "action", "inputs", "result")
+)
 _CONSTRUCTOR_KEY: Final = object()
 
 AuditError = _log.LogError
@@ -189,6 +192,41 @@ def _check_decision_id(value: object) -> Any:
             raise _log.LogRecordInvalid("decision_id must not be an empty list")
         return DECISION_IDS_SPEC.check(value, "decision_id")
     return DECISION_ID_SPEC.check(value, "decision_id")
+
+
+def check_record(raw: object) -> dict[str, Any] | None:
+    """A stored audit line rebuilt from its checked fields, or None when it is not a valid
+    record (wrong keys, phase/result mismatch, or any field failing its spec)."""
+    if not isinstance(raw, dict) or set(raw) != _RECORD_KEYS:
+        return None
+    try:
+        phase = raw["phase"]
+        if phase not in ("attempted", "outcome"):
+            return None
+        result = raw["result"]
+        checked_result: dict[str, Any] | None = None
+        if phase == "attempted":
+            if result is not None:
+                return None
+        else:
+            if not isinstance(result, dict) or "status" not in result:
+                return None
+            if set(result) - set(RESULT_SPECS):
+                return None
+            checked_result = {k: RESULT_SPECS[k].check(v, k) for k, v in result.items()}
+        return {
+            "ts": _log.check_ts(raw["ts"]),
+            "phase": phase,
+            "attempt_id": ATTEMPT_ID_SPEC.check(raw["attempt_id"], "attempt_id"),
+            "actor": ACTOR_SPEC.check(raw["actor"], "actor"),
+            "decision_id": _check_decision_id(raw["decision_id"]),
+            "target": _log.PR_SPEC.check(raw["target"], "target"),
+            "action": ACTION_SPEC.check(raw["action"], "action"),
+            "inputs": _check_inputs(raw["inputs"]),
+            "result": checked_result,
+        }
+    except _log.LogRecordInvalid:
+        return None
 
 
 def coerce_result(result: object) -> dict[str, Any]:
@@ -312,6 +350,8 @@ class AuditWriter:
         if not_before is not None and stamp < not_before:
             stamp = not_before
         record = {"ts": stamp, **body}
+        if check_record(record) is None:  # the reader's own validator: write only what it accepts
+            raise _log.LogRecordInvalid("the audit record does not validate")
         line = _log.encode_record(record, max_bytes=MAX_AUDIT_RECORD_BYTES - reserve)
         base = prepare_state_dir(_log.resolve_root(self._root))
         _log.append_bytes(base, AUDIT_FILE, line, locked=False, durable=True)
