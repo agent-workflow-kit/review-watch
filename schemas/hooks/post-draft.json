@@ -79,6 +79,9 @@
           "type": "null"
         }
       ]
+    },
+    "text": {
+      "$ref": "../defs.json#/$defs/notice_text"
     }
   },
   "additionalProperties": false,

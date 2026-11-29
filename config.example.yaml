@@ -2,7 +2,7 @@
 # (drop-ins in config.d/). Every key is shown with its default; delete what you do not change.
 # Precedence: flags > repos.<id> > environment > global > defaults. Unknown keys are refused.
 # Scalar keys can also be set as REVIEW_WATCH_<KEY> (nesting joined with __); lists,
-# hooks, repos and the tool commands cannot.
+# hooks, templates, repos and the tool commands cannot.
 
 # Hosts to poll. Required, no default; a missing or empty value exits 2. A list of host
 # names only: the review account (login and account id) always comes from `forgectl whoami`.
@@ -167,6 +167,17 @@ hooks:
   #   - cmd: "notify-send review-watch"
   #     timeout: 30
   #     async: true
+
+# Notification templates (global only; not per repo, not from flags or the environment): a post
+# hook name -> text with {{field}} tokens. Each entry of that hook then gets an extra `text` field
+# in its JSON on stdin, built from the payload's own fields (plain text; no PR or model text).
+# Tokens are the hook's scalar payload fields, such as {{pr}}, {{n}}, {{reason}},
+# {{details.code}} or {{severity_counts.major}}; at most 1024 characters and 32 tokens.
+# docs/interface.md, Notification templates, lists the fields. pre-round has no template.
+# templates:
+#   post-draft: "review-watch: draft ready on {{pr}} (round {{n}}, tier {{tier}})"
+#   post-attention: "review-watch: {{reason}} on {{pr}}"
+#   post-post: "review-watch: review posted on {{pr}} by {{actor}}"
 
 # Per-repo overrides, keyed by the canonical repo id (host/<full project path>, exactly as
 # forgectl returns it). Allowed keys: max_rounds, max_attempts, max_concurrent, tiers (lines,

@@ -119,7 +119,7 @@ def test_schema_validation_can_fail() -> None:
 
 def _walk_defaults(schema: Mapping[str, Any], model: Any, path: str, bad: list[str]) -> None:
     for name, prop in schema.get("properties", {}).items():
-        if name in {"hooks", "repos", "me"}:
+        if name in {"hooks", "repos", "me", "templates"}:
             continue
         value = model[name]
         here = f"{path}{name}"

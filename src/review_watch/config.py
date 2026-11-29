@@ -36,6 +36,7 @@ from pydantic import (
 
 from review_watch.authorkeys import ACCOUNT_KEY, AUTHOR_KEYS, MAX_AUTHORS
 from review_watch.gateway import pass_env_refusal
+from review_watch.noticetext import TEMPLATE_HOOKS, TemplateError, compile_template
 from review_watch.pathmatch import validate_allowlist_glob, validate_glob
 from review_watch.sanitize import GRAMMARS
 
@@ -522,6 +523,46 @@ class Hooks(_Model):
     post_post: list[Hook] = Field(default_factory=list, alias="post-post")
 
 
+def _template_check(hook: str) -> Callable[[Any], Any]:
+    def check(value: Any) -> Any:
+        try:
+            compile_template(hook, value)
+        except TemplateError as exc:
+            raise ValueError(str(exc)) from None
+        return value
+
+    return check
+
+
+class Templates(_Model):
+    """Notification templates (#47, D-25): a global map from a post hook name to a template.
+
+    An unset hook is None (null is refused: it must be a string). ``pre-round`` is a decision
+    hook, not a notification, so its key is refused by name.
+    """
+
+    post_draft: Any = Field(default=None, alias="post-draft")
+    post_attention: Any = Field(default=None, alias="post-attention")
+    post_post: Any = Field(default=None, alias="post-post")
+    pre_round: Any = Field(default=None, alias="pre-round", exclude=True)
+
+    _draft_checked = field_validator("post_draft")(_template_check("post-draft"))
+    _attention_checked = field_validator("post_attention")(_template_check("post-attention"))
+    _post_checked = field_validator("post_post")(_template_check("post-post"))
+    _pre_refused = field_validator("pre_round")(
+        _refuse("is not a notification hook (pre-round decides whether a round starts)")
+    )
+
+    def by_hook(self) -> dict[str, str]:
+        """The configured templates by post hook name."""
+        out: dict[str, str] = {}
+        for name in TEMPLATE_HOOKS:
+            value = getattr(self, name.replace("-", "_"))
+            if value is not None:
+                out[name] = value
+        return out
+
+
 # Per-repo overrides. A key that exists only globally is declared as a placeholder that always
 # refuses, so the error names the key instead of saying "unknown key".
 # todo(#6): a null per-repo value means "inherit" in the loader (review.skill null overrides);
@@ -572,8 +613,9 @@ class RepoOverride(_Model):
     start: Any = None
 
     authors: Any = None
+    templates: Any = None
 
-    _global_only = field_validator("include", "exclude", "start", "authors")(
+    _global_only = field_validator("include", "exclude", "start", "authors", "templates")(
         _refuse("is global only")
     )
 
@@ -608,6 +650,7 @@ class Settings(_Model):
     gatectl_cmd: Cmd = Field(default_factory=lambda: ["gatectl"])
     jobsctl_cmd: Cmd = Field(default_factory=lambda: ["jobsctl"])
     hooks: Hooks = Field(default_factory=Hooks)
+    templates: Templates = Field(default_factory=Templates)
     authors: dict[AccountId, AuthorRule] = Field(default_factory=dict, max_length=MAX_AUTHORS)
     repos: dict[RepoId, RepoOverride] = Field(default_factory=dict)
 
@@ -1298,7 +1341,7 @@ def load_config(
         prov[parts] = source
     flag_map = copy.deepcopy(dict(flags or {}))
     for key in flag_map:
-        if key == "authors" or key.startswith("authors."):
+        if key in ("authors", "templates") or key.startswith(("authors.", "templates.")):
             raise ConfigError.one(key, "is global only and cannot be set by a flag", f"flag {key}")
     for key, value in flag_map.items():
         parts = tuple(key.split("."))

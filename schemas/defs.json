@@ -2626,6 +2626,14 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
       "description": "A name Claude Code accepts as a slash command (plugin:skill or a bare name)."
+    },
+    "notice_text": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 4096,
+      "description": "Optional text of a post hook payload: present only when a template is configured for that hook; the rendered template, or the hook's default text after a render failure, or null when that failed too. Plain text built from the payload's own fields."
     }
   }
 }
