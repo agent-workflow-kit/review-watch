@@ -1,0 +1,267 @@
+{
+  "tool": "review-run",
+  "tag": "v0.23.0",
+  "commit": "cf38dfe3946fd4a381a6766d27154186c3bf3997",
+  "files": {
+    "cli/cancel.json": {
+      "source": "schemas/cli/cancel.json",
+      "sha256": "6d3a0f7f1af2eca7ae8b87ca88b6ce9285194461cc2b7e1692d4505b18c517c3"
+    },
+    "cli/error.json": {
+      "source": "schemas/cli/error.json",
+      "sha256": "c85cda886a6866a06af016b14a03488b601e4d74a3c0047c4c06452a4b8b1320"
+    },
+    "cli/list.json": {
+      "source": "schemas/cli/list.json",
+      "sha256": "d42bb8d3539be92ce8b0079c7e67c071af91d40f8267c3da423044e04dc97ca6"
+    },
+    "cli/resume.json": {
+      "source": "schemas/cli/resume.json",
+      "sha256": "e2215d4b824c8604618956eead636d8df77a2a0fc0f0536139d26e31aa71c6fb"
+    },
+    "cli/run.json": {
+      "source": "schemas/cli/run.json",
+      "sha256": "0eef4ecf18a2f13819b114d1b4636260addce897941dd1881a2db7785857e054"
+    },
+    "cli/show.json": {
+      "source": "schemas/cli/show.json",
+      "sha256": "05934f266d201f4014e88aa02f991d357ab9c07a123a9985999c76dd11b9fae2"
+    },
+    "defs.json": {
+      "source": "schemas/defs.json",
+      "sha256": "83e66471e18eece3785a952d10f5cfe96084d66becb200d573e1372d1126c15a"
+    },
+    "golden/envelope-code-ambiguous.json": {
+      "source": "tests/golden/envelope-code-ambiguous.json",
+      "sha256": "6a5a0b8aefc077486a83406482b5d1da1c47007b642eacc9c88a8ea2e6161e52"
+    },
+    "golden/envelope-code-config_invalid.json": {
+      "source": "tests/golden/envelope-code-config_invalid.json",
+      "sha256": "d67c2f19a95366b901e10aaf098ddbf7b7eb54f5de6c5022ab338c68511e1496"
+    },
+    "golden/envelope-code-escalated.json": {
+      "source": "tests/golden/envelope-code-escalated.json",
+      "sha256": "837135752412abdf69b23632c5bb0bebae25af9642dc0ea86706dca17f864641"
+    },
+    "golden/envelope-code-internal.json": {
+      "source": "tests/golden/envelope-code-internal.json",
+      "sha256": "d00378fc981107977eb713cf290029a8ee6e89579de08444328a7e9609e53f6d"
+    },
+    "golden/envelope-code-not_found.json": {
+      "source": "tests/golden/envelope-code-not_found.json",
+      "sha256": "18e786659db1575f96d8527b9b16b3717d863621768dc55a1325ebdfb7b29dbb"
+    },
+    "golden/envelope-code-usage.json": {
+      "source": "tests/golden/envelope-code-usage.json",
+      "sha256": "691129d0a2d4c185d5b5fa76b9512abeed903345f51ee428101356a19a1c4b76"
+    },
+    "golden/envelope-code-vetoed.json": {
+      "source": "tests/golden/envelope-code-vetoed.json",
+      "sha256": "58aa1e7c10c06f1930a841071204cf0d29a08823146d82d0095fbddb9aa7bd22"
+    },
+    "golden/envelope-label_reserved.json": {
+      "source": "tests/golden/envelope-label_reserved.json",
+      "sha256": "fc51277816020c267b839bca875dc5c554440d16f8af5cae51f90907e7cd616c"
+    },
+    "golden/envelope-live.json": {
+      "source": "tests/golden/envelope-live.json",
+      "sha256": "e35dedfebb454f175b37a85fae874c7601aef5016bf0c1bf2f4e78be108ae94e"
+    },
+    "golden/envelope-lower_failed.json": {
+      "source": "tests/golden/envelope-lower_failed.json",
+      "sha256": "ac253aed3ad18ab13c2653892c2a80259d9c2b7a0fc24ee5ad6a826330a65165"
+    },
+    "golden/envelope-lower_refused.json": {
+      "source": "tests/golden/envelope-lower_refused.json",
+      "sha256": "b9002a1c68e36bf137888f15e59f9b349d8774add1bbe90fde356902a0029a1b"
+    },
+    "golden/envelope-no_tmux.json": {
+      "source": "tests/golden/envelope-no_tmux.json",
+      "sha256": "da2c3d795ea5a05cf943c9ad2fd74479ba199347e7dee288a1b2904edfd10ada"
+    },
+    "golden/envelope-not_escalated.json": {
+      "source": "tests/golden/envelope-not_escalated.json",
+      "sha256": "94a331f8b5cbddd01cecb153b9a529c32ce3005a7bee61a0d68988a5e64c2100"
+    },
+    "golden/envelope-not_open.json": {
+      "source": "tests/golden/envelope-not_open.json",
+      "sha256": "ddc060a199b553e88caa93e692f460dd67fe9df2cb7c9fb53bc8db105a5733d9"
+    },
+    "golden/envelope-plugin_changed.json": {
+      "source": "tests/golden/envelope-plugin_changed.json",
+      "sha256": "257e3b722ba5e26de407a38cc753fc4275a1ef59adda0ac7a2a797d26a0afd2d"
+    },
+    "golden/envelope-pr_too_long.json": {
+      "source": "tests/golden/envelope-pr_too_long.json",
+      "sha256": "cfd21e54f9d5de724af54863f711d5b9d23e4d6f535155cbf0f4ef76c5e7e97d"
+    },
+    "golden/envelope-previous_mismatch.json": {
+      "source": "tests/golden/envelope-previous_mismatch.json",
+      "sha256": "09eec036443e83d187839713896415ef421f5405845c22c3063624b0cfae4a52"
+    },
+    "golden/envelope-previous_not_done.json": {
+      "source": "tests/golden/envelope-previous_not_done.json",
+      "sha256": "e8845abab30dcdb7e01d3c18daee18d0f1e5104f6fc20a62e06ccd9ffd4524e9"
+    },
+    "golden/envelope-schema_newer.json": {
+      "source": "tests/golden/envelope-schema_newer.json",
+      "sha256": "7c5995edb189d49da2634d770bd45b1d717f6f4da41a35fcc0fe5e1f8e71a04d"
+    },
+    "golden/envelope-skill_not_found.json": {
+      "source": "tests/golden/envelope-skill_not_found.json",
+      "sha256": "627d30eac3b33be7ca820045752005d448e06c4f21593c952906459e43fa0ac7"
+    },
+    "golden/envelope-state_unsafe.json": {
+      "source": "tests/golden/envelope-state_unsafe.json",
+      "sha256": "670254240d4e04010886fd97e0fb2ad7f9a4ebffa2b03a683956eba3c3e4aa16"
+    },
+    "golden/envelope-too_many_labels.json": {
+      "source": "tests/golden/envelope-too_many_labels.json",
+      "sha256": "84de7ceb8e8d130060f483143e52f45ebf4933118666f3c921471d2a671893fb"
+    },
+    "golden/envelope-tool_missing.json": {
+      "source": "tests/golden/envelope-tool_missing.json",
+      "sha256": "9c748599a8397e273b05a3fe5189f0a1636ab9b7dcd97155d201a34b77293920"
+    },
+    "golden/envelope-tool_too_old.json": {
+      "source": "tests/golden/envelope-tool_too_old.json",
+      "sha256": "f006c354b1b35650d23347897105a15e81d7091c01d68384b8f0403d371b60a4"
+    },
+    "golden/envelope-unknown_host.json": {
+      "source": "tests/golden/envelope-unknown_host.json",
+      "sha256": "405c0695d3699a3355558b3ad941d319c1c5473d5a94c1bf7548a9e7564cc1c9"
+    },
+    "golden/envelope-wait_timeout-retryable.json": {
+      "source": "tests/golden/envelope-wait_timeout-retryable.json",
+      "sha256": "e6c17c7f99283ddeb90f8fc666529250372d771740fc2feb8b4a409c9a323007"
+    },
+    "golden/failure-lower-codes.json": {
+      "source": "tests/golden/failure-lower-codes.json",
+      "sha256": "226efbbf365df3375a8421b28a871ed4c1c96c6db965cdcad12cde1a83ba6678"
+    },
+    "golden/internal.json": {
+      "source": "tests/golden/internal.json",
+      "sha256": "a8e7eba293f485fdc8ac894ad93a0a63d9c4e8d44c8e2f6a49a9e86b777959be"
+    },
+    "golden/list-empty.json": {
+      "source": "tests/golden/list-empty.json",
+      "sha256": "7b89e7811dfa459eea782c9521d581c4cbd033ed0dccb02a9979a9d87311e276"
+    },
+    "golden/list-truncated.json": {
+      "source": "tests/golden/list-truncated.json",
+      "sha256": "00b88e490635be80f02f2141e77ba7e2ff940d80eb52bb8f1b5928bb1b762ac1"
+    },
+    "golden/list-two.json": {
+      "source": "tests/golden/list-two.json",
+      "sha256": "d3c0b45fe78182e1ad8726acc810b7e03d8f225164d3fdfdcaffa9d52e09b748"
+    },
+    "golden/reason-agent_gone.json": {
+      "source": "tests/golden/reason-agent_gone.json",
+      "sha256": "f1785051cd650be8ff9520d6c1eb9c286f9d5bcc76b8debcf4bc3f243564e184"
+    },
+    "golden/reason-artifact_invalid.json": {
+      "source": "tests/golden/reason-artifact_invalid.json",
+      "sha256": "236099f73c21dd9bcf619e2079ff6dc8da27b5aff07c872abcb1084aaad1061f"
+    },
+    "golden/reason-artifact_mismatch.json": {
+      "source": "tests/golden/reason-artifact_mismatch.json",
+      "sha256": "8e02117b3a39683c01488e9b413f1577ee9a1eb2a40ff57968818876cc12964d"
+    },
+    "golden/reason-artifact_missing.json": {
+      "source": "tests/golden/reason-artifact_missing.json",
+      "sha256": "9866c8bdf78929c3f453cb11220c1087f544cee7954e283644a764509212d490"
+    },
+    "golden/reason-blocked.json": {
+      "source": "tests/golden/reason-blocked.json",
+      "sha256": "8a42ad484b6d3f490626d4f19c2423f6a20fb46be593c29841078c364c31ee53"
+    },
+    "golden/reason-canceled.json": {
+      "source": "tests/golden/reason-canceled.json",
+      "sha256": "4ff2b7aa16b4309f564cb389d1c25b936b5594e7c12e8bb95aabe504c8543162"
+    },
+    "golden/reason-expired.json": {
+      "source": "tests/golden/reason-expired.json",
+      "sha256": "8d2acee687d6e8e98c396817f3c3282fc2fad26a979ce9339bb55860e858a5a0"
+    },
+    "golden/reason-implicit_done.json": {
+      "source": "tests/golden/reason-implicit_done.json",
+      "sha256": "d563bc706545ffc428a56120591424d48c3b7bbd8432f3564f3d2d722efb7839"
+    },
+    "golden/reason-internal.json": {
+      "source": "tests/golden/reason-internal.json",
+      "sha256": "06485879d99a8ec7796d1ec2b5b22ddc060c8a03e744e9e1b9663610eb67dcdc"
+    },
+    "golden/reason-killed.json": {
+      "source": "tests/golden/reason-killed.json",
+      "sha256": "008f660d306926721f7f57220527754012c545055c52ba91dbed7941902c5e60"
+    },
+    "golden/reason-launch_failed.json": {
+      "source": "tests/golden/reason-launch_failed.json",
+      "sha256": "32c82260f1af20a332179cbbeecd66ae27b07235cb96a2e6c96cc4652c8cae3b"
+    },
+    "golden/reason-lost.json": {
+      "source": "tests/golden/reason-lost.json",
+      "sha256": "6c139d9d249bb280f25a4fd5e4de0d3f4b8306750ba58d9c046e48bad6148502"
+    },
+    "golden/reason-needs_input.json": {
+      "source": "tests/golden/reason-needs_input.json",
+      "sha256": "b203efffa5bd18d23834740d86db7bddfa18551cd94ac361e19903a405a8ad73"
+    },
+    "golden/reason-prefetch_failed.json": {
+      "source": "tests/golden/reason-prefetch_failed.json",
+      "sha256": "4a7b2739da96d8572af29b73336018f2eb3f9b4d031171499c67fe1a800522a3"
+    },
+    "golden/reason-runner_lost.json": {
+      "source": "tests/golden/reason-runner_lost.json",
+      "sha256": "1130df53b665f7b4834b94ef7e63111d9666c3ef808d9489fa2156eab929432f"
+    },
+    "golden/reason-session_failed.json": {
+      "source": "tests/golden/reason-session_failed.json",
+      "sha256": "aea6617ff76f96eee29c2e051a8f690b42cf2db9d33d93006a1bc50f169882de"
+    },
+    "golden/reason-skill_missing.json": {
+      "source": "tests/golden/reason-skill_missing.json",
+      "sha256": "cf250eaaf7f56bd3ffeb49bd68cf6b70a67aedcbe0f10ea3aa82c0b908b7008f"
+    },
+    "golden/reason-stale_head.json": {
+      "source": "tests/golden/reason-stale_head.json",
+      "sha256": "dc154faa59eb2c6d3ebea76a7e0f1c9b3320a7d944d7975c96727a991dee919a"
+    },
+    "golden/reason-timeout.json": {
+      "source": "tests/golden/reason-timeout.json",
+      "sha256": "0559cf58b95404b1b1b82066932a152e489463f08fbc2590b5601ca6755a47e7"
+    },
+    "golden/reason-too_large.json": {
+      "source": "tests/golden/reason-too_large.json",
+      "sha256": "9d541bcb86f6222e858a6fda2617990bed319f2b9775be0654aab62aa28687e5"
+    },
+    "golden/reason-unreported.json": {
+      "source": "tests/golden/reason-unreported.json",
+      "sha256": "16d5aebd7b854ca3477a74fb40f52dee1e8860de0d0dccaacc24892e8073148b"
+    },
+    "golden/show-canceled.json": {
+      "source": "tests/golden/show-canceled.json",
+      "sha256": "4ff2b7aa16b4309f564cb389d1c25b936b5594e7c12e8bb95aabe504c8543162"
+    },
+    "golden/show-done.json": {
+      "source": "tests/golden/show-done.json",
+      "sha256": "2822908921121f5f75a9bd1acdaf209af9ab2b585b31faa4fe73419839ae3c13"
+    },
+    "golden/show-running.json": {
+      "source": "tests/golden/show-running.json",
+      "sha256": "091cf95f26a3fa7a97a91e3d7ffbbf461fed07557b9a4d844dc52dcff3a446f2"
+    },
+    "golden/show-unknown.json": {
+      "source": "tests/golden/show-unknown.json",
+      "sha256": "9661f587c923096995fe1e188a0c7717036003f6bdffdbfb0d6ae97080bdda73"
+    },
+    "golden/usage.json": {
+      "source": "tests/golden/usage.json",
+      "sha256": "e2f0ca23867d8ee182d95a5bf64dc57c67b4aa5fedbb586b4b79dcb96882889c"
+    },
+    "meta.json": {
+      "source": "schemas/meta.json",
+      "sha256": "a1e04ec933e9f01958478bb521898d5d72bebfadd3ebfdb78d8aade6d0895415"
+    }
+  }
+}

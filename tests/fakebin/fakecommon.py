@@ -133,6 +133,29 @@ class FakeRun:
             finally:
                 os.close(fd)
 
+    @contextmanager
+    def state(self) -> Iterator[dict[str, Any]]:
+        """The fake's own mutable state (``<state_dir>/state.json``), for fakes that must remember
+        what an earlier call did (a created run or job). A read-modify-write under its own
+        ``flock``: the dict is loaded on entry and saved on a normal exit, so a call that fails
+        with an exception changes nothing. The scenario file stays the test's, never written here."""
+        fd = os.open(os.path.join(self.state_dir, "state.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            path = os.path.join(self.state_dir, "state.json")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data: dict[str, Any] = json.load(f)
+            except FileNotFoundError:
+                data = {}
+            yield data
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        finally:
+            os.close(fd)  # closing releases the lock
+
     def matching_fault(self, **facts: Any) -> dict[str, Any] | None:
         """The first scenario fault whose ``when`` matches ``facts`` and this call's number.
 
