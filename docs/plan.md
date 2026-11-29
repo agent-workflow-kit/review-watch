@@ -21,6 +21,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `store` | 0 | SQLite, migrations, the state directory, revisions, events and the outbox |
 | `leases` | 0 | leases with a heartbeat, fencing tokens, the compare-and-set round commit (on `store`) |
 | `sanitize`, `log`, `audit` | 0 | the one sanitizer, `log.jsonl`, `audit.jsonl` |
+| `errors`, `command`, `render` | 0 | exit codes and the error envelope, the handler contract (`Context`, `CommandResult`), the one place that prints (sanitized, EPIPE-safe, NO_COLOR) |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
 | `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
 | `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
