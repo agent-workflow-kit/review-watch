@@ -180,8 +180,8 @@ def fault(
     for name, value in (("command", command), ("host", host), ("pr", pr), ("mode", mode)):
         if value is not None and (not isinstance(value, str) or not value):
             raise ValueError(f"fault {name} must be a non-empty string, not {value!r}")
-    if mode is not None and mode not in ("dry_run", "write", "check"):
-        raise ValueError(f"fault mode must be dry_run, write or check, not {mode!r}")
+    if mode is not None and mode not in ("dry_run", "write", "check", "version", "help"):
+        raise ValueError(f"fault mode must be dry_run, write, check, version or help, not {mode!r}")
     if nth is not None:
         numbers = nth if isinstance(nth, list) else [nth]
         if not numbers or not all(

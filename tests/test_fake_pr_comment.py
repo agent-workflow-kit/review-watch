@@ -61,6 +61,23 @@ def test_version(tool: FakeTool) -> None:
     assert (result.returncode, result.stdout) == (0, f"pr-comment {fp.VERSION}\n")
 
 
+def test_version_fault_validates_and_fires(fake_tools: Toolbox) -> None:
+    fault = fp.fault(command="--version", mode="version", error=fp.error("internal"))
+    fp.install(fake_tools, fp.world(faults=[fault]))
+    result = sp("--version")
+    assert result.returncode != 0 and "internal" in result.stderr + result.stdout
+
+
+def test_help_mode_fault_validates(fake_tools: Toolbox) -> None:
+    # the fake records help calls with mode "help"; a fault selecting that mode is a valid scenario
+    tool = fp.install(
+        fake_tools, fp.world(faults=[fp.fault(mode="help", error=fp.error("internal"))])
+    )
+    result = sp("--help")
+    assert result.returncode == 0
+    assert tool.calls[0].extra["mode"] == "help"
+
+
 USAGE = "usage"
 INVALID_PR = "invalid_pr"
 
@@ -270,7 +287,11 @@ def test_more_refused_command_lines(tool: FakeTool, argv: list[str], code: str) 
         (("export", "--"), USAGE, "unrecognized arguments"),
         (("validate", "--"), USAGE, "unrecognized arguments"),
         (("review", "--draft-file", "d", "--", "-x"), INVALID_PR, "invalid PR"),
-        (("review", "--", "-x", "--draft-file", "d"), USAGE, ""),
+        (
+            ("review", "--", "-x", "--draft-file", "d"),
+            USAGE,
+            "arguments are required: --draft-file",
+        ),
         (("--", "review", fp.GH_PR, "--draft-file", "d"), USAGE, "not allowed before the command"),
         (("draft", "--", "check", "x"), USAGE, "not allowed before the command"),
         # the pre-check scans the global value flags only, as the real _VALUE_FLAGS does
