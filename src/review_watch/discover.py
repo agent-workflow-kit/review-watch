@@ -26,24 +26,27 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Final
 
 from . import gateway
-from .config import Settings
+from .config import MAX_REPO_ID_CHARS, Settings
 from .errors import CliError, from_gateway_result, safe_line
 from .pathmatch import Glob, InvalidPath, compile_repo_id
-from .sanitize import GRAMMARS, LowerContractMismatch, is_safe_char, validate_id
+from .sanitize import GRAMMARS, LowerContractMismatch, validate_id
 
 TOOL: Final = "forgectl"
-# The forgectl release the pinned schemas and the fake are taken from: the same major and minor,
-# and at least this patch (interface.md, Upgrades).
+# The forgectl release the pinned schemas and the fake are taken from. Any patch of its major and
+# minor is accepted (the patch releases share the schemas); another minor is tool_too_old.
 FORGECTL_PINNED: Final = (0, 56, 2)
 LISTING_LIMIT: Final = 1000
 MESSAGE_MAX: Final = 256  # poll_error.message
 TIMEOUTS_TO_SKIP: Final = 2
 MAX_RETRY_AFTER: Final = 86400.0
-_MAX_REPO_CHARS: Final = 512
 _MAX_LOGIN_CHARS: Final = 256
+_MAX_ME_CHARS: Final = 1024
+_ERROR_CODE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+CONTRACT_MISMATCH: Final = "lower_contract_mismatch"
 
 # tests/schemas/forgectl/defs.json error_code (a test compares them).
 FORGECTL_ERROR_CODES: Final = frozenset(
@@ -145,17 +148,20 @@ def _account_id(value: object, what: str) -> str | None:
     return value
 
 
-def _login(value: object, what: str) -> str | None:
-    """A login is untrusted text: one visible line without spaces, 1 to 256 characters."""
+def _text(value: object, what: str, limit: int) -> str | None:
+    """Untrusted display text (a login, ``me``): null or a non-empty string of at most ``limit``
+    characters, returned raw. Only a non-string or an empty or huge one is off-contract; what is
+    printed or stored goes through :func:`_display`."""
     if value is None:
         return None
-    if (
-        not isinstance(value, str)
-        or not 1 <= len(value) <= _MAX_LOGIN_CHARS
-        or any(not is_safe_char(ch) or ch == " " for ch in value)
-    ):
+    if not isinstance(value, str) or not 1 <= len(value) <= limit:
         raise _mismatch(what, "login", value)
     return value
+
+
+def _display(text: str) -> str:
+    """One printable line, capped: the form in which a login is kept."""
+    return safe_line(text, _MAX_LOGIN_CHARS)
 
 
 def _host(value: object, what: str) -> str:
@@ -169,7 +175,9 @@ def _valid_host(value: str) -> bool:
 
 
 def _error_code(value: object, what: str) -> str:
-    if not isinstance(value, str) or value not in FORGECTL_ERROR_CODES:
+    """A forgectl error code. One of the known codes, or a newer one with the code shape (kept
+    as the host's failure code); anything else is off-contract."""
+    if not isinstance(value, str) or _ERROR_CODE_RE.fullmatch(value) is None:
         raise _mismatch(what, "error_code", value)
     return value
 
@@ -200,8 +208,9 @@ class Identity:
 
     @property
     def key(self) -> str:
-        """``<host>:<account id>``: the account id is only unique within its host."""
-        return f"{self.host}:{self.account_id}"
+        """``<host>/<account id>``: the account id is only unique within its host. A host never
+        contains ``/``, so the first ``/`` splits the key unambiguously."""
+        return f"{self.host}/{self.account_id}"
 
     def is_me(self, account_id: object) -> bool:
         """Exact comparison of two account ids of this host (never by login or with folding)."""
@@ -257,6 +266,7 @@ class CycleHealth:
         self._clock = clock
         self._timeouts: dict[str, int] = {}
         self._blocked: dict[str, str] = {}
+        self._retry_after: dict[str, float | None] = {}
 
     def expired(self) -> bool:
         return self.deadline is not None and self._clock() >= self.deadline
@@ -267,9 +277,13 @@ class CycleHealth:
     def blocked_code(self, host: str) -> str | None:
         return self._blocked.get(host)
 
-    def note_failure(self, host: str, code: str) -> None:
+    def blocked_retry_after(self, host: str) -> float | None:
+        return self._retry_after.get(host)
+
+    def note_failure(self, host: str, code: str, retry_after: float | None = None) -> None:
         if code == "rate_limited":
             self._blocked[host] = code
+            self._retry_after[host] = retry_after
         elif code == "timeout":
             count = self._timeouts.get(host, 0) + 1
             self._timeouts[host] = count
@@ -297,7 +311,7 @@ def _failure(
     key: str | None = None,
     retry_after: float | None = None,
 ) -> HostFailure:
-    health.note_failure(host, code)
+    health.note_failure(host, code, retry_after)
     text = message if isinstance(message, str) and message else f"forgectl: {code}"
     return HostFailure(host, code, safe_line(text, MESSAGE_MAX), key, retry_after)
 
@@ -319,7 +333,14 @@ def _call(
     blocked = health.blocked_code(host)
     if blocked is not None:
         return _Reply(
-            None, _failure(host, blocked, "host skipped for the rest of the cycle", health)
+            None,
+            _failure(
+                host,
+                blocked,
+                "host skipped for the rest of the cycle",
+                health,
+                retry_after=health.blocked_retry_after(host),
+            ),
         )
     result = gateway.forgectl(cmd, args, cancel=cancel)
     err = from_gateway_result(TOOL, result)
@@ -371,7 +392,7 @@ def _doc_errors(
     ours: HostFailure | None = None
     for entry in errors:
         item = _obj(entry, "errors[]")
-        entry_host = _need(item, "host", "errors[]")
+        entry_host = _host(_need(item, "host", "errors[]"), "errors[].host")
         code = _error_code(_need(item, "code", "errors[]"), "errors[].code")
         if entry_host == host and ours is None:
             ours = _failure(host, code, item.get("message"), health)
@@ -401,18 +422,17 @@ def check_forgectl(cmd: Sequence[str], *, cancel: threading.Event | None = None)
         raise _mismatch("version", "version", result.stdout.strip())
     found = tuple(int(g) for g in match.groups())
     text = ".".join(match.groups())
-    if found[:2] != FORGECTL_PINNED[:2] or found[2] < FORGECTL_PINNED[2]:
-        required = ".".join(map(str, FORGECTL_PINNED))
+    if found[:2] != FORGECTL_PINNED[:2]:
+        line = f"{FORGECTL_PINNED[0]}.{FORGECTL_PINNED[1]}.x"
         raise CliError(
             "tool_too_old",
-            f"forgectl {text} is not supported; this release needs {required} or a later "
-            f"{FORGECTL_PINNED[0]}.{FORGECTL_PINNED[1]} patch",
+            f"forgectl {text} is not supported; this release needs forgectl {line}",
             reason="tool_too_old",
             details={
                 "tool": TOOL,
-                "required": f"{required}+",
+                "required": line,
                 "found": text,
-                "install": f"install forgectl {FORGECTL_PINNED[0]}.{FORGECTL_PINNED[1]}.x",
+                "install": f"install forgectl {line}",
             },
         )
     return text
@@ -430,13 +450,23 @@ def resolve_identity(
 ) -> Identity | HostFailure:
     """``forgectl whoami --host <host>``: the account the listing and the posts act as.
 
-    A host-level problem (an error, no identity, ``me`` pinned to another login) is a
-    :class:`HostFailure`; anything off-contract raises ``LowerContractMismatch``. Only the entry
-    for ``host`` is read: entries for other hosts are ignored, never added to any scope.
+    A host-level problem (an error, no identity, ``me`` pinned to another login, a reply that
+    breaks the contract) is a :class:`HostFailure`; a contract mismatch is code
+    ``lower_contract_mismatch`` for this host only. Only the entry for ``host`` is read: entries
+    for other hosts are ignored, never validated and never added to any scope.
     """
     if not _valid_host(host):
         raise ValueError(f"not a valid host: {host!r}")
     health = health or CycleHealth()
+    try:
+        return _resolve_identity(cmd, host, health, cancel)
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+def _resolve_identity(
+    cmd: Sequence[str], host: str, health: CycleHealth, cancel: threading.Event | None
+) -> Identity | HostFailure:
     reply = _call(cmd, ["--json", "whoami", "--host", host], host, health, cancel)
     if reply.failure is not None:
         return reply.failure
@@ -451,11 +481,11 @@ def resolve_identity(
         raise _mismatch("hosts", "host entry", f"{len(ours)} entries for the asked host")
     entry = ours[0]
     backend = _need(entry, "backend", "hosts[]")
-    if backend not in _BACKENDS:
+    if not isinstance(backend, str) or backend not in _BACKENDS:
         raise _mismatch("hosts[].backend", "backend", backend)
-    login = _login(_need(entry, "login", "hosts[]"), "hosts[].login")
+    login = _text(_need(entry, "login", "hosts[]"), "hosts[].login", _MAX_ME_CHARS)
     account_id = _account_id(_need(entry, "id", "hosts[]"), "hosts[].id")
-    me = _login(_need(entry, "me", "hosts[]"), "hosts[].me")
+    me = _text(_need(entry, "me", "hosts[]"), "hosts[].me", _MAX_ME_CHARS)
     matches = _bool_or_none(_need(entry, "me_matches_login", "hosts[]"), "hosts[].me_matches_login")
     if login is None or account_id is None:
         return _failure(host, "auth_required", "forgectl has no account for this host", health)
@@ -468,12 +498,12 @@ def resolve_identity(
             health,
             key="forgectl me",
         )
-    return Identity(host, str(backend), login, account_id)
+    return Identity(host, backend, _display(login), account_id)
 
 
 def _is_host_entry(entry: object, host: str) -> bool:
-    item = _obj(entry, "hosts[]")
-    return item.get("host") == host
+    """Only an object whose ``host`` is the asked one is ours; anything else is not read."""
+    return isinstance(entry, dict) and entry.get("host") == host
 
 
 # --- scope ------------------------------------------------------------------------------------
@@ -509,7 +539,7 @@ def check_repo_filter(value: str) -> str:
     """Validate ``poll --repo``: a canonical repo id (exit 2 ``usage`` otherwise)."""
     if (
         not isinstance(value, str)
-        or len(value) > _MAX_REPO_CHARS
+        or len(value) > MAX_REPO_ID_CHARS
         or _REPO_ID_RE.fullmatch(value) is None
     ):
         raise CliError("usage", "--repo takes a repo id: host/<project path>")
@@ -519,10 +549,24 @@ def check_repo_filter(value: str) -> str:
 # --- listing ----------------------------------------------------------------------------------
 
 
+def _timestamp(value: object) -> bool:
+    if not isinstance(value, str) or len(value) > 64 or _TS_RE.fullmatch(value) is None:
+        return False
+    try:
+        datetime.fromisoformat(value.replace("t", "T").replace("z", "Z"))
+    except ValueError:
+        return False
+    return True
+
+
 def _candidate(item: object, host: str) -> Candidate:
     doc = _obj(item, "items[]")
     repo = _need(doc, "repo", "items[]")
-    if not isinstance(repo, str) or len(repo) > _MAX_REPO_CHARS or not _REPO_ID_RE.fullmatch(repo):
+    if (
+        not isinstance(repo, str)
+        or len(repo) > MAX_REPO_ID_CHARS
+        or not _REPO_ID_RE.fullmatch(repo)
+    ):
         raise _mismatch("items[].repo", "repo", repo)
     if repo.split("/", 1)[0] != host:
         raise _mismatch("items[].repo", "host", repo)  # another host than the one asked
@@ -538,7 +582,7 @@ def _candidate(item: object, host: str) -> Candidate:
         raise _mismatch("items[].state", "state", state)
     draft = _bool(_need(doc, "draft", "items[]"), "items[].draft")
     updated_at = _need(doc, "updated_at", "items[]")
-    if not isinstance(updated_at, str) or len(updated_at) > 64 or not _TS_RE.fullmatch(updated_at):
+    if not _timestamp(updated_at):
         raise _mismatch("items[].updated_at", "timestamp", updated_at)
     head = _obj(_need(doc, "head", "items[]"), "items[].head")
     sha = _need(head, "sha", "head")
@@ -546,6 +590,7 @@ def _candidate(item: object, host: str) -> Candidate:
         raise _mismatch("items[].head.sha", "sha", sha)
     is_fork = _bool_or_none(_need(head, "is_fork", "head"), "items[].head.is_fork")
     author = _obj(_need(doc, "author", "items[]"), "items[].author")
+    author_login = _text(_need(author, "login", "author"), "items[].author.login", _MAX_ME_CHARS)
     return Candidate(
         pr=pr,
         pr_id=pr_id,
@@ -556,7 +601,7 @@ def _candidate(item: object, host: str) -> Candidate:
         head_sha=sha,
         head_is_fork=is_fork,
         author_id=_account_id(_need(author, "id", "author"), "items[].author.id"),
-        author_login=_login(_need(author, "login", "author"), "items[].author.login"),
+        author_login=None if author_login is None else _display(author_login),
         author_is_bot=_bool_or_none(_need(author, "is_bot", "author"), "items[].author.is_bot"),
     )
 
@@ -574,12 +619,28 @@ def list_requests(
 
     ``repo`` (``poll --repo``) filters the listing after it is fetched and after the scope, so it
     can narrow but never widen what a cycle looks at. A host that reports any error yields a
-    :class:`HostFailure` and none of its items.
+    :class:`HostFailure` and none of its items; so does a reply that breaks the contract (code
+    ``lower_contract_mismatch``, for this host only).
     """
     host = identity.host
     health = health or CycleHealth()
     if repo is not None:
         check_repo_filter(repo)
+    try:
+        return _list_requests(cmd, identity, scope, repo, health, cancel)
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+def _list_requests(
+    cmd: Sequence[str],
+    identity: Identity,
+    scope: Scope,
+    repo: str | None,
+    health: CycleHealth,
+    cancel: threading.Event | None,
+) -> HostListing | HostFailure:
+    host = identity.host
     args = [
         "--json", "prs", "--host", host, "--review-requested-from", "me",
         "--state", "open", "--limit", str(LISTING_LIMIT),
@@ -607,10 +668,11 @@ def list_requests(
     out_of_scope = repo_filtered = 0
     for raw in items:
         cand = _candidate(raw, host)
-        if cand.pr_id in seen_ids or cand.pr in seen_prs:
+        folded_pr = _ascii_lower(cand.pr)
+        if cand.pr_id in seen_ids or folded_pr in seen_prs:
             raise _mismatch("items[]", "duplicate", cand.pr)
         seen_ids.add(cand.pr_id)
-        seen_prs.add(cand.pr)
+        seen_prs.add(folded_pr)
         seen_repos.add(cand.repo)
         if not scope.contains(cand.repo):
             out_of_scope += 1
@@ -641,6 +703,7 @@ class Discovery:
     failures: tuple[HostFailure, ...] = ()
     unvisited: tuple[str, ...] = ()  # hosts the deadline reached before they were read
     deadline_hit: bool = False
+    cancelled: bool = False  # the cancel event stopped the cycle; the rest is in ``unvisited``
 
     @property
     def all_failed(self) -> bool:
@@ -659,8 +722,9 @@ def discover(
 ) -> Discovery:
     """Identity and listing for each configured host, in order, each host on its own.
 
-    Only ``hosts`` are asked about. A failing host is reported and the others continue; a
-    contract mismatch aborts (it raises). Writes nothing.
+    Only ``hosts`` are asked about. A failing host (a contract mismatch in its reply included)
+    is reported and the others continue; only ``tool_missing`` raises. A cancelled call is not a
+    host failure: the loop stops and the host and the rest are ``unvisited``. Writes nothing.
     """
     configured = tuple(hosts)
     for h in configured:
@@ -674,19 +738,30 @@ def discover(
     listings: list[HostListing] = []
     failures: list[HostFailure] = []
     unvisited: list[str] = []
-    for host in configured:
+    cancelled = deadline_hit = False
+    for index, host in enumerate(configured):
         if health.expired():
+            deadline_hit = True
             unvisited.append(host)
             continue
         who = resolve_identity(cmd, host, health=health, cancel=cancel)
         if isinstance(who, HostFailure):
+            if who.code == "cancelled":
+                cancelled = True
+                unvisited.extend(configured[index:])
+                break
             failures.append(who)
             continue
         if health.expired():
+            deadline_hit = True
             unvisited.append(host)
             continue
         got = list_requests(cmd, who, scope, repo=repo, health=health, cancel=cancel)
         if isinstance(got, HostFailure):
+            if got.code == "cancelled":
+                cancelled = True
+                unvisited.extend(configured[index:])
+                break
             failures.append(got)
         else:
             listings.append(got)
@@ -695,7 +770,8 @@ def discover(
         listings=tuple(listings),
         failures=tuple(failures),
         unvisited=tuple(unvisited),
-        deadline_hit=bool(unvisited),
+        deadline_hit=deadline_hit,
+        cancelled=cancelled,
     )
 
 

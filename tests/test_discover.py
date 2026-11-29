@@ -75,6 +75,12 @@ def identity(host: str = GH) -> discover.Identity:
     return discover.Identity(host=host, backend="github", login="reviewer", account_id="1001")
 
 
+def assert_mismatch(got: Any, host: str = GH) -> None:
+    """A contract mismatch in one host's reply is that host's failure, never an exception."""
+    assert isinstance(got, discover.HostFailure), got
+    assert (got.host, got.code) == (host, "lower_contract_mismatch")
+
+
 # --- version ------------------------------------------------------------------------------
 
 
@@ -83,7 +89,7 @@ def test_check_forgectl_accepts_the_pinned_version(fake_tools: Toolbox) -> None:
     assert discover.check_forgectl(CMD) == "0.56.2"
 
 
-@pytest.mark.parametrize("version", ["0.55.9", "0.56.1", "0.57.0", "1.0.0", "0.9.0"])
+@pytest.mark.parametrize("version", ["0.55.9", "0.57.0", "1.0.0", "0.9.0", "0.55.99"])
 def test_check_forgectl_refuses_other_versions_as_too_old(
     fake_tools: Toolbox, version: str
 ) -> None:
@@ -92,12 +98,16 @@ def test_check_forgectl_refuses_other_versions_as_too_old(
         discover.check_forgectl(CMD)
     assert exc.value.code == "tool_too_old"
     assert exc.value.details["found"] == version
+    assert exc.value.details["required"] == "0.56.x"
     assert exc.value.details["tool"] == "forgectl"
 
 
-def test_check_forgectl_accepts_a_newer_patch(fake_tools: Toolbox) -> None:
-    install(fake_tools, ff.world(version="0.56.40"))
-    assert discover.check_forgectl(CMD) == "0.56.40"
+@pytest.mark.parametrize("version", ["0.56.0", "0.56.1", "0.56.40"])
+def test_check_forgectl_accepts_any_patch_of_the_pinned_minor(
+    fake_tools: Toolbox, version: str
+) -> None:
+    install(fake_tools, ff.world(version=version))
+    assert discover.check_forgectl(CMD) == version
 
 
 def test_check_forgectl_missing_tool(fake_tools: Toolbox) -> None:
@@ -138,9 +148,7 @@ def test_whoami_gives_the_account_id_and_login(fake_tools: Toolbox) -> None:
     tool = install(fake_tools, ff.world())
     got = discover.resolve_identity(CMD, GH)
     assert got == discover.Identity(GH, "github", "reviewer", "1001")
-    assert prs_calls(tool) == [("whoami", "--host", GH, "--json")] or prs_calls(tool) == [
-        ("--json", "whoami", "--host", GH)
-    ]
+    assert prs_calls(tool) == [("--json", "whoami", "--host", GH)]
 
 
 def test_whoami_golden_output_is_what_the_fake_prints(fake_tools: Toolbox) -> None:
@@ -223,7 +231,7 @@ def whoami_entry(**over: Any) -> dict[str, Any]:
     return entry
 
 
-def whoami_world(*entries: Mapping[str, Any]) -> dict[str, Any]:
+def whoami_world(*entries: Any) -> dict[str, Any]:
     return ff.world(faults=[raw_fault("whoami", {"hosts": list(entries), "errors": []})])
 
 
@@ -237,16 +245,23 @@ def test_whoami_entries_for_hosts_not_asked_are_ignored(fake_tools: Toolbox) -> 
     assert got == discover.Identity(GH, "github", "reviewer", "1001")
 
 
-def test_whoami_without_the_asked_host_is_a_contract_mismatch(fake_tools: Toolbox) -> None:
+def test_malformed_whoami_entries_for_other_hosts_are_ignored(fake_tools: Toolbox) -> None:
+    install(
+        fake_tools,
+        whoami_world(whoami_entry(host=GL, id=7, login=None, backend=[]), 5, "x", None,
+                     whoami_entry()),
+    )  # fmt: skip
+    assert isinstance(discover.resolve_identity(CMD, GH), discover.Identity)
+
+
+def test_whoami_without_the_asked_host_is_a_host_mismatch(fake_tools: Toolbox) -> None:
     install(fake_tools, whoami_world(whoami_entry(host=GL)))
-    with pytest.raises(LowerContractMismatch):
-        discover.resolve_identity(CMD, GH)
+    assert_mismatch(discover.resolve_identity(CMD, GH))
 
 
-def test_whoami_with_the_host_twice_is_a_contract_mismatch(fake_tools: Toolbox) -> None:
+def test_whoami_with_the_host_twice_is_a_host_mismatch(fake_tools: Toolbox) -> None:
     install(fake_tools, whoami_world(whoami_entry(), whoami_entry(id="2002")))
-    with pytest.raises(LowerContractMismatch):
-        discover.resolve_identity(CMD, GH)
+    assert_mismatch(discover.resolve_identity(CMD, GH))
 
 
 @pytest.mark.parametrize(
@@ -258,16 +273,15 @@ def test_whoami_with_the_host_twice_is_a_contract_mismatch(fake_tools: Toolbox) 
         {"id": 1001},
         {"id": "x" * 129},
         {"backend": "gitea"},
-        {"login": "a\nb"},
-        {"login": "a‮b"},
-        {"login": "a b"},
-        {"login": "x" * 300},
+        {"backend": []},  # unhashable
+        {"backend": {}},
         {"login": 7},
+        {"login": ""},
         {"me_matches_login": "yes"},
         {"me": 3},
     ],
 )
-def test_whoami_hostile_fields_are_contract_mismatches(
+def test_whoami_hostile_fields_are_host_mismatches(
     fake_tools: Toolbox, over: dict[str, Any]
 ) -> None:
     host_value = over.get("host", GH)
@@ -276,17 +290,34 @@ def test_whoami_hostile_fields_are_contract_mismatches(
     # a host written in another case is not the asked host: it is ignored, so the asked one is
     # missing, which is a mismatch as well
     assert host_value in (GH, "GitHub.com")
-    with pytest.raises(LowerContractMismatch):
-        discover.resolve_identity(CMD, GH)
+    assert_mismatch(discover.resolve_identity(CMD, GH))
+
+
+@pytest.mark.parametrize("login", ["a\nb", "a‮b", "a b", "x" * 300, "a\u00a0b"])
+def test_a_login_with_odd_text_is_display_text_and_never_aborts(
+    fake_tools: Toolbox, login: str
+) -> None:
+    install(fake_tools, whoami_world(whoami_entry(login=login, me=login)))
+    got = discover.resolve_identity(CMD, GH)
+    assert isinstance(got, discover.Identity)
+    assert len(got.login) <= 256
+    assert "\n" not in got.login and "‮" not in got.login
+
+
+def test_a_login_that_differs_from_me_is_a_config_failure_not_an_abort(
+    fake_tools: Toolbox,
+) -> None:
+    install(fake_tools, whoami_world(whoami_entry(login="a\nb")))
+    got = discover.resolve_identity(CMD, GH)
+    assert isinstance(got, discover.HostFailure) and got.code == "config_invalid"
 
 
 @pytest.mark.parametrize("missing", ["host", "backend", "login", "id", "me", "me_matches_login"])
-def test_whoami_missing_fields_are_contract_mismatches(fake_tools: Toolbox, missing: str) -> None:
+def test_whoami_missing_fields_are_host_mismatches(fake_tools: Toolbox, missing: str) -> None:
     entry = whoami_entry()
     del entry[missing]
     install(fake_tools, whoami_world(entry))
-    with pytest.raises(LowerContractMismatch):
-        discover.resolve_identity(CMD, GH)
+    assert_mismatch(discover.resolve_identity(CMD, GH))
 
 
 @pytest.mark.parametrize(
@@ -295,13 +326,19 @@ def test_whoami_missing_fields_are_contract_mismatches(fake_tools: Toolbox, miss
      '{"hosts": [], "errors": [], "hosts": []}', '{"hosts": [NaN], "errors": []}',
      "[" * 100000],
 )  # fmt: skip
-def test_whoami_malformed_documents_are_contract_mismatches(fake_tools: Toolbox, text: str) -> None:
+def test_whoami_malformed_documents_are_host_mismatches(fake_tools: Toolbox, text: str) -> None:
     install(
         fake_tools,
         ff.world(faults=[ff.fault(command="whoami", raw={"stdout": text, "exit": 0})]),
     )
-    with pytest.raises(LowerContractMismatch):
-        discover.resolve_identity(CMD, GH)
+    assert_mismatch(discover.resolve_identity(CMD, GH))
+
+
+def test_a_whoami_mismatch_goes_through_the_cycle_health(fake_tools: Toolbox) -> None:
+    install(fake_tools, whoami_world(whoami_entry(host=GL)))
+    health = discover.CycleHealth()
+    assert_mismatch(discover.resolve_identity(CMD, GH, health=health))
+    assert not health.skipped(GH)  # a mismatch is reported, not a skip rule
 
 
 def test_identity_compares_account_ids_exactly() -> None:
@@ -315,8 +352,16 @@ def test_identity_compares_account_ids_exactly() -> None:
 
 
 def test_identity_key_includes_the_host() -> None:
-    assert identity(GH).key == "github.com:1001"
+    assert identity(GH).key == "github.com/1001"
     assert discover.Identity(GL, "gitlab", "r", "1001").key != identity(GH).key
+
+
+def test_identity_key_is_unambiguous_across_hosts_and_ids() -> None:
+    # a host never contains "/", so the first "/" splits the key; ":" in an id cannot collide
+    a = discover.Identity("a.example", "github", "x", "b:c")
+    b = discover.Identity("a.example:b", "github", "x", "c")
+    assert a.key != b.key
+    assert a.key.split("/", 1) == ["a.example", "b:c"]
 
 
 # --- scope --------------------------------------------------------------------------------
@@ -383,14 +428,10 @@ def test_listing_asks_forgectl_for_my_open_requests_with_the_max_limit(
 ) -> None:
     tool = install(fake_tools, ff.world(prs=[gh_pr()]))
     discover.list_requests(CMD, identity(), scope())
-    (call,) = prs_calls(tool)
-    assert "prs" in call
-    assert call[call.index("--host") + 1] == GH
-    assert call[call.index("--review-requested-from") + 1] == "me"
-    assert call[call.index("--state") + 1] == "open"
-    assert call[call.index("--limit") + 1] == "1000"
-    assert "--json" in call
-    assert "--repo" not in call  # the filter is applied after the fetch
+    assert prs_calls(tool) == [
+        ("--json", "prs", "--host", GH, "--review-requested-from", "me", "--state", "open",
+         "--limit", "1000")
+    ]  # fmt: skip
 
 
 def test_out_of_scope_requests_are_counted_not_returned(fake_tools: Toolbox) -> None:
@@ -484,12 +525,34 @@ def test_errors_in_an_exit_0_document_make_the_host_fail(fake_tools: Toolbox) ->
     assert got.code == "upstream_error"
 
 
-def test_an_unknown_error_code_is_a_contract_mismatch(fake_tools: Toolbox) -> None:
+def test_an_unknown_error_code_is_that_hosts_failure_with_the_code(fake_tools: Toolbox) -> None:
     envelope = {"error": {"code": "made_up", "message": "x"}}
     world = ff.world(faults=[raw_fault("prs", envelope, exit_code=12)])
-    install(fake_tools, world)
-    with pytest.raises(LowerContractMismatch):
-        discover.list_requests(CMD, identity(), scope())
+    got = listing_of(fake_tools, world)
+    assert isinstance(got, discover.HostFailure)
+    assert (got.host, got.code) == (GH, "made_up")
+
+
+def test_an_unknown_error_code_in_errors_is_that_hosts_failure(fake_tools: Toolbox) -> None:
+    doc = good_prs_doc(items=[list_item()])
+    doc["errors"] = [{"host": GH, "code": "newer_code", "message": "x"}]
+    got = listing_of(fake_tools, ff.world(faults=[raw_fault("prs", doc)]))
+    assert isinstance(got, discover.HostFailure)
+    assert got.code == "newer_code"
+
+
+@pytest.mark.parametrize("code", ["Bad Code!", "", 5, None, ["x"], "x" * 65, "1abc"])
+def test_a_malformed_error_code_is_a_host_mismatch(fake_tools: Toolbox, code: Any) -> None:
+    envelope = {"error": {"code": code, "message": "x"}}
+    world = ff.world(faults=[raw_fault("prs", envelope, exit_code=12)])
+    assert_mismatch(listing_of(fake_tools, world))
+
+
+@pytest.mark.parametrize("host", ["GitHub.com", 5, None, ["x"]])
+def test_an_errors_entry_with_a_bad_host_is_a_host_mismatch(fake_tools: Toolbox, host: Any) -> None:
+    doc = good_prs_doc(items=[list_item()])
+    doc["errors"] = [{"host": host, "code": "upstream_error", "message": "x"}]
+    assert_mismatch(listing_of(fake_tools, ff.world(faults=[raw_fault("prs", doc)])))
 
 
 def test_an_unparseable_failure_is_lower_failed(fake_tools: Toolbox) -> None:
@@ -522,8 +585,7 @@ def test_a_hostile_retry_after_is_dropped(fake_tools: Toolbox, value: Any) -> No
 
 def hostile(fake_tools: Toolbox, doc: Any) -> None:
     install(fake_tools, ff.world(faults=[raw_fault("prs", doc)]))
-    with pytest.raises(LowerContractMismatch):
-        discover.list_requests(CMD, identity(), scope())
+    assert_mismatch(discover.list_requests(CMD, identity(), scope()))
 
 
 def test_a_good_raw_document_is_accepted(fake_tools: Toolbox) -> None:
@@ -557,10 +619,14 @@ def test_a_good_raw_document_is_accepted(fake_tools: Toolbox) -> None:
         {"head": {"sha": ff.SHA, "is_fork": "no"}},
         {"head": None},
         {"updated_at": "yesterday"},
+        {"updated_at": "2026-13-45T08:30:00Z"},
+        {"updated_at": "2026-10-02T25:30:00Z"},
+        {"repo": ["x"], "pr": "github.com/user-7/example-repo#31"},
+        {"repo": {}},
+        {"pr": ["x"]},
         {"updated_at": None},
         {"author": {"id": "bad id", "is_bot": False, "login": "a"}},
         {"author": {"id": "1", "is_bot": "no", "login": "a"}},
-        {"author": {"id": "1", "is_bot": False, "login": "a\nb"}},
         {"author": {"id": "1", "is_bot": False, "login": 5}},
         {"author": None},
         {"author": {"id": "1", "is_bot": False}},
@@ -598,6 +664,40 @@ def test_duplicate_pr_id_is_a_contract_mismatch(fake_tools: Toolbox) -> None:
 
 def test_duplicate_pr_is_a_contract_mismatch(fake_tools: Toolbox) -> None:
     hostile(fake_tools, good_prs_doc(items=[list_item(), list_item(pr_id="PR_other")]))
+
+
+def test_duplicate_pr_differing_only_by_ascii_case_is_a_mismatch(fake_tools: Toolbox) -> None:
+    other = list_item(
+        pr="github.com/USER-7/example-repo#31", repo="github.com/USER-7/example-repo",
+        pr_id="PR_other",
+    )  # fmt: skip
+    hostile(fake_tools, good_prs_doc(items=[list_item(), other]))
+
+
+@pytest.mark.parametrize("login", ["a\nb", "a‮b", "a b", "x" * 300, "a\u00a0b", "\x1b[31m"])
+def test_an_author_login_is_display_text_sanitized_not_refused(
+    fake_tools: Toolbox, login: str
+) -> None:
+    author = {"id": "1", "is_bot": False, "login": login}
+    install(
+        fake_tools,
+        ff.world(faults=[raw_fault("prs", good_prs_doc(items=[list_item(author=author)]))]),
+    )
+    got = discover.list_requests(CMD, identity(), scope())
+    assert isinstance(got, discover.HostListing)
+    shown = got.candidates[0].author_login
+    assert shown is not None and len(shown) <= 256
+    assert all(ord(c) >= 32 and ord(c) != 127 and c != "‮" for c in shown)
+
+
+def test_a_repo_of_the_configs_maximum_length_is_accepted(fake_tools: Toolbox) -> None:
+    from review_watch.config import MAX_REPO_ID_CHARS
+
+    repo = GH + "/" + "a" * (MAX_REPO_ID_CHARS - len(GH) - 1)
+    assert len(repo) == MAX_REPO_ID_CHARS
+    item = list_item(repo=repo, pr=f"{repo}#5", number=5)
+    install(fake_tools, ff.world(faults=[raw_fault("prs", good_prs_doc(items=[item]))]))
+    assert isinstance(discover.list_requests(CMD, identity(), scope()), discover.HostListing)
 
 
 def test_pr_ids_that_differ_only_by_case_are_distinct_not_a_collision(
@@ -740,13 +840,23 @@ def test_a_mismatched_whoami_skips_that_host_and_lists_the_other(fake_tools: Too
     ]
 
 
-def test_a_contract_mismatch_in_any_host_aborts_the_cycle(fake_tools: Toolbox) -> None:
+def test_a_contract_mismatch_fails_that_host_only(fake_tools: Toolbox) -> None:
     world = two_host_world(
-        faults=[raw_fault("prs", good_prs_doc(items=[list_item(pr_id="bad id")]), host=GL)]
+        ff.snapshot("github.com/acme/widgets#7"),
+        faults=[raw_fault("prs", good_prs_doc(GL, items=[list_item(pr_id="bad id")]), host=GL)],
     )
     install(fake_tools, world)
-    with pytest.raises(LowerContractMismatch):
-        discover.discover(CMD, [GH, GL], scope())
+    got = discover.discover(CMD, [GH, GL], scope())
+    assert [x.host for x in got.listings] == [GH]
+    assert [(f.host, f.code) for f in got.failures] == [(GL, "lower_contract_mismatch")]
+    assert not got.all_failed
+
+
+def test_all_hosts_with_a_mismatch_is_all_failed(fake_tools: Toolbox) -> None:
+    install(fake_tools, ff.world(faults=[raw_fault("whoami", {"hosts": 1, "errors": []})]))
+    got = discover.discover(CMD, [GH], scope())
+    assert got.all_failed
+    assert [f.code for f in got.failures] == ["lower_contract_mismatch"]
 
 
 def test_repo_filter_is_passed_through_discover(fake_tools: Toolbox) -> None:
@@ -834,6 +944,20 @@ def test_rate_limited_pauses_the_host_for_the_rest_of_the_cycle(fake_tools: Tool
     assert len(tool.calls) == before
 
 
+def test_retry_after_is_kept_for_later_blocked_calls(fake_tools: Toolbox) -> None:
+    install(
+        fake_tools,
+        ff.world(
+            faults=[ff.fault(command="prs", error=ff.error("rate_limited", "x", retry_after=30))]
+        ),
+    )
+    health = discover.CycleHealth()
+    first = discover.list_requests(CMD, identity(), scope(), health=health)
+    second = discover.resolve_identity(CMD, GH, health=health)
+    assert isinstance(first, discover.HostFailure) and first.retry_after == 30.0
+    assert isinstance(second, discover.HostFailure) and second.retry_after == 30.0
+
+
 def test_tool_missing_during_a_call_aborts_the_cycle() -> None:
     def backend(call: gateway.Call) -> gateway.Result:
         return gateway.Result(argv=call.argv, outcome=gateway.Outcome.NOT_FOUND, returncode=None)
@@ -869,6 +993,48 @@ def test_cancel_event_is_passed_to_the_gateway() -> None:
         got = discover.resolve_identity(CMD, GH, cancel=event)
     assert seen == [event]
     assert isinstance(got, discover.HostFailure) and got.code == "cancelled"
+
+
+def cancelled_backend(calls: list[tuple[str, ...]]) -> Any:
+    def backend(call: gateway.Call) -> gateway.Result:
+        calls.append(call.argv)
+        return gateway.Result(argv=call.argv, outcome=gateway.Outcome.CANCELLED, returncode=None)
+
+    return backend
+
+
+def test_cancellation_is_not_a_host_failure(fake_tools: Toolbox) -> None:
+    calls: list[tuple[str, ...]] = []
+    with gateway.use_backend(cancelled_backend(calls)):
+        got = discover.discover(CMD, [GH, GL], scope())
+    assert len(calls) == 1  # the loop stopped at the first cancelled call
+    assert got.failures == () and got.listings == ()
+    assert got.unvisited == (GH, GL)
+    assert got.cancelled
+    assert not got.deadline_hit
+    assert not got.all_failed
+
+
+def test_cancellation_after_one_host_keeps_that_hosts_result() -> None:
+    who = {"hosts": [whoami_entry()], "errors": []}
+    docs = [who, good_prs_doc(items=[list_item()])]
+    calls: list[tuple[str, ...]] = []
+
+    def backend(call: gateway.Call) -> gateway.Result:
+        calls.append(call.argv)
+        if len(calls) > 2:  # the second host is cancelled
+            return gateway.Result(call.argv, gateway.Outcome.CANCELLED, None)
+        return gateway.Result(
+            call.argv, gateway.Outcome.EXITED, 0, stdout=json.dumps(docs[len(calls) - 1])
+        )
+
+    with gateway.use_backend(backend):
+        got = discover.discover(CMD, [GH, GL], scope())
+    assert [x.host for x in got.listings] == [GH]
+    assert got.failures == ()
+    assert got.unvisited == (GL,)
+    assert got.cancelled and not got.deadline_hit
+    assert not got.all_failed
 
 
 # --- unmatched repo keys --------------------------------------------------------------------
@@ -929,3 +1095,65 @@ def test_error_codes_equal_the_pinned_forgectl_schema() -> None:
 
 def test_the_pinned_version_is_the_fake_version() -> None:
     assert ".".join(map(str, discover.FORGECTL_PINNED)) == ff.VERSION
+
+
+# --- the listing schemas, at their boundaries ----------------------------------------------
+
+BOUNDARY_ITEMS = [
+    {
+        "repo": "git.example.test:8443/grp/sub/proj",
+        "number": 9999999999,
+        "pr_id": "P" * 128,
+        "updated_at": "2026-10-02T08:30:00.123456789+05:30",
+        "author": {"id": None, "is_bot": None, "login": "a\u00a0b" + "x" * 300},
+        "head": {"sha": ff.SHA, "is_fork": None, "ref": "r", "repo": None},
+    },
+]
+
+
+def boundary_item(**over: Any) -> dict[str, Any]:
+    item = list_item(**BOUNDARY_ITEMS[0])
+    item["pr"] = f"{item['repo']}#{item['number']}"
+    item.update(over)
+    return item
+
+
+def test_boundary_prs_document_is_schema_valid_and_parses(fake_tools: Toolbox) -> None:
+    host = "git.example.test:8443"
+    doc = good_prs_doc(host, items=[boundary_item()])
+    assert_valid(doc, "forgectl", "cli/prs")
+    install(fake_tools, ff.world(faults=[raw_fault("prs", doc)]))
+    me = discover.Identity(host, "gitlab", "reviewer", "1001")
+    got = discover.list_requests(CMD, me, scope())
+    assert isinstance(got, discover.HostListing)
+    (cand,) = got.candidates
+    assert cand.number == 9999999999 and len(cand.pr_id) == 128
+    assert cand.author_id is None and cand.head_is_fork is None
+    assert cand.author_login is not None and len(cand.author_login) <= 256
+
+
+def test_boundary_whoami_document_is_schema_valid_and_parses(fake_tools: Toolbox) -> None:
+    host = "git.example.test:8443"
+    login = "a\u00a0b" + "x" * 300
+    entry = whoami_entry(host=host, backend="gitlab", login=login, me=login, id="x" * 128)
+    doc = {"hosts": [entry], "errors": []}
+    assert_valid(doc, "forgectl", "cli/whoami")
+    install(fake_tools, ff.world(faults=[raw_fault("whoami", doc)]))
+    got = discover.resolve_identity(CMD, host)
+    assert isinstance(got, discover.Identity)
+    assert len(got.login) <= 256 and len(got.account_id) == 128
+
+
+def test_whoami_with_nulls_is_schema_valid_and_is_an_auth_failure(fake_tools: Toolbox) -> None:
+    entry = whoami_entry(login=None, id=None, me=None, me_matches_login=None, scopes=None)
+    doc = {"hosts": [entry], "errors": []}
+    assert_valid(doc, "forgectl", "cli/whoami")
+    install(fake_tools, ff.world(faults=[raw_fault("whoami", doc)]))
+    got = discover.resolve_identity(CMD, GH)
+    assert isinstance(got, discover.HostFailure) and got.code == "auth_required"
+
+
+def test_the_fakes_prs_output_is_schema_valid(fake_tools: Toolbox) -> None:
+    install(fake_tools, ff.world(prs=[gh_pr(1), gh_pr(2, draft=True)]))
+    result = gateway.forgectl(CMD, ["--json", "prs", "--host", GH, "--review-requested-from", "me"])
+    assert_valid(json.loads(result.stdout), "forgectl", "cli/prs")
