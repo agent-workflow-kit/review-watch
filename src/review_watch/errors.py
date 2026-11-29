@@ -48,6 +48,7 @@ REFUSAL_REASONS: Final = frozenset(
         "auto_approve_disabled", "auto_approve_reanchored", "not_open", "self_approval",
         "drafts_present", "pending_review_exists", "not_resolvable", "too_large",
         "unknown_host", "live", "lower_refused",
+        "lease_held", "lease_lost", "cas_lost",
     }
 )  # fmt: skip
 REASONS: Final = REFUSAL_REASONS | frozenset(
@@ -58,6 +59,8 @@ REASONS: Final = REFUSAL_REASONS | frozenset(
         "store_outdated", "migration_failed", "store_busy", "store_read_only",
         "store_disk_full", "store_io", "symlink", "not_owner", "writable_by_others",
         "not_a_directory", "not_a_file", "newer_schema", "inaccessible",
+        "lease_row_invalid", "hardlinked", "log_busy", "log_io", "log_disk_full",
+        "invalid_record", "record_too_large",
     }
 )  # fmt: skip
 
@@ -305,6 +308,16 @@ _STORE_MESSAGES: Final = {
     "not_a_file": "a state path is not a file",
     "newer_schema": "the state store was written by a newer review-watch",
     "inaccessible": "a state path cannot be accessed",
+    "hardlinked": "a state file has several hard links",
+    "log_busy": "the log lock is busy",
+    "log_io": "a log file could not be read or written",
+    "log_disk_full": "no space left for the log files",
+    "invalid_record": "a log or audit record is not valid",
+    "record_too_large": "a log or audit record is over the size cap",
+    "lease_held": "a lease is held by another holder",
+    "lease_lost": "the lease was lost",
+    "cas_lost": "the round changed since it was read",
+    "lease_row_invalid": "a lease row in the state store is malformed",
     "invalid_draft": "the draft revision is over the allowed bounds",
     "usage": "invalid input",
 }

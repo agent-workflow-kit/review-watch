@@ -91,12 +91,6 @@ class LogError(StoreError):
     reason = "log_error"
 
 
-# todo(#10): the reasons below (log_busy, log_io, log_disk_full, invalid_record,
-# record_too_large, hardlinked) are not in the ``error_reason`` enum of schemas/defs.json yet;
-# #10 owns the schema change and the exit mapping (docs/interface.md, "Log and audit error
-# reasons"). Until then ``audit`` coerces such a reason to null in an outcome record.
-
-
 class LogBusy(LogError):
     """``log.lock`` was held past the bounded wait."""
 

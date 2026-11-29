@@ -107,6 +107,16 @@ REASONS: Final = frozenset(
         "unknown_host",
         "usage",
         "writable_by_others",
+        "cas_lost",
+        "hardlinked",
+        "invalid_record",
+        "lease_held",
+        "lease_lost",
+        "lease_row_invalid",
+        "log_busy",
+        "log_disk_full",
+        "log_io",
+        "record_too_large",
     ]
 )
 OUTCOMES: Final = frozenset(["agree", "disagree"])
