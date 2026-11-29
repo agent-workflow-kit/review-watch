@@ -77,7 +77,8 @@ Seam for #15 (items, instances, transitions in the store):
   stored, never globally, so items deferred past the budget keep it. Store the new fingerprint
   only after every item is flagged, in the same transaction. The skip reasons' recheck schedule
   itself lives in ``snapshots``.
-- The poll report and ``status`` count undecided per ``why`` (#16: the todo at ``UNDECIDED_WHY``).
+- The poll output (``poll.py``) and ``status`` (``readcmds.py``) count undecided per ``why``
+  (``UNDECIDED_WHY``).
 
 Decision notes. A permanent skip (``bot_author``, ``bot_unknown``, ``own_pr``) needs a snapshot
 with ``complete`` true and empty ``incomplete``; when one would apply but cannot be decided, the
@@ -139,7 +140,7 @@ RULE_ORDER: Final[tuple[str, ...]] = (
     "hook_veto",
 )
 DECIDED_REASONS: Final = frozenset(RULE_ORDER) - {"hook_veto"}
-# todo(#16): report undecided counts by why (UNDECIDED_WHY) in the poll report and status
+# The ``why`` values ``poll`` and ``status`` count (``poll.py``, ``readcmds.py``).
 UNDECIDED_WHY: Final = frozenset(
     {
         "facts_invalid",

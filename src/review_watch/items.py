@@ -62,7 +62,7 @@ Decisions that deserve a note (conservative readings of the interface):
 
 Logging: item transitions and renames are appended to the store's ``events`` table as
 ``item_state``, ``round_state`` and ``item_renamed`` records (the ``log.jsonl`` fields); the
-poll cycle (#16) copies them to ``log.jsonl`` from the returned :class:`Change` records.
+poll cycle (``poll.py``) copies them to ``log.jsonl`` from the returned :class:`Change` records.
 Time: stored timestamps never move backwards (``max(old, now)``); ``last_snapshot_at`` and
 ``prs.last_failed_at`` are wall-clock epoch seconds, as snapshot selection reads them.
 """
@@ -338,6 +338,9 @@ _ITEMS_PR_MISS: Final = (
     "UPDATE items SET not_found_count = min(not_found_count + 1, 1000000), last_checked_at = ?,"
     " unreachable = CASE WHEN not_found_count + 1 >= ? THEN 1 ELSE unreachable END"
     " WHERE pr_id = ? AND state != 'closed'"
+)
+_ITEMS_PR_TRIED: Final = (
+    "UPDATE items SET last_checked_at = ? WHERE pr_id = ? AND state != 'closed'"
 )
 _ITEM_RENAME: Final = "UPDATE items SET pr = ?, repo = ? WHERE id = ?"
 _ITEMS_FLAG_EXTERNAL: Final = (
@@ -918,12 +921,15 @@ class Items:
 
     def record_pr_read_failure(self, pr_id: str, code: str) -> None:
         """A failed ``forgectl show``. ``not_found`` and ``permission_denied`` count; the third
-        in a row sets ``unreachable``. Nothing else changes, and nothing is ever closed."""
+        in a row sets ``unreachable``. Any other failure only stamps ``last_checked_at`` (the
+        read was tried), so a pull request whose read always fails is not retried before a
+        later one every cycle. Nothing is ever closed."""
         _check_pr_id(pr_id)
-        if code not in READ_CODES:
-            return
         with self.store.transaction():
-            self.conn.execute(_ITEMS_PR_MISS, (self._ts(), UNREACHABLE_AFTER, pr_id))
+            if code in READ_CODES:
+                self.conn.execute(_ITEMS_PR_MISS, (self._ts(), UNREACHABLE_AFTER, pr_id))
+            else:
+                self.conn.execute(_ITEMS_PR_TRIED, (self._ts(), pr_id))
 
     # -- listings and failures -------------------------------------------------------------
 
