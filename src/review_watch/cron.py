@@ -294,18 +294,21 @@ def _locate(text: str) -> tuple[list[str], bool, tuple[int, int] | None]:
     return lines, terminated, spans[0]
 
 
-def _poll_follows(tokens: list[str], index: int) -> bool:
-    """True when the first non-option word after ``tokens[index]`` is ``poll``."""
-    k = index + 1
-    while k < len(tokens):
+def _poll_after(tokens: list[str]) -> list[bool]:
+    """For each index, True when the first non-option word at or after it is ``poll``.
+
+    One right-to-left pass, so the whole scan stays linear however the words repeat.
+    """
+    follows = [False] * (len(tokens) + 2)
+    for k in range(len(tokens) - 1, -1, -1):
         token = tokens[k]
         if token in _VALUE_FLAGS:
-            k += 2
+            follows[k] = follows[k + 2]
         elif token.startswith("-"):
-            k += 1
+            follows[k] = follows[k + 1]
         else:
-            return token == "poll"
-    return False
+            follows[k] = token == "poll"
+    return follows
 
 
 def _is_stray(line: str) -> bool:
@@ -316,11 +319,12 @@ def _is_stray(line: str) -> bool:
     if line.lstrip().startswith("#"):
         return False
     tokens = line.replace("'", " ").replace('"', " ").split()
+    follows = _poll_after(tokens)
     for index, token in enumerate(tokens):
         named = token.rsplit("/", 1)[-1] == "review-watch" or (
             token == "review_watch" and index > 0 and tokens[index - 1] == "-m"
         )
-        if named and _poll_follows(tokens, index):
+        if named and follows[index + 1]:
             return True
     return False
 

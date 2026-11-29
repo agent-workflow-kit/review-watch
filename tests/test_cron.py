@@ -426,6 +426,15 @@ def test_stray_scan_is_linear_and_the_long_line_is_preserved() -> None:
     assert plan.text.startswith(line)
 
 
+@pytest.mark.parametrize("word", ["review-watch ", "review-watch --config "])
+def test_stray_scan_stays_linear_when_the_words_repeat(word: str) -> None:
+    line = "0 * * * * " + word * 8_000 + "\n"
+    started = time.monotonic()
+    plan = cron.plan_install(line, block())
+    assert time.monotonic() - started < 1.0
+    assert plan.text.startswith(line)
+
+
 # --- the commands ----------------------------------------------------------------------
 
 
