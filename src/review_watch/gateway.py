@@ -28,9 +28,10 @@ logged failure of that object; todo(#26): catch GatewayRefusal from run() and lo
 failure. Detached or async hook mode (interface.md "async") is also a #26 seam: todo(#26): async
 detached hook mode.
 
-The library installs no signal handlers. A SIGTERM to the parent orphans captured children
-(``finally`` cleanup does not run on the default action); todo(#10): CLI entry installs SIGTERM
--> SystemExit so the gateway's cleanup kills in-flight groups.
+The library installs no signal handlers. A SIGTERM or SIGHUP to the parent orphans captured
+children (``finally`` cleanup does not run on the default action); the CLI entry installs
+handlers (``cli._sigterm``, ``cli._sighup``) that unwind the stack, so the gateway's cleanup
+kills in-flight groups.
 """
 
 from __future__ import annotations
