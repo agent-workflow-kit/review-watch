@@ -786,7 +786,7 @@ def test_hosts_not_in_config_are_never_queried_or_added(fake_tools: Toolbox) -> 
     got = discover.discover(CMD, [GH], scope())
     assert [x.host for x in got.listings] == [GH]
     assert all(GL not in " ".join(c.argv) for c in tool.calls)
-    assert all(not c.pr.startswith("gitlab.com/") for x in got.listings for c in x.candidates)
+    assert all(c.pr.split("/", 1)[0] != GL for x in got.listings for c in x.candidates)
 
 
 def test_a_failed_host_is_reported_and_the_others_still_list(fake_tools: Toolbox) -> None:
