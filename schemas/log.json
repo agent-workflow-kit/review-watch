@@ -217,7 +217,8 @@
         "reason": {
           "enum": [
             "round_limit",
-            "hook_veto"
+            "hook_veto",
+            "author_rule"
           ]
         }
       },

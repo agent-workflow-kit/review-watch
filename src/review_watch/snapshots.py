@@ -22,8 +22,8 @@ Two clocks: ``now`` (and ``last_snapshot_at``, ``last_failed_at``) is wall-clock
 the deadline is the monotonic clock of ``CycleHealth``.
 
 It reads and writes no state. The stored view (:class:`KnownPr`, :class:`KnownItem`) is built by
-the caller from the store (todo(#15)); skip rules read the returned snapshots (todo(#14)); the
-poll report and the cycle record are todo(#16).
+the caller from the store (``items.py``); the skip rules read the returned snapshots
+(``skiprules.py``); ``poll.py`` takes them and reports the cycle.
 """
 
 from __future__ import annotations
@@ -41,8 +41,8 @@ from .discover import Candidate, CycleHealth, HostListing, Snapshot
 
 ITEM_STATES: Final = frozenset({"open", "skipped", "posted", "rejected", "closed"})
 SKIP_REASONS: Final = frozenset(
-    {"draft", "bot_author", "bot_unknown", "own_pr", "author_external", "already_reviewed",
-     "hook_veto"}
+    {"draft", "bot_author", "bot_unknown", "own_pr", "author_rule", "author_external",
+     "already_reviewed", "hook_veto"}
 )  # fmt: skip
 PERMANENT_SKIPS: Final = frozenset({"bot_author", "bot_unknown", "own_pr"})
 # A failure code that says the host, not the one pull request, cannot be read: the host is paused
@@ -63,7 +63,8 @@ class KnownItem:
     has_open_round: bool = False  # a non-terminal round exists
     posted_since_snapshot: bool = False  # a round reached ``posted`` after the last snapshot
     # A rule the listing cannot show changed (a new trusted author, ``start.external_authors:
-    # review``): one snapshot at the next poll. Never overrides a permanent skip.
+    # review``, an ``author_rule`` entry gone): one snapshot at the next poll. Never overrides a
+    # permanent skip.
     needs_snapshot: bool = False
     last_snapshot_at: float | None = None  # seconds on the ``now`` clock; None: never
 
@@ -169,7 +170,7 @@ def _recheck_due(item: KnownItem, cand: Candidate, now: float, interval: float) 
             if listed is None or _last(item) < _epoch(cand.updated_at):
                 return _last(item)  # an unreadable listing time or a never-snapshotted item: due
         elif item.skip_reason not in {"already_reviewed", "hook_veto"}:
-            return None  # author_external is never rechecked by age
+            return None  # author_external and author_rule are never rechecked by age
     elif item.state not in {"open", "posted"}:
         return None
     last = _last(item)

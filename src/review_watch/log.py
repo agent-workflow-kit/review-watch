@@ -376,7 +376,7 @@ EVENT_SPECS: Final[Mapping[str, Mapping[str, Spec]]] = {
     "round_not_created": {
         "item": ITEM_SPEC,
         "pr": PR_SPEC,
-        "reason": enum_spec("round_limit", "hook_veto"),
+        "reason": enum_spec("round_limit", "hook_veto", "author_rule"),
     },
     "gate_call": {
         "round": ROUND_SPEC,

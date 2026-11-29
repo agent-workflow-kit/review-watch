@@ -88,6 +88,17 @@ def test_every_event_example_writes_a_schema_valid_record(
     assert record["event"] == event
 
 
+@pytest.mark.parametrize("reason", ["round_limit", "hook_veto", "author_rule"])
+def test_round_not_created_takes_each_reason(root: Path, writer: lg.LogWriter, reason: str) -> None:
+    writer.write("round_not_created", "info", item=ITEM, pr=PR, reason=reason)
+    assert errors(json.loads(lines(root)[0]), "log") == []
+
+
+def test_round_not_created_refuses_an_unknown_reason(writer: lg.LogWriter) -> None:
+    with pytest.raises(lg.LogRecordInvalid):
+        writer.write("round_not_created", "info", item=ITEM, pr=PR, reason="author_ruleX")
+
+
 def test_examples_cover_every_schema_event() -> None:
     schema_events = {m["properties"]["event"]["const"] for m in load_schema("log")["oneOf"]}
     assert set(EXAMPLES) == schema_events
