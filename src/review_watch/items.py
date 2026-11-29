@@ -109,6 +109,7 @@ __all__ = [
     "Rename",
     "SnapshotOutcome",
     "TRANSITIONS",
+    "CLOSURE_PENDING_KEY",
     "VETO_KEY_PREFIX",
     "choose_item",
     "invariant_violations",
@@ -404,6 +405,11 @@ _FINGERPRINT_KEY: Final = "trust_fingerprint"
 # The ``pre-round`` veto memory of one item (kept by :mod:`rounds`, forgotten here when the item
 # reaches a terminal state, in the moving transaction).
 VETO_KEY_PREFIX: Final = "veto:"
+# Rounds closed with a PR whose jobs or runs may still be live: ``{round id: closed at}``. Written
+# in the closing transaction (a crash cannot lose it), settled and removed by
+# :mod:`staleness` (issue #24).
+CLOSURE_PENDING_KEY: Final = "closure_cancel_pending"
+_CLOSURE_STATES: Final = ("queued", "running", "escalated")
 _V_SKIPPED_ROUND: Final = (
     "SELECT i.id FROM items i WHERE i.state = 'skipped'"
     " AND EXISTS (SELECT 1 FROM rounds r WHERE r.item_id = i.id)"
@@ -858,7 +864,30 @@ class Items:
                 ts=stamp,
             )
             out.append(ClosedRound(round_id, state, job_id, run_id))
+            if state in _CLOSURE_STATES:
+                self._note_closure(round_id, stamp)
         return tuple(out)
+
+    def _note_closure(self, round_id: str, stamp: str) -> None:
+        """Remember, in the closing transaction, that the round may own a live job or run."""
+        found = self.conn.execute(_META_GET, (CLOSURE_PENDING_KEY,)).fetchone()
+        pending: dict[str, Any] = {}
+        if found is not None:
+            try:
+                loaded = json.loads(found[0])
+            except ValueError:
+                loaded = None
+            if isinstance(loaded, dict):
+                pending = loaded
+        pending[round_id] = stamp
+        self.conn.execute(
+            _META_PUT,
+            (
+                CLOSURE_PENDING_KEY,
+                json.dumps(pending, separators=(",", ":"), sort_keys=True),
+                stamp,
+            ),
+        )
 
     def record_hook_decisions(self, item_id: str, decision_ids: Sequence[str]) -> None:
         """Store the ``pre-round`` hook's decision ids on the item (a veto; ids are validated)."""

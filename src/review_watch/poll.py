@@ -15,8 +15,9 @@ One cycle (interface: Detection and the poll cycle), without rounds:
 Seams for the poll cycle (#28): :func:`discover_and_record` returns a :class:`Recorded` with every
 :class:`~review_watch.items.SnapshotOutcome` (its ``InstanceResult`` hints ``skip_cleared``,
 ``re_request`` and ``reopened`` are what round creation acts on, TODO(#21)) and every item
-:class:`~review_watch.items.Change` (``closed_rounds`` are the jobs and runs to cancel,
-TODO(#24)). Finalize (TODO(#23)), staleness (TODO(#24)), gates (TODO(#33)), round creation
+:class:`~review_watch.items.Change` (``closed_rounds`` are closed with their PR; their jobs and runs
+are settled by :class:`~review_watch.staleness.Closer`, #24). Staleness (#24) runs in this half: one
+``show`` per PR with a round in progress. Finalize (TODO(#23)), gates (TODO(#33)), round creation
 (TODO(#21)), launch (:class:`~review_watch.launch.Launcher` is written, the cycle that calls
 ``launch_queued`` is TODO(#28)) and hooks (TODO(#26)) are not part of this half; their report
 counters are 0 here. ``poll`` without ``--no-start`` is the stub until #28.
@@ -27,11 +28,11 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from . import discover, pollstate, snapshots
+from . import discover, pollstate, snapshots, staleness
 from .command import CommandResult, Context
 from .config import Settings, parse_duration
 from .discover import (
@@ -44,8 +45,10 @@ from .discover import (
 )
 from .errors import CliError, safe_line
 from .items import Change, Items, Rename, SnapshotOutcome
+from .launch import LaunchSettings
 from .leases import Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
 from .log import LogWriter
+from .rounds import Rounds
 from .sanitize import LowerContractMismatch, sanitize_text
 from .skiprules import SkipConfig
 from .store import Store, StoreInputError, utc_now
@@ -54,6 +57,11 @@ LEASE_NAME: Final = "poll"
 ERROR_MESSAGE_MAX: Final = 256
 MAX_EVENT_LINES: Final = 40
 _QUEUED: Final = "SELECT count(*) FROM rounds WHERE state = 'queued'"
+_ACTIVE_PRS: Final = (
+    "SELECT DISTINCT i.pr_id, i.pr FROM items i JOIN rounds r ON r.item_id = i.id"
+    " WHERE r.state IN ('queued', 'running', 'escalated', 'drafted', 'stale', 'posting')"
+    " ORDER BY i.pr_id"
+)
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,9 @@ class Recorded:
     new_items: int = 0
     skipped: int = 0
     closed: int = 0
+    stale: int = 0
+    restored: int = 0
+    busy_rounds: int = 0
     checks_deadline_hit: bool = False
     host_errors: dict[str, str | None] = field(default_factory=dict)
     paused: dict[str, float] = field(default_factory=dict)
@@ -199,6 +210,7 @@ def discover_and_record(
             _count(rec, who, outcome)
 
     _check_unlisted(store, items, settings, found.listings, repo, cmd, health, cancel, guard, rec)
+    _check_active(store, items, settings, repo, cmd, health, cancel, guard, rec)
     # A host that blocked itself (a rate limit or timeouts) in the snapshots or in the closure
     # reads is a host error, and a rate limit's retry_after is a pause for the next cycles.
     for listing in found.listings:
@@ -289,6 +301,75 @@ def _check_unlisted(
         raise _lost(cancel)
 
 
+def _check_active(
+    store: Store,
+    items: Items,
+    settings: Settings,
+    repo: str | None,
+    cmd: Sequence[str],
+    health: discover.CycleHealth,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+    rec: Recorded,
+    *,
+    only: Collection[str] | None = None,
+) -> None:
+    """One ``forgectl show`` per pull request with a round in progress (Staleness): a merged or
+    closed PR closes its items and rounds (their jobs and runs are settled by
+    :class:`~review_watch.staleness.Closer`), an open one marks drafted rounds stale, restores
+    stale ones and refreshes the head of queued ones. ``only`` limits the PRs (``pr_id``)."""
+    wanted = None if repo is None else discover.ascii_lower(repo)
+    leases = Leases(store)
+    rounds = Rounds(store, leases, items)
+    for pr_id, pr in store.conn.execute(_ACTIVE_PRS).fetchall():
+        if only is not None and pr_id not in only:
+            continue
+        host = pr.split("/", 1)[0]
+        if host not in settings.hosts:
+            continue
+        if wanted is not None and discover.ascii_lower(pr.rpartition("#")[0]) != wanted:
+            continue
+        if cancel.is_set():
+            guard()
+            raise _lost(cancel)
+        if health.expired():
+            rec.checks_deadline_hit = True
+            return
+        if health.skipped(host):
+            continue
+        guard()
+        got = discover.fetch_pr_read(cmd, pr, pr_id, health=health, cancel=cancel)
+        if isinstance(got, HostFailure):
+            if got.cancelled:
+                guard()
+                raise _lost(cancel)
+            guard()
+            items.record_pr_read_failure(pr_id, got.code)
+            rec.errors.append(_entry(host, pr, got.code, got.message))
+            if got.code in snapshots.HOST_PAUSE_CODES:
+                rec.host_errors.setdefault(host, got.code)
+            continue
+        assert isinstance(got, PrRead)
+        guard()
+        for change in items.record_pr_read(pr_id, got.state):
+            rec.changes.append(change)
+            if change.to_state == "closed":
+                rec.closed += 1
+        if got.state != "open":
+            continue
+        guard()
+        for applied in staleness.apply_pr_read(store, leases, rounds, got):
+            if applied.kind == "stale":
+                rec.stale += 1
+            elif applied.kind == "restored":
+                rec.restored += 1
+            elif applied.kind == "busy":
+                rec.busy_rounds += 1
+    if cancel.is_set():
+        guard()
+        raise _lost(cancel)
+
+
 # --- the report ---------------------------------------------------------------------------
 
 
@@ -334,7 +415,7 @@ def build_report(
         "skipped": rec.skipped,
         "out_of_scope": sum(x.out_of_scope for x in listings),
         "finalized": 0,  # TODO(#23): finalize belongs to the full cycle
-        "stale": 0,  # TODO(#24): staleness
+        "stale": rec.stale,
         "closed": rec.closed,
         "started": 0,  # TODO(#28): Launcher.launch_queued().started (launch.py)
         "queued": queued,
@@ -529,6 +610,33 @@ def run_poll(
         leases.release(lease)
 
 
+def _settle_closures(
+    store: Store,
+    leases: Leases,
+    settings: Settings,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+) -> None:
+    """Cancel the jobs and runs of rounds closed with their PR (this cycle's or an earlier one's).
+    A failure leaves the round pending; the next cycle retries."""
+    closer = staleness.Closer(
+        store,
+        leases,
+        LaunchSettings(
+            review_run_cmd=tuple(settings.review_run_cmd),
+            jobsctl_cmd=tuple(settings.jobsctl_cmd),
+            use_jobsctl=settings.jobs.use_jobsctl,
+            queue=settings.jobs.queue,
+            pass_env=tuple(settings.jobs.pass_env),
+            previous=settings.review.previous,
+            recheck_seconds=parse_duration(settings.poll.recheck_interval),
+            jobs_dir=store.root / "jobs",
+        ),
+    )
+    guard()
+    closer.settle(should_stop=cancel.is_set)
+
+
 def _cycle(
     settings: Settings,
     store: Store,
@@ -551,6 +659,7 @@ def _cycle(
         cancel=cancel,
         guard=guard,
     )
+    _settle_closures(store, leases, settings, cancel, guard)
     queued = int(store.conn.execute(_QUEUED).fetchone()[0])
     report = build_report(rec, clocks.now(), queued, deadline_hit=_deadline_hit(rec))
     persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction

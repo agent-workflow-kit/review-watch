@@ -35,6 +35,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `hardrules` | 2 | the hard rules and their rule codes: pure facts in, failing codes out (builds on `tiers`; fact binding, which reads forgectl and feeds it, belongs to the run flow, #33, and the automatic post and approve flow to #34) |
 | `rounds` | 3 | round creation, the state machine and its compare-and-set transitions, the round cap, the `pre-round` seam (on `items` and `leases`); the daily limit, retries and staleness are added by their own issues |
 | `launch` | 3 | jobsctl submission, inline `review-run run --no-wait` starts, capacity |
+| `staleness` | 3 | staleness from a PR read (stale, restored, queued head refresh) and the settlement of the jobs and runs of rounds closed with their PR |
 | `finalize` | 3 | reading review-run, the run-outcomes table, copying drafts, resolving held jobs, cancel |
 | `hooks` | 3 | hook execution, payloads, the outbox, `pre-round` |
 | `cron` | 3 | the cron block writer and parser |

@@ -936,7 +936,7 @@ class Rounds:
         todo(#23): ``reject`` ends the round and moves the item (``rejected``) in one
         transaction, and ``resume`` releases a ``held`` round (``queue_reason: held`` to
         ``waiting_slot``, a change of the column inside ``queued``, which no writer has yet);
-        todo(#24): ``pr_closed`` and ``pr_merged`` arrive through :meth:`Items.close_pr`, which
+        ``pr_closed`` and ``pr_merged`` arrive through :meth:`Items.close_pr` (#24), which
         closes the item and its rounds together, so this writer is not the path for them;
         todo(#25): the daily limit recomputes ``queue_reason`` (``daily_limit``) each cycle.
         """
