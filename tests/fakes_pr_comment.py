@@ -323,7 +323,11 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "approved_stale_head": lambda: _github(
         _write_error("approved_stale_head", details={"ids": ["gh:r:R_1"]})
     ),
-    "audit_failed_posted": lambda: _github(
+    # pr-comment's own audit trail failed after the write: the result is in details.outcome
+    "audit_failed_posted": lambda: _github(_write_error("audit_failed", own=True, lands=True)),
+    # forgectl's audit_failed passed through: details null, which the pinned schema rejects (the
+    # real tool at the pinned tag does the same, see the fidelity tests)
+    "forgectl_audit_failed_posted": lambda: _github(
         _write_error("audit_failed", details={"outcome": "posted"}, lands=True)
     ),
     # row: exit 2 or 20, or exit 12 landed false / same_command: back to drafted
@@ -402,8 +406,8 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "gitlab_partial_approve": lambda: _gitlab(state_step_fails=True),
     "github_event_changed": _event_changed,
     "gitlab_review_body_thread_unresolved": lambda: _gitlab(body_thread_fails=True),
-    "hang_on_write": lambda: _github(fault(command="review", mode="write", hang=True, lands=True)),
-    "hang_on_dry_run": lambda: _github(fault(command="review", mode="dry_run", hang=True)),
+    "hang_on_write": lambda: _github(fault(command="review", mode="write", nth=1, hang=True, lands=True)),
+    "hang_on_dry_run": lambda: _github(fault(command="review", mode="dry_run", nth=1, hang=True)),
 }
 
 

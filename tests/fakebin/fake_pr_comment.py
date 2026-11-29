@@ -1281,22 +1281,30 @@ class World:
 # --- state: what has landed, kept in the state dir ---------------------------------------------
 
 
+def save_state(state_dir: str, state: dict[str, Any]) -> None:
+    path = os.path.join(state_dir, "posted.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
 @contextmanager
 def posted_state(state_dir: str, scenario: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    path = os.path.join(state_dir, "posted.json")
+    """The keys on the host, loaded under a lock and saved however the run ends (a write that
+    landed stays landed when its answer is an error)."""
     fd = os.open(os.path.join(state_dir, "posted.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(os.path.join(state_dir, "posted.json"), encoding="utf-8") as f:
                 state = json.load(f)
         except FileNotFoundError:
             state = {"seq": 0, "keys": copy.deepcopy(scenario.get("landed", {}))}
-        yield state
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-        os.replace(tmp, path)
+        try:
+            yield state
+        finally:
+            save_state(state_dir, state)
     finally:
         os.close(fd)
 
@@ -1322,6 +1330,7 @@ class Review:
         self.override: list[str] = list(args.get("--override-escalation", []))
         self.pr: dict[str, Any] = {}
         self.backend = "github"
+        self.persist: Callable[[dict[str, Any]], None] = lambda state: None
 
     # step 2 -------------------------------------------------------------------------------
     def read(self) -> None:
@@ -1564,6 +1573,7 @@ class Review:
                      "thread_ids": override.get("thread_ids", threads),
                      "state_done": not stateful, "body_thread_resolved": None}  # fmt: skip
             keys[key] = entry
+            self.persist(state)
             if stateful and pr.get("state_step_fails"):
                 if not tolerate:
                     raise self.partial(entry, event)
@@ -1668,9 +1678,11 @@ def lands_by_default(spec: dict[str, Any], backend: str | None) -> bool:
     return code == "outcome_partial" and backend == "gitlab"
 
 
-def fail_from(spec: dict[str, Any], backend: str | None) -> Fail:
+def fail_from(
+    spec: dict[str, Any], backend: str | None, outcome: Callable[[], dict[str, Any]] | None = None
+) -> Fail:
     known = {"code", "message", "reason", "details", "retry_after", "lower_error", "write", "hook",
-             "hook_stderr", "escalated_by", "escalated_hooks", "decision_ids"}  # fmt: skip
+             "hook_stderr", "escalated_by", "escalated_hooks", "decision_ids", "own"}  # fmt: skip
     if unknown := set(spec) - known:
         raise ValueError(f"unknown error fields {sorted(unknown)}")
     code, message = spec["code"], spec.get("message", spec["code"])
@@ -1678,7 +1690,12 @@ def fail_from(spec: dict[str, Any], backend: str | None) -> Fail:
     absent = object()
     lower = spec.get("lower_error", absent)
     kwargs: dict[str, Any] = {}
-    if code == "audit_failed":
+    if code == "audit_failed" and spec.get("own"):
+        # pr-comment's own audit trail failed after the write: the result document is in details
+        kwargs.update(write=tuple(spec.get("write", (True, "none"))))
+        done = outcome() if outcome is not None else (details or {}).get("outcome", {})
+        details = {"outcome": done}
+    elif code == "audit_failed":
         kwargs.update(from_forgectl=True, write=audit_failed_pair(details))
         if lower is absent:
             lower = {"code": code, "message": message, "details": details}
@@ -1688,7 +1705,7 @@ def fail_from(spec: dict[str, Any], backend: str | None) -> Fail:
         for k in ("reason", "details", "retry_after"):
             if spec.get(k) is not None:
                 lower[k] = spec[k]
-    elif spec.get("write") is not None:
+    if spec.get("write") is not None and "write" not in kwargs:
         kwargs["write"] = tuple(spec["write"])
     if lower is absent:
         lower = None
@@ -1843,15 +1860,21 @@ def run_review(run: fakecommon.FakeRun, args: Args, ctx: RunContext, scenario: d
             raise Fail("confirmation_required",
                        "confirmation required: run on a terminal to answer, or pass --yes")  # fmt: skip
         install_write_signals(json_mode)
+        review.persist = lambda st: save_state(run.state_dir, st)
         if call_fault is not None:
+
+            box: dict[str, Any] = {}
 
             def land() -> None:
                 try:
-                    review.write(state, tolerate=True)
+                    box["wrote"] = review.write(state, tolerate=True)
                 except Fail:
                     pass
 
-            apply_fault(run, call_fault, backend, json_mode, landing=land)
+            def outcome() -> dict[str, Any]:
+                return review.result(box["wrote"], None, False) if "wrote" in box else {}
+
+            apply_fault(run, call_fault, backend, json_mode, landing=land, outcome=outcome)
         wrote = review.write(state)
     doc = review.result(wrote, None, False)
     if json_mode:
@@ -1875,7 +1898,8 @@ def install_write_signals(json_mode: bool) -> None:
 
 
 def apply_fault(run: fakecommon.FakeRun, fault: dict[str, Any], backend: str | None,
-                json_mode: bool, landing: Callable[[], None] | None) -> None:  # fmt: skip
+                json_mode: bool, landing: Callable[[], None] | None,
+                outcome: Callable[[], dict[str, Any]] | None = None) -> None:  # fmt: skip
     """Do what the fault says: sleep, land, then hang, answer raw or raise its error."""
     apply_pre(run, fault)
     lands = fault.get("lands")
@@ -1890,7 +1914,7 @@ def apply_fault(run: fakecommon.FakeRun, fault: dict[str, Any], backend: str | N
         sys.stdout.flush()
         os._exit(code)
     if "error" in fault:
-        raise fail_from(fault["error"], backend)
+        raise fail_from(fault["error"], backend, outcome)
 
 
 def main(argv: list[str]) -> int:
