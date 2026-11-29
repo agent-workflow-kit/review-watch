@@ -858,11 +858,33 @@ def test_three_failures_in_a_row_set_unreachable_never_a_state_change(
     assert only(book).state == "open"
 
 
-def test_other_failure_codes_change_nothing(book: it.Items) -> None:
+def test_other_failure_codes_only_stamp_the_attempt(book: it.Items, clock: Clock) -> None:
     apply(book)
     before = only(book)
-    book.record_pr_read_failure("PR_7", "rate_limited")
-    assert only(book) == before
+    clock.tick(60)
+    for code in ("rate_limited", "upstream_error", "network_error", "lower_contract_mismatch"):
+        book.record_pr_read_failure("PR_7", code)
+    after = only(book)
+    assert (after.state, after.unreachable, after.not_found_count) == (
+        before.state, before.unreachable, before.not_found_count,
+    )  # fmt: skip
+    assert after.last_checked_at == clock.ts() != before.last_checked_at
+
+
+def test_a_failed_read_makes_the_item_not_due_again_until_the_interval(
+    book: it.Items, clock: Clock
+) -> None:
+    apply(book)
+    clock.tick(3601)
+    assert [pr for pr, _ in book.unlisted_checks(ME, listed=[], recheck_interval=3600.0)] == [
+        "PR_7"
+    ]
+    book.record_pr_read_failure("PR_7", "upstream_error")
+    assert book.unlisted_checks(ME, listed=[], recheck_interval=3600.0) == []
+    clock.tick(3601)
+    assert [pr for pr, _ in book.unlisted_checks(ME, listed=[], recheck_interval=3600.0)] == [
+        "PR_7"
+    ]
 
 
 def test_listing_clears_unreachable_and_renames(book: it.Items) -> None:

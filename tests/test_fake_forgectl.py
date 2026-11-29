@@ -813,3 +813,12 @@ def test_an_out_of_scope_host_does_not_check_the_login(fake_tools: Toolbox) -> N
 def test_an_unknown_host_is_refused_before_the_login_is_checked(two_hosts: FakeTool) -> None:
     result = run("--json", "prs", "--host", "evil.example", "--author", "a.b")
     assert result.returncode == 20
+
+
+def test_two_repositories_never_share_a_pr_id() -> None:
+    """A real forgectl pr_id is host-global; the fake must not give the same number in two
+    repositories the same one."""
+    a = ff.snapshot("github.com/acme/widgets#7")["pr_id"]
+    b = ff.snapshot("github.com/acme/gadgets#7")["pr_id"]
+    assert a != b
+    assert a == ff.snapshot("github.com/acme/widgets#7")["pr_id"]  # stable for one PR

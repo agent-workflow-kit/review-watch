@@ -29,6 +29,7 @@ see the table at the end of this module.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
@@ -152,7 +153,8 @@ def snapshot(
         "pr": pr,
         "repo": f"{host_}/{path}",
         "repo_id": "R_kgDOexample1",
-        "pr_id": f"PR_kwDOexample{number}",
+        # a real pr_id is host-global: two repositories never share one, so the repo is in it
+        "pr_id": f"PR_kwDO{hashlib.sha256(f'{host_}/{path}'.encode()).hexdigest()[:6]}x{number}",
         "number": number,
         "url": url,
         "backend": gitlab,
