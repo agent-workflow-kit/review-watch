@@ -120,11 +120,7 @@ def test_every_definition_is_used() -> None:
             if target == "review-watch/defs.json" or target == schema["$id"]:
                 used.add("/".join(fragment.split("/")[:3]))  # `/$defs/<name>` of a deeper pointer
     # a definition may be used only through another definition (counted above)
-    unused = [
-        d
-        for d in load_schema("defs")["$defs"]
-        if f"/$defs/{d}" not in used
-    ]
+    unused = [d for d in load_schema("defs")["$defs"] if f"/$defs/{d}" not in used]
     assert unused == [], "defs.json entries no schema references"
 
 
@@ -177,7 +173,9 @@ def test_untrusted_text_is_marked() -> None:
         if sub.get("x-untrusted") is True
     ]
     assert marked, "no schema marks any field untrusted"
-    assert all(isinstance(sub.get("x-untrusted", True), bool) for _, sub in walk(load_schema("defs")))
+    assert all(
+        isinstance(sub.get("x-untrusted", True), bool) for _, sub in walk(load_schema("defs"))
+    )
 
 
 # --- the helper itself ------------------------------------------------------------------

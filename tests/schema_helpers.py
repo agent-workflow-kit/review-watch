@@ -25,7 +25,9 @@ DRAFT = "https://json-schema.org/draft/2020-12/schema"
 
 def schema_names() -> list[str]:
     """Every schema, as its path under `schemas/` without the extension."""
-    return sorted(p.relative_to(SCHEMA_DIR).with_suffix("").as_posix() for p in SCHEMA_DIR.rglob("*.json"))
+    return sorted(
+        p.relative_to(SCHEMA_DIR).with_suffix("").as_posix() for p in SCHEMA_DIR.rglob("*.json")
+    )
 
 
 def load_schema(name: str) -> dict[str, Any]:
@@ -49,18 +51,20 @@ def validator(name: str, definition: str | None = None) -> Draft202012Validator:
     return Draft202012Validator(schema, registry=registry(), format_checker=FormatChecker())
 
 
-def errors(instance: object, name: str, definition: str | None = None) -> list[str]:
+def errors(instance: Any, name: str, definition: str | None = None) -> list[str]:
     """Every violation, as `<json path>: <message>` (empty when the document is valid)."""
     found = validator(name, definition).iter_errors(instance)
-    return sorted(f"{'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}" for e in found)
+    return sorted(
+        f"{'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}" for e in found
+    )
 
 
-def assert_valid(instance: object, name: str, definition: str | None = None) -> None:
+def assert_valid(instance: Any, name: str, definition: str | None = None) -> None:
     problems = errors(instance, name, definition)
     assert not problems, f"{name} rejects the document:\n" + "\n".join(problems)
 
 
-def assert_invalid(instance: object, name: str, definition: str | None = None) -> None:
+def assert_invalid(instance: Any, name: str, definition: str | None = None) -> None:
     assert errors(instance, name, definition), f"{name} accepts a document it must reject"
 
 
