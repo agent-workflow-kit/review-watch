@@ -47,10 +47,6 @@
       "pattern": "^(?:0|[0-9]+(?:ms|s|m|h|d))$",
       "description": "0 or an integer and a unit (ms, s, m, h, d)."
     },
-    "count": {
-      "type": "integer",
-      "minimum": 0
-    },
     "item_id": {
       "type": "string",
       "pattern": "^rw-[a-z2-7]{8}$",
@@ -436,34 +432,10 @@
       "x-untrusted": true,
       "description": "The session's claim."
     },
-    "risk": {
-      "enum": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "x-untrusted": true,
-      "description": "The session's claim; can only raise the tier."
-    },
     "coverage_status": {
       "enum": [
         "full",
         "partial"
-      ]
-    },
-    "code_run_status": {
-      "enum": [
-        "ok",
-        "failed",
-        "skipped",
-        "not_configured"
-      ]
-    },
-    "sandbox_level": {
-      "enum": [
-        "required",
-        "preferred",
-        "off"
       ]
     },
     "severity_counts": {
