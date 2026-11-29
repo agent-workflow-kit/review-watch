@@ -139,9 +139,7 @@ def test_the_prose_rows_match_the_mapping() -> None:
             exit_rows.setdefault(row[0], row[1])
     for _, exit_code, code, reason in CASES:
         assert reason in enum
-        in_store = [r for r in store_rows if len(r) > 2 and reason in codes(r[2])]
-        in_log = [r for r in log_rows if len(r) > 2 and reason in codes(r[2])]
-        row = (in_store or in_log)[0]
+        row = _row_for(store_rows + log_rows, reason)
         assert (row[0], codes(row[1])) == (str(exit_code), [code]), reason
         # the exit-code table's row 20 says only "refused, with a reason": it names no reasons
         if exit_code != 20:
