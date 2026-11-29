@@ -914,6 +914,15 @@ class Rounds:
                 return f"{column} is larger than {_MAX_COLUMN_BYTES} bytes"
             if column in _JSON_OBJECT_COLUMNS and not _is_json_object(value):
                 return f"{column} must be a JSON object"
+        if "tier" in extra or "tier_reasons" in extra:
+            # A drafted rebinding stores the bound tier: the same pair check as at creation.
+            try:
+                reasons = extra["tier_reasons"] if "tier_reasons" in extra else row.tier_reasons
+                if isinstance(reasons, str):
+                    reasons = json.loads(reasons)
+                _check_tier(extra["tier"] if "tier" in extra else row.tier, reasons)
+            except (StoreInputError, ValueError) as error:
+                return f"tier and tier_reasons are inconsistent ({error})"
         if (expect_state, to) == ("queued", "running") and row.queue_reason == "held":
             # A pre-round hold is released only by ``resume`` (interface: Hooks, resume).
             return "a held round is never launched without a resume"

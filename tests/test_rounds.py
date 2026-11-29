@@ -2022,3 +2022,73 @@ def test_random_operations_keep_every_invariant(
     assert len(posted_events) == len(set(posted_events))
     assert legal >= 40 and created >= 3, (legal, created)
     assert {"drafted", "posted"} <= reached, reached
+
+
+def test_the_heartbeat_renews_the_creation_lease_while_the_hook_runs(tmp_path: Path) -> None:
+    """Real time, a 0.4 s lease: the beat (every 0.2 s) must push the stored expiry forward
+    while the hook is still running (the post-hook renew must not be what rescues it)."""
+    import time
+
+    with Store.open(tmp_path / "state" / "review-watch") as real:
+        leases = lz.Leases(real, ttl=0.4)
+        rounds = rz.Rounds(real, leases, it.Items(real))
+        item = mk_item(real)
+        seen: list[tuple[str, str]] = []
+
+        def hook(req: rz.PreRoundRequest) -> rz.PreRoundResult:
+            before = leases.inspect(f"create:{item}")
+            assert before is not None
+            time.sleep(0.5)
+            after = leases.inspect(f"create:{item}")
+            assert after is not None
+            seen.append((before.expires_at, after.expires_at))
+            return rz.PreRoundResult("allow")
+
+        out = create(rounds, item, hook=hook)
+        assert isinstance(out, rz.Created)
+        assert seen[0][1] > seen[0][0]
+
+
+def test_a_rebound_tier_must_match_its_reasons(db: Store, book: rz.Rounds) -> None:
+    item = mk_item(db)
+    rid = raw_round(db, item, state="running")
+    with pytest.raises(rz.IllegalRoundTransition):
+        move(
+            book,
+            rid,
+            "drafted",
+            "draft_stored",
+            draft_id="dr-1",
+            tier=0,
+            tier_reasons=json.dumps(["input_missing"]),
+        )
+    assert book.get(rid).state == "running"
+    with pytest.raises(rz.IllegalRoundTransition):
+        move(book, rid, "drafted", "draft_stored", draft_id="dr-1", tier=7)
+    with pytest.raises(rz.IllegalRoundTransition):
+        move(book, rid, "drafted", "draft_stored", draft_id="dr-1", tier_reasons="not json")
+
+
+def test_a_consistent_rebound_tier_is_accepted(db: Store, book: rz.Rounds) -> None:
+    item = mk_item(db)
+    rid = raw_round(db, item, state="running")
+    move(
+        book,
+        rid,
+        "drafted",
+        "draft_stored",
+        draft_id="dr-1",
+        tier=2,
+        tier_reasons=json.dumps(["sensitive_path"]),
+    )
+    row = book.get(rid)
+    assert (row.state, row.tier, row.tier_reasons) == ("drafted", 2, ("sensitive_path",))
+
+
+def test_the_veto_memory_is_forgotten_when_the_item_is_rejected(db: Store, book: rz.Rounds) -> None:
+    item = posted_item(db)
+    create(book, item, "re_request", hook=veto())
+    assert db.conn.execute("SELECT count(*) FROM meta WHERE key LIKE 'veto:%'").fetchone()[0] == 1
+    row = book.items.get(item)
+    book.items.transition(item, "rejected", "reject", expect_state=row.state, expect_rev=row.rev)
+    assert db.conn.execute("SELECT count(*) FROM meta WHERE key LIKE 'veto:%'").fetchone()[0] == 0

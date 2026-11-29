@@ -399,7 +399,7 @@ _META_PUT: Final = (
 _META_DEL: Final = "DELETE FROM meta WHERE key = ?"
 _FINGERPRINT_KEY: Final = "trust_fingerprint"
 # The ``pre-round`` veto memory of one item (kept by :mod:`rounds`, forgotten here when the item
-# closes, in the closing transaction).
+# reaches a terminal state, in the moving transaction).
 VETO_KEY_PREFIX: Final = "veto:"
 _V_SKIPPED_ROUND: Final = (
     "SELECT i.id FROM items i WHERE i.state = 'skipped'"
@@ -795,7 +795,6 @@ class Items:
         closed: tuple[ClosedRound, ...] = ()
         if to == "closed":
             closed = self._close_rounds(row, cause)
-            self.conn.execute(_META_DEL, (VETO_KEY_PREFIX + row.id,))
         else:
             active = self.conn.execute(_ROUNDS_ACTIVE, (row.id,)).fetchone()
             if to == "skipped" and self._has_round(row.id):
@@ -826,6 +825,8 @@ class Items:
         )
         if done.rowcount != 1:
             raise ItemCasLost(f"item {row.id} changed concurrently", details={"item": row.id})
+        if to in ("closed", "rejected"):
+            self.conn.execute(_META_DEL, (VETO_KEY_PREFIX + row.id,))
         if to == "posted":
             self.conn.execute(_ITEM_FLAG_POSTED, (row.id,))
         if (row.state, to, cause) == ("posted", "open", "re_request"):
