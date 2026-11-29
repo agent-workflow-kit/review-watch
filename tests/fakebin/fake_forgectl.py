@@ -16,7 +16,7 @@ import json
 import os
 import re
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, NoReturn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -269,7 +269,9 @@ def parse_pr(text: str) -> PrRef:
         return PrRef(normalize_host(m.group(1)), m.group(2), int(m.group(3)), url_backend=None)
     for pattern, backend in ((_GH_URL_RE, "github"), (_GL_URL_RE, "gitlab")):
         if m := pattern.fullmatch(text):
-            return PrRef(normalize_host(m.group(1)), m.group(2), int(m.group(3)), url_backend=backend)
+            return PrRef(
+                normalize_host(m.group(1)), m.group(2), int(m.group(3)), url_backend=backend
+            )
     raise Fail("invalid_pr", "not a pull request reference")
 
 
@@ -305,7 +307,9 @@ class World:
 
 def show_doc(doc: dict[str, Any]) -> dict[str, Any]:
     out = {k: v for k, v in doc.items() if k not in SNAPSHOT_ONLY}
-    out["head"] = {k: v for k, v in doc["head"].items() if k not in ("pushed_at", "pushed_at_source")}
+    out["head"] = {
+        k: v for k, v in doc["head"].items() if k not in ("pushed_at", "pushed_at_source")
+    }
     return out
 
 
@@ -380,8 +384,10 @@ def cmd_prs(world: World, args: Args) -> dict[str, Any]:
     since = None
     if "--updated-since" in v:
         text = v["--updated-since"]
-        since = instant(text) if _RFC3339.fullmatch(text) else world.now - timedelta(
-            seconds=duration(text)
+        since = (
+            instant(text)
+            if _RFC3339.fullmatch(text)
+            else world.now - timedelta(seconds=duration(text))
         )
     if "--timeout" in v:
         duration(v["--timeout"])
@@ -562,6 +568,7 @@ def main(argv: list[str]) -> int:
     json_mode = wants_json(rest)
     args: Args | None = None
     pr_text = host_text = None
+    ref: PrRef | None = None
     try:
         args = parse(rest)
         json_mode = args.json
@@ -601,6 +608,7 @@ def main(argv: list[str]) -> int:
             result = cmd_whoami(world, args)
         else:
             assert pr_text is not None
+            assert ref is not None
             doc = world.find(ref)
             if args.command == "show":
                 result = show_doc(doc)

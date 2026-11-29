@@ -7,8 +7,8 @@ document is also validated against the pinned schemas.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -49,7 +49,8 @@ def two_hosts(fake_tools: Toolbox) -> FakeTool:
         ff.snapshot("github.com/acme/widgets#8", draft=True, updated_at="2026-10-02T09:00:00Z"),
         ff.snapshot("github.com/acme/widgets#10", state="merged", updated_at=ff.T1),
         ff.snapshot(
-            "github.com/acme/widgets#11", requested=[("someone", "outstanding")],
+            "github.com/acme/widgets#11",
+            requested=[("someone", "outstanding")],
             updated_at=ff.T1,
         ),  # fmt: skip
         ff.snapshot(
@@ -58,9 +59,7 @@ def two_hosts(fake_tools: Toolbox) -> FakeTool:
         ff.snapshot(
             "gitlab.com/grp/sub/proj#3", requested=[("reviewer", "reviewed")], updated_at=ff.T1
         ),
-        ff.snapshot(
-            "gitlab.com/grp/sub/proj#4", author="reviewer", requested=[], updated_at=ff.T0
-        ),
+        ff.snapshot("gitlab.com/grp/sub/proj#4", author="reviewer", requested=[], updated_at=ff.T0),
     ]
     return ff.install(fake_tools, ff.world(hosts, prs, now="2026-10-02T12:00:00Z"))
 
@@ -262,7 +261,9 @@ def test_snapshot_no_bodies_removes_review_and_comment_bodies_only(
 
 def test_files_default_and_scripted(fake_tools: Toolbox) -> None:
     pr = ff.snapshot(PR7)
-    ff.install(fake_tools, ff.world(prs=[pr], files={PR7: ff.files_doc(PR7, paths=["a.py", "b.py"])}))
+    ff.install(
+        fake_tools, ff.world(prs=[pr], files={PR7: ff.files_doc(PR7, paths=["a.py", "b.py"])})
+    )
     got = doc(run("--json", "files", PR7))
     assert [f["path"] for f in got["files"]] == ["a.py", "b.py"]
     assert_valid(got, "forgectl", "cli/files")
@@ -363,7 +364,9 @@ def test_prs_filters(two_hosts: FakeTool) -> None:
     )
     merged = run("--json", "prs", "--host", GH, "--author", "alice", "--state", "merged")
     assert prs_of(merged) == ["github.com/acme/widgets#10"]
-    assert len(prs_of(run("--json", "prs", "--host", GH, "--author", "alice", "--state", "all"))) > 6
+    assert (
+        len(prs_of(run("--json", "prs", "--host", GH, "--author", "alice", "--state", "all"))) > 6
+    )
 
 
 def test_prs_author_me_and_repo(two_hosts: FakeTool) -> None:
@@ -431,9 +434,10 @@ def test_prs_a_single_target_failure_uses_the_ordinary_envelope(fake_tools: Tool
 
 def test_prs_a_host_that_cut_its_list_is_incomplete(fake_tools: Toolbox) -> None:
     ff.install(fake_tools, ff.world({GH: ff.host(complete=False)}, [ff.snapshot(PR7)]))
-    assert doc(run("--json", "prs", "--host", GH, "--review-requested-from", "me"))[
-        "complete"
-    ] is False
+    assert (
+        doc(run("--json", "prs", "--host", GH, "--review-requested-from", "me"))["complete"]
+        is False
+    )
 
 
 def test_prs_query_is_not_modeled(two_hosts: FakeTool) -> None:
@@ -469,7 +473,8 @@ def test_an_error_fault_prints_the_envelope_with_the_documented_exit(
 
 def test_a_refusal_fault_needs_a_reason_and_prints_it(fake_tools: Toolbox) -> None:
     fault = ff.fault(
-        command="show", error=ff.error("refused", "no", reason="not_open", details={"state": "closed"})
+        command="show",
+        error=ff.error("refused", "no", reason="not_open", details={"state": "closed"}),
     )
     ff.install(fake_tools, ff.world(prs=[ff.snapshot(PR7)], faults=[fault]))
     result = run("--json", "show", PR7)

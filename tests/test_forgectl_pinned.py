@@ -59,9 +59,7 @@ def test_the_pin_names_the_version_the_fake_reports() -> None:
 
 def test_every_pinned_file_is_listed_and_unmodified() -> None:
     on_disk = {
-        p.relative_to(PIN_DIR).as_posix()
-        for p in PIN_DIR.rglob("*.json")
-        if p.name != "PIN.json"
+        p.relative_to(PIN_DIR).as_posix() for p in PIN_DIR.rglob("*.json") if p.name != "PIN.json"
     }
     assert on_disk == set(PIN["files"])
     for rel, entry in PIN["files"].items():
@@ -193,7 +191,9 @@ _DETAILS: dict[str, dict[str, Any]] = {
 _EXTRA: dict[str, dict[str, Any]] = {
     "vetoed": {"hook": "pre-post", "hook_stderr": ""},
     "escalated": {
-        "hook": "pre-post", "hook_stderr": "", "escalated_hooks": [{"hook": "pre-post", "index": 0}]
+        "hook": "pre-post",
+        "hook_stderr": "",
+        "escalated_hooks": [{"hook": "pre-post", "index": 0}],
     },  # fmt: skip
 }
 

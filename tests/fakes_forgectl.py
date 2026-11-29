@@ -127,7 +127,9 @@ def snapshot(
         "merged_head_sha": head_sha if merged else None,
         "merge_commit_sha": "b" * 40 if merged else None,
         "head_fetch_ref": (
-            f"refs/merge-requests/{number}/head" if gitlab == "gitlab" else f"refs/pull/{number}/head"
+            f"refs/merge-requests/{number}/head"
+            if gitlab == "gitlab"
+            else f"refs/pull/{number}/head"
         ),
         "mergeable": None if state != "open" else True,
         "blocked_by": [],
@@ -177,7 +179,9 @@ def snapshot(
     return doc
 
 
-def files_doc(pr: str, head_sha: str = SHA, paths: Sequence[str] = ("src/app.py",)) -> dict[str, Any]:
+def files_doc(
+    pr: str, head_sha: str = SHA, paths: Sequence[str] = ("src/app.py",)
+) -> dict[str, Any]:
     return {
         "pr": pr,
         "head_sha": head_sha,
@@ -202,9 +206,7 @@ def fault(
     nth: int | list[int] | None = None,
     **behavior: Any,
 ) -> dict[str, Any]:
-    when = {
-        k: v for k, v in {"command": command, "host": host, "pr": pr, "nth": nth}.items() if v
-    }
+    when = {k: v for k, v in {"command": command, "host": host, "pr": pr, "nth": nth}.items() if v}
     return {"when": when, **behavior}
 
 

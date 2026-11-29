@@ -58,7 +58,9 @@ def write_text(stream: Any, text: str) -> None:
 def recorded_env(env: dict[str, str], extra: tuple[str, ...] = ()) -> dict[str, str]:
     names = (*RECORDED_ENV, *extra)
     found = {n: v for n, v in env.items() if n in names or n.startswith(RECORDED_ENV_PREFIXES)}
-    return {n: v for n, v in sorted(found.items()) if not any(m in n.upper() for m in _SECRET_MARKS)}
+    return {
+        n: v for n, v in sorted(found.items()) if not any(m in n.upper() for m in _SECRET_MARKS)
+    }
 
 
 class FakeRun:
@@ -124,9 +126,7 @@ class FakeRun:
                 continue
             nth = when.get("nth")
             if nth is not None:
-                number = sum(
-                    1 for c in previous if all(c.get(k) == v for k, v in keys.items())
-                )
+                number = sum(1 for c in previous if all(c.get(k) == v for k, v in keys.items()))
                 if number not in (nth if isinstance(nth, list) else [nth]):
                     continue
             return fault

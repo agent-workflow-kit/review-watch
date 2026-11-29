@@ -108,7 +108,7 @@ def fake_tools(
 def fake_tools_with_system_path(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Toolbox:
-    """As ``fake_tools``, with the inherited PATH kept behind the fakes (for tests that need git)."""
+    """As ``fake_tools``, with the inherited PATH kept behind the fakes (tests that need git)."""
     box = Toolbox(tmp_path_factory.mktemp("faketools"))
     monkeypatch.setenv("PATH", os.pathsep.join([str(box.bin_dir), os.environ.get("PATH", "")]))
     return box
