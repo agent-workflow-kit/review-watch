@@ -15,8 +15,9 @@ One cycle (interface: Detection and the poll cycle), without rounds:
 Seams for the poll cycle (#28): :func:`discover_and_record` returns a :class:`Recorded` with every
 :class:`~review_watch.items.SnapshotOutcome` (its ``InstanceResult`` hints ``skip_cleared``,
 ``re_request`` and ``reopened`` are what round creation acts on, TODO(#21)) and every item
-:class:`~review_watch.items.Change` (``closed_rounds`` are the jobs and runs to cancel,
-TODO(#24)). Finalize (written in ``finalize``; the call is TODO(#28)), staleness (TODO(#24)),
+:class:`~review_watch.items.Change` (``closed_rounds`` are closed with their PR; their jobs and runs
+are settled by :class:`~review_watch.staleness.Closer`, #24). Staleness (#24) runs in this half: one
+``show`` per PR with a round in progress. Finalize (written in ``finalize``; the call is TODO(#28)),
 gates (TODO(#33)), round creation
 (TODO(#21)), launch (:class:`~review_watch.launch.Launcher` is written, the cycle that calls
 ``launch_queued`` is TODO(#28)) and hooks (TODO(#26)) are not part of this half; their report
@@ -28,11 +29,11 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from . import discover, pollstate, snapshots
+from . import discover, pollstate, snapshots, staleness
 from .command import CommandResult, Context
 from .config import Settings, parse_duration
 from .discover import (
@@ -45,16 +46,24 @@ from .discover import (
 )
 from .errors import CliError, safe_line
 from .items import Change, Items, Rename, SnapshotOutcome
+from .launch import LaunchSettings
 from .leases import Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
 from .log import LogWriter
+from .rounds import Rounds
 from .sanitize import LowerContractMismatch, sanitize_text
 from .skiprules import SkipConfig
-from .store import Store, StoreInputError, utc_now
+from .store import Store, StoreCorrupt, StoreInputError, utc_now
 
 LEASE_NAME: Final = "poll"
 ERROR_MESSAGE_MAX: Final = 256
 MAX_EVENT_LINES: Final = 40
 _QUEUED: Final = "SELECT count(*) FROM rounds WHERE state = 'queued'"
+_ROUND_PR: Final = "SELECT i.id, i.pr FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
+_ACTIVE_PRS: Final = (
+    "SELECT DISTINCT i.pr_id, i.pr FROM items i JOIN rounds r ON r.item_id = i.id"
+    " WHERE r.state IN ('queued', 'running', 'escalated', 'drafted', 'stale', 'posting')"
+    " ORDER BY i.pr_id"
+)
 
 
 @dataclass(frozen=True)
@@ -83,11 +92,15 @@ class Recorded:
     new_items: int = 0
     skipped: int = 0
     closed: int = 0
+    stale: int = 0
+    restored: int = 0
+    busy_rounds: int = 0
     checks_deadline_hit: bool = False
     host_errors: dict[str, str | None] = field(default_factory=dict)
     paused: dict[str, float] = field(default_factory=dict)
     new_pauses: dict[str, float] = field(default_factory=dict)
     health_expired: bool = False
+    health: discover.CycleHealth | None = None
 
 
 def _entry(
@@ -139,7 +152,7 @@ def discover_and_record(
             health.note_failure(host, "rate_limited", max(0.0, until - now_epoch))
 
     found = discover.discover(cmd, settings.hosts, scope, repo=repo, health=health, cancel=cancel)
-    rec = Recorded(started, version, found, paused=paused)
+    rec = Recorded(started, version, found, paused=paused, health=health)
     # A pre-paused host was not asked: say why, and do not earn it a longer pause.
     failures = tuple(
         replace(f, message="paused after a rate limit; the pause has not ended")
@@ -200,6 +213,7 @@ def discover_and_record(
             _count(rec, who, outcome)
 
     _check_unlisted(store, items, settings, found.listings, repo, cmd, health, cancel, guard, rec)
+    _check_active(store, items, settings, repo, cmd, health, cancel, guard, rec)
     # A host that blocked itself (a rate limit or timeouts) in the snapshots or in the closure
     # reads is a host error, and a rate limit's retry_after is a pause for the next cycles.
     for listing in found.listings:
@@ -290,6 +304,79 @@ def _check_unlisted(
         raise _lost(cancel)
 
 
+def _check_active(
+    store: Store,
+    items: Items,
+    settings: Settings,
+    repo: str | None,
+    cmd: Sequence[str],
+    health: discover.CycleHealth,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+    rec: Recorded,
+    *,
+    only: Collection[str] | None = None,
+) -> None:
+    """One ``forgectl show`` per pull request with a round in progress (Staleness): a merged or
+    closed PR closes its items and rounds (their jobs and runs are settled by
+    :class:`~review_watch.staleness.Closer`), an open one marks drafted rounds stale, restores
+    stale ones and refreshes the head of queued ones. ``only`` limits the PRs (``pr_id``)."""
+    wanted = None if repo is None else discover.ascii_lower(repo)
+    leases = Leases(store)
+    rounds = Rounds(store, leases, items)
+    for pr_id, pr in store.conn.execute(_ACTIVE_PRS).fetchall():
+        if only is not None and pr_id not in only:
+            continue
+        host = pr.split("/", 1)[0]
+        if host not in settings.hosts:
+            continue
+        if wanted is not None and discover.ascii_lower(pr.rpartition("#")[0]) != wanted:
+            continue
+        if cancel.is_set():
+            guard()
+            raise _lost(cancel)
+        if health.expired():
+            rec.checks_deadline_hit = True
+            return
+        if health.skipped(host):
+            continue
+        guard()
+        got = discover.fetch_pr_read(cmd, pr, pr_id, health=health, cancel=cancel)
+        if isinstance(got, HostFailure):
+            if got.cancelled:
+                guard()
+                raise _lost(cancel)
+            guard()
+            items.record_pr_read_failure(pr_id, got.code)
+            rec.errors.append(_entry(host, pr, got.code, got.message))
+            if got.code in snapshots.HOST_PAUSE_CODES:
+                rec.host_errors.setdefault(host, got.code)
+            continue
+        assert isinstance(got, PrRead)
+        guard()
+        for change in items.record_pr_read(pr_id, got.state):
+            rec.changes.append(change)
+            if change.to_state == "closed":
+                rec.closed += 1
+        if got.state != "open":
+            continue
+        guard()
+        for applied in staleness.apply_pr_read(store, leases, rounds, got):
+            if applied.kind == "stale":
+                rec.stale += 1
+            elif applied.kind == "restored":
+                rec.restored += 1
+            elif applied.kind == "busy":
+                rec.busy_rounds += 1
+                if applied.reason == "store_error":  # the round could not be read or written
+                    rec.errors.append(
+                        _entry(host, pr, "store_error", "the store failed on a round")
+                    )
+    if cancel.is_set():
+        guard()
+        raise _lost(cancel)
+
+
 # --- the report ---------------------------------------------------------------------------
 
 
@@ -335,7 +422,7 @@ def build_report(
         "skipped": rec.skipped,
         "out_of_scope": sum(x.out_of_scope for x in listings),
         "finalized": 0,  # TODO(#28): FinalizeReport.finalized of ``Finalizer.finalize_active``
-        "stale": 0,  # TODO(#24): staleness
+        "stale": rec.stale,
         "closed": rec.closed,
         "started": 0,  # TODO(#28): Launcher.launch_queued().started (launch.py)
         "queued": queued,
@@ -501,8 +588,10 @@ def run_poll(
     clocks: Clocks | None = None,
     cancel: threading.Event | None = None,
     heartbeat_interval: float = 60.0,
+    no_start: bool = True,
 ) -> tuple[dict[str, Any], Recorded | None]:
-    """One ``poll --no-start`` cycle on an open writable store. Returns the report (and what was
+    """One ``poll --no-start`` cycle on an open writable store (``no_start=False``: the settling
+    step of the full cycle, which only #28 wires to the command). Returns the report (and what was
     recorded; None for ``already_running``). Raises ``CliError`` for the exit 12 cases."""
     clocks = clocks or Clocks()
     cancel = cancel or threading.Event()
@@ -524,10 +613,77 @@ def run_poll(
     )
     beat.start()
     try:
-        return _cycle(settings, store, leases, lease, repo, clocks, cancel, writer)
+        return _cycle(settings, store, leases, lease, repo, clocks, cancel, writer, no_start)
     finally:
         beat.stop()
         leases.release(lease)
+
+
+def _settle_closures(
+    store: Store,
+    leases: Leases,
+    settings: Settings,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+    rec: Recorded,
+    repo: str | None,
+) -> None:
+    """Cancel the jobs and runs of rounds closed with their PR (this cycle's or an earlier one's).
+    ``repo`` limits it to the rounds of that repo; the poll deadline stops it between rounds. A
+    failure leaves the round pending (a ``warning`` event says so); the next cycle retries."""
+    closer = staleness.Closer(
+        store,
+        leases,
+        LaunchSettings(
+            review_run_cmd=tuple(settings.review_run_cmd),
+            jobsctl_cmd=tuple(settings.jobsctl_cmd),
+            use_jobsctl=settings.jobs.use_jobsctl,
+            queue=settings.jobs.queue,
+            pass_env=tuple(settings.jobs.pass_env),
+            previous=settings.review.previous,
+            recheck_seconds=parse_duration(settings.poll.recheck_interval),
+            jobs_dir=store.root / "jobs",
+        ),
+    )
+    guard()
+    try:
+        only: set[str] | None = None
+        if repo is not None:
+            wanted = discover.ascii_lower(repo)
+            only = set()
+            for round_id in closer.pending():
+                found = store.conn.execute(_ROUND_PR, (round_id,)).fetchone()
+                if found is None:
+                    continue
+                if discover.ascii_lower(found[1].rpartition("#")[0]) == wanted:
+                    only.add(round_id)
+
+        def should_stop() -> bool:
+            return cancel.is_set() or (rec.health is not None and rec.health.expired())
+
+        for result in closer.settle(should_stop=should_stop, only=only):
+            if result.status in ("pending", "busy"):
+                guard()
+                _warn_closure(store, result)
+    except StoreCorrupt:  # a damaged pending list: report it and let the cycle persist
+        entry = _entry(None, None, "store_corrupt", "the closure list is damaged")
+        entry["details"] = {"reason": "store_corrupt"}
+        rec.errors.append(entry)
+        return
+    if rec.health is not None:
+        rec.health_expired = rec.health.expired()
+
+
+def _warn_closure(store: Store, result: staleness.Settlement) -> None:
+    """One ``warning`` event for a closure that is not settled yet (ids and enums only)."""
+    found = store.conn.execute(_ROUND_PR, (result.round_id,)).fetchone()
+    if found is None:
+        return
+    data: dict[str, Any] = {"code": f"closure_{result.status}", "round": result.round_id}
+    data["pr"] = found[1]
+    if result.detail is not None:
+        data["key"] = result.detail
+    store.append_event(found[0], "warning", data, round_id=result.round_id, level="warn")
 
 
 def _cycle(
@@ -539,6 +695,7 @@ def _cycle(
     clocks: Clocks,
     cancel: threading.Event,
     writer: LogWriter,
+    no_start: bool,
 ) -> tuple[dict[str, Any], Recorded | None]:
     def guard() -> None:
         leases.ensure_held(lease)
@@ -552,6 +709,10 @@ def _cycle(
         cancel=cancel,
         guard=guard,
     )
+    if not no_start:
+        # ``--no-start`` is the preview: it records closures but cancels nothing. The full cycle
+        # (TODO(#28)) is what settles them.
+        _settle_closures(store, leases, settings, cancel, guard, rec, repo)
     queued = int(store.conn.execute(_QUEUED).fetchone()[0])
     report = build_report(rec, clocks.now(), queued, deadline_hit=_deadline_hit(rec))
     persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction

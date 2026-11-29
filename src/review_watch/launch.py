@@ -79,6 +79,7 @@ from .store import Store, StoreError, check_private_dir, format_utc, map_oserror
 
 __all__ = [
     "BLOCKING_CODES",
+    "CANCEL_PENDING_KEY",
     "FAILURE_REASONS",
     "LaunchReport",
     "LaunchResult",
@@ -120,9 +121,9 @@ _MAX_RETRY_AFTER: Final = 86400
 _MAX_DECISION_IDS: Final = 32
 _BLOCKED_META: Final = "launch_blocked"
 _CANCEL_META: Final = "launch_cancel_pending"  # {round id: job id} whose cancel did not land
-# TODO(#24): a cancel recorded in _CANCEL_META is settled only by _decide (the next launch of
-# the round); round closure must cancel every job id still in it, or a closed round leaves a
-# live queued job. Deferred: closure is #24's.
+CANCEL_PENDING_KEY: Final = _CANCEL_META
+# A cancel recorded in _CANCEL_META is settled by _decide (the next launch of the round) or, when
+# the round is closed first, by staleness.Closer (closure cancels every job id left in it).
 # Deferral details that mean a tool is unavailable or answered unusably (a timeout, a failed
 # lookup, a refused or unspawnable call): they repeat for every later round, so the cycle ends.
 # Every other deferral is this round's own data and the next round is tried.
@@ -220,7 +221,8 @@ class LaunchResult:
     attention: tuple[Attention, ...] = ()
     run_id: str | None = None
     job_id: str | None = None
-    # TODO(#24): review-run said ``not_open``; the closure check that acts on it is #24's.
+    # review-run said ``not_open``: the poll cycle re-reads the PR (staleness.apply_pr_read /
+    # Items.record_pr_read) for this round's item instead of waiting for its next interval.
     check_closure: bool = False
 
 

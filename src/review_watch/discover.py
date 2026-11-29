@@ -80,7 +80,7 @@ _HOST_RE: Final = GRAMMARS["host"]
 _REPO_ID_RE: Final = re.compile(_HOST_RE.pattern + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
 _PR_RE: Final = re.compile(_REPO_ID_RE.pattern + r"#[1-9][0-9]{0,9}")
 _ACCOUNT_ID_RE: Final = re.compile(r"[A-Za-z0-9:/_=-]{1,128}")
-_SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
+_SHA_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _TS_RE: Final = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
@@ -921,6 +921,24 @@ class PrRead:
     pr: str
     pr_id: str
     state: str
+    # What staleness compares (issue #24). None when the reply did not carry a usable value:
+    # an unknown fact never marks a round stale, restores one or closes anything.
+    head_sha: str | None = None
+    base_ref: str | None = None
+
+
+def _read_head(doc: Mapping[str, Any]) -> str | None:
+    head = doc.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    return sha if isinstance(sha, str) and _SHA_RE.fullmatch(sha) else None
+
+
+def _read_base(doc: Mapping[str, Any]) -> str | None:
+    base = doc.get("base")
+    ref = base.get("ref") if isinstance(base, dict) else None
+    if isinstance(ref, str) and 0 < len(ref) <= 256 and "\x00" not in ref:
+        return ref
+    return None
 
 
 def fetch_pr_read(
@@ -955,7 +973,13 @@ def fetch_pr_read(
         state = _need(doc, "state", "show")
         if not isinstance(state, str) or state not in _SNAPSHOT_STATES:
             raise _mismatch("state", "state", state)
-        return PrRead(pr=pr, pr_id=got_id, state=state)
+        return PrRead(
+            pr=pr,
+            pr_id=got_id,
+            state=state,
+            head_sha=_read_head(doc),
+            base_ref=_read_base(doc),
+        )
     except LowerContractMismatch as exc:
         return _failure(host, CONTRACT_MISMATCH, str(exc), health)
 
