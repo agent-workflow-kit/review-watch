@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from typing import Final
 
 from . import discover
-from .discover import Candidate, CycleHealth, HostFailure, HostListing, Snapshot
+from .discover import Candidate, CycleHealth, HostListing, Snapshot
 
 ITEM_STATES: Final = frozenset({"open", "skipped", "posted", "rejected", "closed"})
 SKIP_REASONS: Final = frozenset(

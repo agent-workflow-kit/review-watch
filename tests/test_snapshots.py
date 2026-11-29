@@ -531,7 +531,8 @@ def mutate(doc: Mapping[str, Any], **over: Any) -> dict[str, Any]:
     [
         {"state": "weird"}, {"state": None}, {"draft": "no"}, {"updated_at": "yesterday"},
         {"head": {"sha": "zz"}}, {"head": None}, {"complete": "yes"}, {"incomplete": "ci"},
-        {"incomplete": ["bogus"]}, {"incomplete": ["ci", "ci"]}, {"complete": False, "incomplete": []},
+        {"incomplete": ["bogus"]}, {"incomplete": ["ci", "ci"]},
+        {"complete": False, "incomplete": []},
         {"complete": True, "incomplete": ["ci"]}, {"review_requests": {}},
         {"review_requests": ["x"]}, {"repo": "gitlab.com/acme/widgets"},
         {"repo": "github.com/acme/other"}, {"pr": None}, {"pr_id": 7}, {"number": 8},
