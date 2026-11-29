@@ -892,7 +892,8 @@ class Store:
         """Refuse a file that is not ours from its raw 100-byte header, without SQLite.
 
         Bad magic, a short file, a negative or newer ``user_version`` are refused for every open;
-        a read-only open also refuses an empty file or version 0 (never a store of ours) unless a
+        a read-only open treats an empty file as a missing store and refuses version 0 (never a
+        store of ours) unless a
         non-empty ``-wal`` may still hold the first migration. OSError propagates to the caller.
         """
         fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -902,10 +903,8 @@ class Store:
             os.close(fd)
         if not head:
             if readonly:
-                raise StoreCorrupt(
-                    f"{db_path} is empty, not a review-watch store (nothing was changed)",
-                    reason="unrecognized_database",
-                )
+                # A first-time writer creates the file before its migration commits.
+                raise StoreMissing(f"{db_path} is empty; no store has been initialised yet")
             return
         if len(head) < _HEADER_SIZE or head[: len(_SQLITE_MAGIC)] != _SQLITE_MAGIC:
             raise StoreCorrupt(
@@ -942,13 +941,15 @@ class Store:
         except sqlite3.Error as error:
             raise StoreCorrupt(f"cannot open {db_path}: {error}", reason="open_failed") from error
 
-    @classmethod
-    def _prepare(
-        cls, conn: sqlite3.Connection, db_path: Path, *, readonly: bool, clock: Callable[[], str]
-    ) -> None:
+    @staticmethod
+    def _inspect(conn: sqlite3.Connection, db_path: Path, *, readonly: bool) -> int:
+        """Read the version, table presence and schema in one snapshot; refuse before any write.
+
+        One deferred read transaction keeps a first-open migration committed by another process
+        from landing between the reads (which would look like a foreign database).
+        """
+        conn.execute("BEGIN")
         try:
-            conn.execute(_PRAGMA_FK_ON)
-            conn.execute(_PRAGMA_TRUSTED_OFF)
             version = conn.execute(_PRAGMA_VERSION).fetchone()[0]
             if version < 0:
                 raise StoreCorrupt(
@@ -956,7 +957,6 @@ class Store:
                 )
             if version > latest_version():
                 raise _newer(db_path, version)
-            # Every refusal below is decided with reads only, before WAL or a migration.
             if version == 0 and (readonly or _has_user_tables(conn)):
                 raise StoreCorrupt(
                     f"{db_path} has tables but no review-watch schema version; "
@@ -968,6 +968,18 @@ class Store:
                 )
             if version > 0:
                 _verify_schema(conn, version)
+            return int(version)
+        finally:
+            conn.execute(_ROLLBACK)
+
+    @classmethod
+    def _prepare(
+        cls, conn: sqlite3.Connection, db_path: Path, *, readonly: bool, clock: Callable[[], str]
+    ) -> None:
+        try:
+            conn.execute(_PRAGMA_FK_ON)
+            conn.execute(_PRAGMA_TRUSTED_OFF)
+            version = cls._inspect(conn, db_path, readonly=readonly)
             if version < latest_version() and readonly:
                 raise StoreOutdated(
                     f"{db_path} is at schema version {version}, this review-watch needs "

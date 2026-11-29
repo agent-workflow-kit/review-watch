@@ -1276,12 +1276,12 @@ def test_truncated_database_is_refused_readonly_untouched(root: Path) -> None:
     assert snapshot(root) == before
 
 
-def test_readonly_open_of_empty_or_foreign_v0_is_unrecognized(root: Path) -> None:
+def test_readonly_open_of_empty_is_missing_and_foreign_v0_is_unrecognized(root: Path) -> None:
     root.mkdir(parents=True, mode=0o700)
     (root / "state.db").touch(mode=0o600)
-    with pytest.raises(st.StoreCorrupt) as info:
+    with pytest.raises(st.StoreMissing) as info:
         Store.open(root, readonly=True)
-    assert (info.value.exit_code, info.value.reason) == (12, "unrecognized_database")
+    assert (info.value.exit_code, info.value.reason) == (10, "store_missing")
     (root / "state.db").unlink()
     make_foreign_in_place = sqlite3.connect(root / "state.db")
     make_foreign_in_place.execute("CREATE TABLE other (x)")
@@ -1836,7 +1836,7 @@ def run_workers(root: Path, role: str, count: int, procs: int) -> list[str]:
     try:
         for child in children:
             out, err = child.communicate(timeout=120)
-            assert child.returncode == 0, err
+            assert child.returncode == 0, f"worker exited {child.returncode}; stderr:\n{err}"
             outputs.append(out)
     finally:
         for child in children:
@@ -1844,6 +1844,28 @@ def run_workers(root: Path, role: str, count: int, procs: int) -> list[str]:
                 child.kill()  # only the exact children this test started
                 child.wait()
     return outputs
+
+
+def test_migration_committed_between_the_reads_is_not_foreign(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root.mkdir(parents=True, mode=0o700)
+    seed = sqlite3.connect(root / "state.db")
+    seed.execute("PRAGMA journal_mode=wal")  # readers do not block the other process's commit
+    seed.close()
+    original = st._has_user_tables
+    fired = []
+
+    def other_process_migrates(conn: sqlite3.Connection) -> bool:
+        if not fired:
+            fired.append(True)
+            Store.open(root).close()
+        return original(conn)
+
+    monkeypatch.setattr(st, "_has_user_tables", other_process_migrates)
+    with Store.open(root) as store:
+        assert store.integrity_check() == []
+    assert fired
 
 
 def test_concurrent_first_opens_migrate_once(root: Path) -> None:

@@ -575,7 +575,7 @@ The state store raises the reasons below. The `error_reason` enum in `schemas/` 
 | 12 | `state_unsafe` | `newer_schema` | the store was written by a newer review-watch; it is never downgraded |
 | 2 | `usage` | `invalid_draft` | a revision is over the bounds; `details.cause` is `revision_limit` (50 per round) or `revision_too_large` (8 MiB) |
 
-The store raises finer reasons for logs and tests (`not_a_database`, `unrecognized_database`, `schema_mismatch`, `bad_version`, `open_failed`, `corrupt`, `no_wal`, `revision_hash_mismatch`); a command reports every one of them as `store_corrupt`. `tmp_name_collision` and a closed store are exit 1 `internal`. A read-only command (`list`, `status`, `show`, `logs`) on a missing store exits 10 `store_missing`; whether `list` and `status` print an empty result instead is decided by the command's own issue. On an older store they exit 12 `store_outdated` until a writing command has migrated it.
+The store raises finer reasons for logs and tests (`not_a_database`, `unrecognized_database`, `schema_mismatch`, `bad_version`, `open_failed`, `corrupt`, `no_wal`, `revision_hash_mismatch`); a command reports every one of them as `store_corrupt`. `tmp_name_collision` and a closed store are exit 1 `internal`. A read-only command (`list`, `status`, `show`, `logs`) on a missing store, or on a zero-byte `state.db` (a first writer's file before its migration commits), exits 10 `store_missing`; whether `list` and `status` print an empty result instead is decided by the command's own issue. On an older store they exit 12 `store_outdated` until a writing command has migrated it.
 
 ## Output by exit code
 
