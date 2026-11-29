@@ -29,6 +29,7 @@ import re
 import signal
 import sys
 import threading
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from types import TracebackType
 from typing import Any, Final, NoReturn
@@ -36,13 +37,14 @@ from typing import Any, Final, NoReturn
 from . import __version__
 from .command import CommandResult, Context, Handler
 from .config import load_config
-from .errors import CliError, safe_line, to_cli_error, usage_error
+from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .render import PROG, Output
 from .sanitize import is_valid_id
 
 DESCRIPTION = "Run reviews on incoming review requests unattended, as drafts you accept."
 SIGTERM_EXIT = 143
 SIGINT_EXIT = 130
+SIGHUP_EXIT = 129
 MAX_DECISION_IDS = 16
 HOOK_NAMES: Final = frozenset({"pre-round", "post-draft", "post-attention", "post-post"})
 
@@ -51,6 +53,7 @@ _STATE = re.compile(r"[a-z_]{1,32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MAX_INT = 999_999_999
 _MAX_TEXT = 4096
+_REJECTED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp"})  # as sanitize.py marks them
 
 
 # --- parser plumbing -------------------------------------------------------------------
@@ -120,20 +123,27 @@ class _OnceValue(argparse.Action):
 
 
 class _Many(argparse.Action):
-    """A repeatable flag; ``limit`` caps the number of occurrences."""
+    """A repeatable flag; ``limit`` caps the occurrences. ``bag`` is shared by every parser, so
+    values given before and after the command merge and the cap applies to the total."""
 
     def __init__(
-        self, option_strings: Sequence[str], dest: str, limit: int | None = None, **kw: Any
+        self,
+        option_strings: Sequence[str],
+        dest: str,
+        bag: dict[str, list[Any]],
+        limit: int | None = None,
+        **kw: Any,
     ) -> None:
         super().__init__(option_strings, dest, **kw)
+        self.bag = bag
         self.limit = limit
 
     def __call__(self, parser: Any, namespace: Any, values: Any, option_string: Any = None) -> None:
-        items = list(getattr(namespace, self.dest, None) or [])
+        items = self.bag.setdefault(self.dest, [])
         items.append(values)
         if self.limit is not None and len(items) > self.limit:
             raise argparse.ArgumentError(self, f"at most {self.limit} times")
-        setattr(namespace, self.dest, items)
+        setattr(namespace, self.dest, list(items))
 
 
 def _once(seen: set[str], dest: str, option_string: str | None) -> None:
@@ -153,8 +163,12 @@ def _posint(text: str) -> int:
 
 
 def _text(text: str) -> str:
-    if not text or len(text) > _MAX_TEXT or any(ord(c) < 32 or ord(c) == 127 for c in text):
-        _fail("must be 1 to 4096 characters without control characters")
+    if (
+        not text.strip()
+        or len(text) > _MAX_TEXT
+        or any(unicodedata.category(c) in _REJECTED_CATEGORIES for c in text)
+    ):
+        _fail("must be 1 to 4096 non-blank characters without control or format characters")
     return text
 
 
@@ -198,8 +212,10 @@ def _hook(text: str) -> tuple[str, str]:
 class _Builder:
     """Adds flags to one parser; every flag exits 2 when given twice."""
 
-    def __init__(self, parser: argparse.ArgumentParser, seen: set[str]) -> None:
-        self.parser, self.seen = parser, seen
+    def __init__(
+        self, parser: argparse.ArgumentParser, seen: set[str], bag: dict[str, list[Any]]
+    ) -> None:
+        self.parser, self.seen, self.bag = parser, seen, bag
 
     def flag(self, name: str, help: str) -> None:
         self.parser.add_argument(name, action=_OnceTrue, seen=self.seen, help=help)
@@ -210,7 +226,9 @@ class _Builder:
         )
 
     def many(self, name: str, type: Callable[[str], Any], metavar: str, help: str) -> None:
-        self.parser.add_argument(name, action=_Many, type=type, metavar=metavar, help=help)
+        self.parser.add_argument(
+            name, action=_Many, bag=self.bag, type=type, metavar=metavar, help=help
+        )
 
     def positional(self, name: str, help: str) -> None:
         self.parser.add_argument(name, type=_text, help=help)
@@ -247,7 +265,7 @@ def _add_globals(b: _Builder, *, suppress: bool) -> None:
             name, action=_OnceTrue, seen=b.seen, default=sup if suppress else False, help=help_
         )
     p.add_argument(
-        "--decision-id", action=_Many, limit=MAX_DECISION_IDS, type=_decision_id,
+        "--decision-id", action=_Many, bag=b.bag, limit=MAX_DECISION_IDS, type=_decision_id,
         metavar="ID", default=sup if suppress else None,
         help="a gatectl decision id (repeatable, at most 16)",
     )  # fmt: skip
@@ -373,12 +391,13 @@ COMMANDS: Final[dict[str, tuple[str, Callable[[_Builder], None]]]] = {
 
 def build_parser(out: Output) -> argparse.ArgumentParser:
     seen: set[str] = set()  # flags already given, across the top level and the subcommand
+    bag: dict[str, list[Any]] = {}  # repeatable flags' values, merged across both positions
     parser = _Parser(prog=PROG, description=DESCRIPTION, out=out)
-    _add_globals(_Builder(parser, seen), suppress=False)
+    _add_globals(_Builder(parser, seen, bag), suppress=False)
     subs = parser.add_subparsers(dest="command", metavar="<command>", required=True)
     for name, (help_, add) in COMMANDS.items():
         sub = subs.add_parser(name, help=help_, description=help_, out=out)
-        builder = _Builder(sub, seen)
+        builder = _Builder(sub, seen, bag)
         _add_globals(builder, suppress=True)
         add(builder)
     return parser
@@ -427,22 +446,41 @@ def stdin_is_tty() -> bool:
         return False
 
 
-def raise_system_exit_on_sigterm(signum: int, frame: Any) -> NoReturn:
+class _Terminated(BaseException):
+    """SIGTERM or SIGHUP arrived. A BaseException that is not a SystemExit, so a handler's
+    ``except Exception`` and its ``finally`` cleanup behave, and no handler can swallow it by
+    accident; ``main`` maps it to the signal's exit code."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _sigterm(signum: int, frame: Any) -> NoReturn:
     """SIGTERM must unwind (not die) so ``finally`` blocks, such as the gateway's process-group
     cleanup, run."""
-    raise SystemExit(SIGTERM_EXIT)
+    raise _Terminated(SIGTERM_EXIT)
+
+
+def _sighup(signum: int, frame: Any) -> NoReturn:
+    """SIGHUP (the terminal went away) unwinds the same way, so no gateway group is orphaned."""
+    raise _Terminated(SIGHUP_EXIT)
 
 
 @contextlib.contextmanager
-def _sigterm_unwinds() -> Iterator[None]:
+def _signals_unwind() -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = signal.signal(signal.SIGTERM, raise_system_exit_on_sigterm)
+    previous = {
+        signal.SIGTERM: signal.signal(signal.SIGTERM, _sigterm),
+        signal.SIGHUP: signal.signal(signal.SIGHUP, _sighup),
+    }
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def _wants_json(argv: Sequence[str]) -> bool:
@@ -508,10 +546,25 @@ def _where(tb: TracebackType | None) -> str:
 
 
 def _fail_with(out: Output, exc: BaseException) -> int:
-    err = to_cli_error(exc)
-    out.error(err)
+    """Print the error once and return its exit code; this path itself never raises."""
+    try:
+        err = to_cli_error(exc)
+    except Exception:
+        err = fallback_error()
+    try:
+        out.error(err)
+    except Exception:  # e.g. a detail that cannot be serialized: print the fixed envelope instead
+        try:
+            fallback = fallback_error()
+            out.error(fallback)
+            return fallback.exit_code
+        except Exception:
+            return err.exit_code  # even that failed: the intended exit code, silently
     if err.code == "internal" and not isinstance(exc, CliError):
-        out.debug(f"internal error at {safe_line(_where(exc.__traceback__), 256)}")
+        # todo(#9): write the log record here (an unexpected exception exits 1 with a log record;
+        # the log writer is #9, so for now only --verbose names the location).
+        with contextlib.suppress(Exception):
+            out.debug(f"internal error at {safe_line(_where(exc.__traceback__), 256)}")
     return err.exit_code
 
 
@@ -531,7 +584,9 @@ def _run(argv: list[str], out: Output) -> int:
         if not isinstance(result, CommandResult):
             raise TypeError("a handler must return a CommandResult")
         out.result(result.data, result.lines)
-    except Exception as exc:  # every failure is one envelope; nothing leaks a traceback
+    except (KeyboardInterrupt, _Terminated):
+        raise
+    except BaseException as exc:  # every failure (also a SystemExit) is one envelope, no traceback
         return _fail_with(out, exc)
     return 0
 
@@ -541,11 +596,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = Output(sys.stdout, sys.stderr)
     out.json_mode = _wants_json(args)
     try:
-        with _sigterm_unwinds():
+        with _signals_unwind():
             try:
                 return _run(args, out)
             except KeyboardInterrupt:
                 out.raw_stderr(f"{PROG}: interrupted\n")
                 return SIGINT_EXIT
+            except _Terminated as done:
+                if done.code == SIGHUP_EXIT:
+                    out.raw_stderr(f"{PROG}: hangup\n")
+                return done.code
     finally:
         out.finish()

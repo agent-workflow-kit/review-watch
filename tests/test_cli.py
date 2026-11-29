@@ -277,7 +277,7 @@ def test_usage_error_does_not_echo_raw_argv(run: Run) -> None:
 def test_undecodable_argv_does_not_crash(run: Run) -> None:
     bad = os.fsdecode(b"\xff\xfe")
     code, out, _ = run("--json", "show", bad, config=False)
-    assert code in (0, 2)
+    assert code == 2
     json.loads(out)
 
 
@@ -549,10 +549,10 @@ def test_sigterm_handler_is_installed_during_the_run_and_restored(
     assert signal.getsignal(signal.SIGTERM) == before
 
 
-def test_sigterm_handler_raises_system_exit_143() -> None:
-    with pytest.raises(SystemExit) as exc:
-        cli.raise_system_exit_on_sigterm(signal.SIGTERM, None)
-    assert exc.value.code == 143
+def test_sigterm_handler_raises_a_dedicated_exception_with_the_exit_code() -> None:
+    with pytest.raises(cli._Terminated) as exc:
+        cli._sigterm(signal.SIGTERM, None)
+    assert exc.value.code == 143 and not isinstance(exc.value, Exception)
 
 
 # --- broken pipe -----------------------------------------------------------------------
@@ -721,3 +721,231 @@ def test_process_sigterm_runs_finally_cleanup_and_exits_143(tmp_path: Path) -> N
     assert proc.returncode == 143
     assert marker.read_text() == "cleaned"
     assert b"Traceback" not in err
+
+
+# --- round 1 review fixes ----------------------------------------------------------------
+
+
+def _ids(prefix: str, n: int) -> list[str]:
+    return [x for i in range(n) for x in ("--decision-id", f"{prefix}{i}")]
+
+
+def test_decision_ids_merge_before_and_after_the_command(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def h(ctx: Context) -> CommandResult:
+        seen.append(ctx.decision_ids)
+        return CommandResult({})
+
+    handler("status", h)
+    assert run("--decision-id", "a", "status", "--decision-id", "b", "--json")[0] == 0
+    assert seen == [("a", "b")]
+
+
+def test_decision_id_cap_applies_to_the_merged_total(run: Run) -> None:
+    code, out, _ = run(*_ids("a", 9), "status", *_ids("b", 8), "--json")
+    assert code == 2 and "not_implemented" not in out
+    code, out, _ = run(*_ids("a", 8), "status", *_ids("b", 8), "--json")
+    assert envelope(out)["details"]["not_implemented"] is True
+
+
+def test_hooks_given_twice_are_kept_and_not_lost(run: Run, handler: Callable[..., None]) -> None:
+    seen: list[tuple[Any, ...]] = []
+    handler("poll", lambda ctx: seen.append(ctx.hooks) or CommandResult({}))
+    run("poll", "--hook", "pre-round=a", "--hook", "post-draft=b", "--json")
+    assert seen == [(("pre-round", "a"), ("post-draft", "b"))]
+
+
+@pytest.mark.parametrize("text", ["\x85", "a b", "a‮b", "   ", "​", "a "])
+def test_text_values_reject_unicode_controls_and_blank_text(run: Run, text: str) -> None:
+    for argv in (["show", text], ["list", "--repo", text]):
+        code, out, _ = run("--json", *argv)
+        assert code == 2 and "not_implemented" not in out, argv
+
+
+def test_handler_system_exit_is_an_internal_envelope(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    for exit_arg in (3, "secret=hunter2", None, 0):
+
+        def h(ctx: Context, arg: Any = exit_arg) -> CommandResult:
+            raise SystemExit(arg)
+
+        handler("status", h)
+        code, out, err = run("status", "--json")
+        assert code == 1 and err == "" and "hunter2" not in out
+        assert envelope(out)["code"] == "internal"
+        code, out, err = run("status")
+        assert code == 1 and out == "" and "hunter2" not in err and "internal" in err
+
+
+@pytest.mark.parametrize(
+    ("sig", "exit_code", "text"),
+    [(signal.SIGTERM, 143, ""), (signal.SIGHUP, 129, "hangup")],
+)
+def test_terminating_signals_unwind_with_their_exit_code(
+    run: Run, handler: Callable[..., None], sig: int, exit_code: int, text: str
+) -> None:
+    cleaned: list[bool] = []
+
+    def h(ctx: Context) -> CommandResult:
+        try:
+            os.kill(os.getpid(), sig)
+            time.sleep(5)
+        finally:
+            cleaned.append(True)
+        return CommandResult({})
+
+    handler("status", h)
+    before = signal.getsignal(sig)
+    code, out, err = run("status", "--json")
+    assert (code, out) == (exit_code, "") and cleaned == [True]
+    assert (text in err) and "Traceback" not in err and len(err.splitlines()) <= 1
+    assert signal.getsignal(sig) == before
+
+
+def test_sighup_handler_is_installed_during_the_run_and_restored(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    during: list[Any] = []
+
+    def h(ctx: Context) -> CommandResult:
+        during.append(signal.getsignal(signal.SIGHUP))
+        return CommandResult({})
+
+    handler("status", h)
+    before = signal.getsignal(signal.SIGHUP)
+    run("status")
+    assert during[0] is not before and callable(during[0])
+    assert signal.getsignal(signal.SIGHUP) == before
+
+
+def test_store_error_through_main_is_exit_10_with_a_valid_envelope(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    from review_watch import store
+
+    def h(ctx: Context) -> CommandResult:
+        raise store.StoreMissing("no state.db at /secret/place: boom")
+
+    handler("list", h)
+    code, out, err = run("list", "--json")
+    body = envelope(out)
+    assert (code, err) == (10, "")
+    assert body["code"] == "not_found" and body["reason"] == "store_missing"
+    assert "/secret" not in out and "boom" not in out
+
+
+def test_non_finite_numbers_never_crash_the_error_path(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise CliError(
+            "failed",
+            "x",
+            reason="lower_failed",
+            details={"a": float("inf"), "b": float("nan"), "c": 10**400, "d": [float("-inf")]},
+            retry_after=float("inf"),
+        )
+
+    handler("status", h)
+    code, out, err = run("status", "--json")
+    assert code == 12 and err == ""
+    body = envelope(out)
+    assert "retry_after" not in body
+
+
+def test_unprintable_error_falls_back_to_a_fixed_internal_envelope(
+    run: Run, handler: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import review_watch.render as render
+
+    real = render.dump_document
+
+    def flaky(data: Any) -> str:
+        if isinstance(data, dict) and data.get("error", {}).get("code") != "internal":
+            raise ValueError("nope")
+        return real(data)
+
+    monkeypatch.setattr(render, "dump_document", flaky)
+    handler("status", lambda ctx: (_ for _ in ()).throw(CliError("not_found", "gone")))
+    code, out, _ = run("status", "--json")
+    assert code == 1 and envelope(out)["code"] == "internal"
+    monkeypatch.setattr(render, "dump_document", lambda data: (_ for _ in ()).throw(ValueError()))
+    code, out, err = run("status", "--json")
+    assert code == 10 and out == "" and err == ""
+
+
+def _shell(args: list[str], tmp_path: Path, redirect: str) -> subprocess.CompletedProcess[bytes]:
+    script = 'exec "$0" "$@" ' + redirect
+    cmd = ["/bin/sh", "-c", script, sys.executable, "-I", "-m", "review_watch"]
+    return subprocess.run(
+        cmd + args,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_env(tmp_path),
+        cwd=tmp_path,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("redirect", [">&-", "2>&-", ">&- 2>&-"])
+@pytest.mark.parametrize(("args", "code"), [(["--version"], 0), (["--json", "bogus"], 2)])
+def test_process_closed_standard_streams_keep_the_exit_code(
+    tmp_path: Path, redirect: str, args: list[str], code: int
+) -> None:
+    done = _shell(args, tmp_path, redirect)
+    assert done.returncode == code
+    assert b"Traceback" not in done.stderr
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="no /dev/full")
+@pytest.mark.parametrize("redirect", [">/dev/full", "2>/dev/full"])
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [(["--version"], 0), (["--json", "bogus"], 2), (["bogus"], 2), (["--help"], 0)],
+)
+def test_process_full_device_keeps_the_exit_code(
+    tmp_path: Path, redirect: str, args: list[str], code: int
+) -> None:
+    done = _shell(args, tmp_path, redirect)
+    assert done.returncode == code
+    assert b"Traceback" not in done.stderr and b"Exception ignored" not in done.stderr
+
+
+def test_output_handles_missing_and_failing_streams() -> None:
+    class Full:
+        def write(self, text: str) -> int:
+            raise OSError(28, "No space left on device")
+
+        def flush(self) -> None:
+            raise OSError(28, "No space left on device")
+
+    out = Output(None, Full(), env={})  # type: ignore[arg-type]
+    out.note("a")
+    out.raw_stderr("x")
+    out.raw_stderr("y")
+    out.finish()
+
+
+def test_process_sighup_runs_finally_cleanup_and_exits_129(tmp_path: Path) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("hosts: [git.example.com]\n", encoding="utf-8")
+    ready, marker = tmp_path / "ready", tmp_path / "marker"
+    proc = _spawn([str(ready), str(marker), "status", "--config", str(cfg)], tmp_path, code=_SLOW)
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        proc.send_signal(signal.SIGHUP)
+        out, err = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 129 and marker.read_text() == "cleaned"
+    assert b"Traceback" not in err and out == b""

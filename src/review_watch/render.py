@@ -4,13 +4,13 @@ Discipline: ``--json`` prints at most one document, on stdout, built completely 
 byte is written; every human line is sanitized with :func:`sanitize.sanitize_text`; errors go to
 stderr in human mode and to stdout (as the envelope) with ``--json``. A closed reader (EPIPE) is
 silent: the stream is pointed at ``/dev/null`` and later writes are dropped, so the command's own
-exit code still decides the status. Colour never applies to external text (it is sanitized and
-the frame only colours its own fixed words).
+exit code still decides the status. So is every other output failure (a full disk, ``/dev/full``,
+a closed descriptor, which leaves the stream ``None``). Colour never applies to external text
+(it is sanitized and the frame only colours its own fixed words).
 """
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -23,14 +23,14 @@ PROG = "review-watch"
 _MAX_PROBLEM_LINES = 10
 
 
-def use_color(stream: TextIO, env: Mapping[str, str], *, json_mode: bool = False) -> bool:
+def use_color(stream: TextIO | None, env: Mapping[str, str], *, json_mode: bool = False) -> bool:
     """Colour only on a terminal, never with ``--json``, ``TERM=dumb`` or a non-empty NO_COLOR."""
     if json_mode or env.get("NO_COLOR"):
         return False
     if env.get("TERM") == "dumb":
         return False
     try:
-        return bool(stream.isatty())
+        return bool(stream.isatty())  # type: ignore[union-attr]
     except (AttributeError, ValueError):
         return False
 
@@ -50,7 +50,7 @@ def dump_document(data: Any) -> str:
 
 class Output:
     def __init__(
-        self, stdout: TextIO, stderr: TextIO, env: Mapping[str, str] | None = None
+        self, stdout: TextIO | None, stderr: TextIO | None, env: Mapping[str, str] | None = None
     ) -> None:
         self.stdout = stdout
         self.stderr = stderr
@@ -65,9 +65,9 @@ class Output:
 
     # --- low level ---------------------------------------------------------------------
 
-    def write(self, stream: TextIO, text: str) -> None:
-        """Write and flush ``text`` (UTF-8, whatever the locale); a closed reader is silent."""
-        if id(stream) in self._broken:
+    def write(self, stream: TextIO | None, text: str) -> None:
+        """Write and flush ``text`` (UTF-8, whatever the locale); a failed stream is silent."""
+        if stream is None or id(stream) in self._broken:
             return
         try:
             buffer = getattr(stream, "buffer", None)
@@ -78,11 +78,7 @@ class Output:
             else:
                 stream.write(text)
                 stream.flush()
-        except BrokenPipeError:
-            self._break(stream)
-        except OSError as exc:
-            if exc.errno != errno.EPIPE:
-                raise
+        except (OSError, ValueError):  # EPIPE, ENOSPC, EIO, a closed file: all the same to us
             self._break(stream)
 
     def _break(self, stream: TextIO) -> None:
@@ -98,14 +94,12 @@ class Output:
 
     def finish(self) -> None:
         for stream in (self.stdout, self.stderr):
-            if id(stream) in self._broken:
+            if stream is None or id(stream) in self._broken:
                 continue
             try:
                 stream.flush()
-            except BrokenPipeError:
-                self._break(stream)
             except (OSError, ValueError):
-                pass
+                self._break(stream)
 
     # --- lines -------------------------------------------------------------------------
 

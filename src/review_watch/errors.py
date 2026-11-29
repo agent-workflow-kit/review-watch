@@ -12,13 +12,14 @@ register a mapper with :func:`register_mapper` (for example the state store maps
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 from . import gateway
 from .config import ConfigError
-from .sanitize import LowerContractMismatch, is_valid_id, sanitize_text
+from .sanitize import ELLIPSIS, GRAMMARS, LowerContractMismatch, is_valid_id, sanitize_text
 from .store import RefAmbiguous, StoreCorrupt, StoreError, StoreInputError
 
 # code -> exit code (interface.md, Exit codes).
@@ -68,7 +69,24 @@ _CODE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 MESSAGE_MAX: Final = 512
 _HOOK_MAX: Final = 128
 _DETAIL_STRING_MAX: Final = 512
-_DETAIL_LIMITS: Final = {"key": 256, "path": 4096, "install": 256, "tool": 64}
+_DETAIL_LIMITS: Final = {
+    "key": 256,
+    "path": 4096,
+    "install": 256,
+    "tool": 64,
+    "required": 32,
+    "found": 32,
+}
+_MAX_SAFE_INT: Final = 2**53
+# schemas/defs.json round_state and sha (a test compares the states).
+ROUND_STATES: Final = frozenset(
+    {
+        "queued", "running", "escalated", "drafted", "stale", "posting", "posted", "failed",
+        "rejected", "closed",
+    }
+)  # fmt: skip
+_SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
+_DETAIL_STRING_KEYS: Final = ("key", "required", "install", "tool", "path")
 _DETAIL_LIST_MAX: Final = 50
 _DETAIL_DEPTH: Final = 3
 _MAX_DECISION_IDS: Final = 16
@@ -77,12 +95,28 @@ _MAX_DECISION_IDS: Final = 16
 def safe_line(text: object, maxlen: int) -> str:
     """One printable line of at most ``maxlen`` characters (marks and ellipsis included)."""
     raw = text if isinstance(text, str) else str(text)
-    limit = min(len(raw), maxlen)
-    out = sanitize_text(raw, limit=limit)
-    while len(out) > maxlen and limit > 0:
-        limit = limit // 2
-        out = sanitize_text(raw, limit=limit)
-    return out[:maxlen]
+    if maxlen <= 0:
+        return ""
+    pieces: list[str] = []
+    used = 0
+    for ch in raw:
+        piece = sanitize_text(ch, limit=None)
+        if used + len(piece) > maxlen:  # too long: keep maxlen - 1 characters and an ellipsis
+            while used > maxlen - 1:
+                used -= len(pieces.pop())
+            return "".join(pieces) + ELLIPSIS
+        pieces.append(piece)
+        used += len(piece)
+    return "".join(pieces)
+
+
+def _finite_number(value: object) -> bool:
+    """A JSON number that is safe to print: not a bool, finite, and not absurdly large."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return -_MAX_SAFE_INT <= value <= _MAX_SAFE_INT
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def _clean(value: Any, depth: int, maxlen: int = _DETAIL_STRING_MAX) -> Any:
@@ -91,7 +125,7 @@ def _clean(value: Any, depth: int, maxlen: int = _DETAIL_STRING_MAX) -> Any:
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, (int, float)):
-        return value
+        return value if _finite_number(value) else None
     if depth >= _DETAIL_DEPTH:
         return None
     if isinstance(value, Mapping):
@@ -105,6 +139,39 @@ def _clean(value: Any, depth: int, maxlen: int = _DETAIL_STRING_MAX) -> Any:
     if isinstance(value, (list, tuple)):
         return [_clean(v, depth + 1, maxlen) for v in list(value)[:_DETAIL_LIST_MAX]]
     return None
+
+
+def _clean_details(details: Any) -> dict[str, Any]:
+    """Sanitize ``details`` and keep the schema-defined keys only when they fit their grammar."""
+    cleaned = _clean(details, 0)
+    if not isinstance(cleaned, dict):
+        return {}
+    for key in _DETAIL_STRING_KEYS:
+        if key in cleaned and not isinstance(cleaned[key], str):
+            del cleaned[key]
+    if "found" in cleaned and not (cleaned["found"] is None or isinstance(cleaned["found"], str)):
+        del cleaned["found"]
+    if "head_sha" in cleaned and not (
+        isinstance(cleaned["head_sha"], str) and _SHA_RE.fullmatch(cleaned["head_sha"])
+    ):
+        del cleaned["head_sha"]
+    if "state" in cleaned and cleaned["state"] not in ROUND_STATES:
+        del cleaned["state"]
+    if "hosts" in cleaned:
+        hosts = cleaned["hosts"]
+        if isinstance(hosts, list):
+            cleaned["hosts"] = [
+                {"host": h["host"], "code": h["code"]}
+                for h in hosts
+                if isinstance(h, dict)
+                and isinstance(h.get("host"), str)
+                and GRAMMARS["host"].fullmatch(h["host"])
+                and isinstance(h.get("code"), str)
+                and _CODE_RE.fullmatch(h["code"])
+            ]
+        else:
+            del cleaned["hosts"]
+    return cleaned
 
 
 class CliError(Exception):
@@ -136,7 +203,7 @@ class CliError(Exception):
         self.code = code
         self.message = safe_line(message, MESSAGE_MAX)
         self.reason = reason
-        self.details = _clean(details, 0) if details else {}
+        self.details = _clean_details(details) if details else {}
         self._lower = {
             "retry_after": retry_after,
             "lower_tool": lower_tool,
@@ -159,7 +226,7 @@ class CliError(Exception):
         if self.reason is not None:
             body["reason"] = self.reason
         if self.details:
-            body["details"] = _clean(self.details, 0)
+            body["details"] = _clean_details(self.details)
         body.update(self._sibling_fields())
         return {"error": body}
 
@@ -167,11 +234,7 @@ class CliError(Exception):
         f = self._lower
         out: dict[str, Any] = {}
         retry_after = f["retry_after"]
-        if (
-            isinstance(retry_after, (int, float))
-            and not isinstance(retry_after, bool)
-            and retry_after >= 0
-        ):
+        if _finite_number(retry_after) and retry_after >= 0:
             out["retry_after"] = retry_after
         if f["lower_tool"] in LOWER_TOOLS:
             out["lower_tool"] = f["lower_tool"]
@@ -226,6 +289,41 @@ def _lower_contract(exc: LowerContractMismatch) -> CliError:
     )
 
 
+_STORE_MESSAGES: Final = {
+    "store_missing": "no state store found",
+    "store_corrupt": "the state store is damaged or is not a review-watch database",
+    "store_outdated": "the state store is older than this review-watch; run poll to migrate it",
+    "migration_failed": "a state store migration failed and was rolled back",
+    "store_busy": "the state store is busy",
+    "store_read_only": "the state store is read-only",
+    "store_disk_full": "no space left for the state store",
+    "store_io": "the state store could not be read or written",
+    "symlink": "a state path is a symbolic link",
+    "not_owner": "a state path is not owned by you",
+    "writable_by_others": "a state path is writable by others",
+    "not_a_directory": "a state path is not a directory",
+    "not_a_file": "a state path is not a file",
+    "newer_schema": "the state store was written by a newer review-watch",
+    "inaccessible": "a state path cannot be accessed",
+    "invalid_draft": "the draft revision is over the allowed bounds",
+    "usage": "invalid input",
+}
+_STORE_CODE_MESSAGES: Final = {
+    "not_found": "not found",
+    "ambiguous": "the id prefix matches more than one item",
+    "usage": "invalid input",
+    "failed": "the state store failed",
+    "state_unsafe": "the state store location is unsafe",
+}
+
+
+def _store_message(code: str, reason: str | None) -> str:
+    """A fixed message per reason: the store's own text can carry OS and SQLite text."""
+    if reason in _STORE_MESSAGES:
+        return _STORE_MESSAGES[reason]
+    return _STORE_CODE_MESSAGES.get(code, "the state store failed")
+
+
 def _store_error(exc: StoreError) -> CliError:
     """The store carries its envelope ``code``, ``reason`` and ``details``; the finer reasons it
     keeps for logs (``not_a_database`` and the like) are reported as ``store_corrupt``."""
@@ -239,12 +337,18 @@ def _store_error(exc: StoreError) -> CliError:
     details = dict(exc.details)
     if isinstance(exc, RefAmbiguous):
         details["candidates"] = exc.candidates
-    return CliError(exc.code, str(exc), reason=reason, details=details or None)
+    message = _store_message(exc.code, reason)
+    return CliError(exc.code, message, reason=reason, details=details or None)
 
 
 register_mapper(StoreError, _store_error)
 register_mapper(ConfigError, _config_error)
 register_mapper(LowerContractMismatch, _lower_contract)
+
+
+def fallback_error() -> CliError:
+    """The fixed envelope used when the real one cannot be built or printed."""
+    return CliError("internal", "internal error")
 
 
 def internal_error(exc: BaseException) -> CliError:

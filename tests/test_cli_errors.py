@@ -357,3 +357,85 @@ def test_an_internal_store_error_hides_its_text() -> None:
 def test_ambiguous_candidates_are_listed() -> None:
     err = to_cli_error(store.RefAmbiguous("two", candidates=["rw-aaaaaaaa", "rw-aaaabbbb"]))
     assert err.envelope()["error"]["details"]["candidates"] == ["rw-aaaaaaaa", "rw-aaaabbbb"]
+
+
+# --- round 1 review fixes ----------------------------------------------------------------
+
+
+def test_safe_line_truncates_to_exactly_maxlen() -> None:
+    assert errors.safe_line("a" * 512, 512) == "a" * 512
+    out = errors.safe_line("a" * 513, 512)
+    assert len(out) == 512 and out == "a" * 511 + "…"
+    marked = errors.safe_line("\x1b" * 100, 20)
+    assert len(marked) <= 20 and marked.endswith("…") and "\x1b" not in marked
+    assert errors.safe_line("a" * 10, 0) == ""
+
+
+def test_non_finite_numbers_are_dropped_from_details_and_retry_after() -> None:
+    err = CliError(
+        "failed",
+        "x",
+        reason="lower_failed",
+        details={"f": float("inf"), "n": float("nan"), "big": 10**5000, "ok": 3, "l": [1.5]},
+        retry_after=float("inf"),
+    )
+    body = err.envelope()["error"]
+    assert body["details"] == {"f": None, "n": None, "big": None, "ok": 3, "l": [1.5]}
+    assert "retry_after" not in body
+    for bad in (float("nan"), 10**5000, -1, True):
+        assert "retry_after" not in CliError("failed", "x", retry_after=bad).envelope()["error"]
+    assert CliError("failed", "x", retry_after=1.5).envelope()["error"]["retry_after"] == 1.5
+    errors_json = __import__("json").dumps(err.envelope(), allow_nan=False)
+    assert errors_json
+
+
+def test_known_round_states_are_the_schema_states() -> None:
+    assert errors.ROUND_STATES == frozenset(load_schema("defs")["$defs"]["round_state"]["enum"])
+
+
+_HOSTILE_DETAILS = [
+    {"head_sha": "zz", "state": "bogus", "hosts": "x", "required": "r" * 99, "found": "f" * 99},
+    {"head_sha": 5, "state": 5, "hosts": [1, None, "a", {"host": "BAD HOST", "code": "x"}]},
+    {"hosts": [{"host": "git.example.com", "code": "Not Ok"}, {"host": "a.b:99999999"}]},
+    {"hosts": [{"host": "git.example.com", "code": "timeout", "extra": "x"}] * 80},
+    {"head_sha": "a" * 40, "state": "drafted", "found": None, "required": "ok", "key": 3},
+    {"key": ["x"], "path": {"a": 1}, "install": 4, "tool": 5.5, "found": 7},
+    {"head_sha": "A" * 40, "state": "Drafted\n", "tool": "t" * 500, "install": "i" * 900},
+]
+
+
+@pytest.mark.parametrize("details", _HOSTILE_DETAILS)
+def test_hostile_details_still_validate_against_the_error_schema(details: dict) -> None:
+    err = CliError("failed", "x", reason="lower_failed", details=details)
+    assert_valid(err.envelope(), "cli/error")
+
+
+def test_valid_schema_details_are_kept() -> None:
+    details = {
+        "head_sha": "a" * 40,
+        "state": "drafted",
+        "hosts": [{"host": "git.example.com:8443", "code": "timeout"}],
+        "required": "x",
+        "found": None,
+    }
+    body = CliError("failed", "x", reason="all_hosts_failed", details=details).envelope()["error"]
+    assert body["details"] == details
+
+
+def test_store_error_text_is_never_echoed() -> None:
+    secret = "ENOSPC /home/someone/.secret/state.db: password=hunter2"
+    for exc in (
+        store.StoreIOError(secret, reason="store_disk_full"),
+        store.StoreIOError(secret),
+        store.StoreMissing(secret),
+        store.StoreCorrupt(secret, reason="open_failed"),
+        store.StoreBusy(secret),
+        store.StateUnsafe(secret, reason="symlink"),
+        store.RefNotFound(secret),
+        store.BadRef(secret),
+        store.RevisionLimit(secret),
+        store.RefAmbiguous(secret, candidates=["rw-aaaaaaaa"]),
+    ):
+        err = to_cli_error(exc)
+        assert "hunter2" not in repr(err.envelope()) and err.message
+        assert_valid(err.envelope(), "cli/error")
