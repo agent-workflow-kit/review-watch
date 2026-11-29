@@ -218,6 +218,11 @@ def ci_runs_live(text: str) -> bool:
 
 
 def test_ci_does_not_run_live_tests() -> None:
+    """No workflow in this repo selects live tests.
+
+    The caller workflows delegate to awkit-ci, so this only checks what is visible here; the
+    live-skip collection hook in conftest is the real backstop.
+    """
     workflows = [
         *(ROOT / ".github" / "workflows").glob("*.yml"),
         *(ROOT / ".github" / "workflows").glob("*.yaml"),
@@ -239,7 +244,9 @@ def _makefile() -> str:
 
 def _recipe(makefile: str, target: str) -> str:
     lines = makefile.splitlines()
-    start = lines.index(f"{target}:")
+    starts = [i for i, ln in enumerate(lines) if re.match(rf"{re.escape(target)}:(\s|$)", ln)]
+    assert starts, f"Makefile has no `{target}:` rule"
+    start = starts[0]
     body: list[str] = []
     for line in lines[start + 1 :]:
         if not line.startswith("\t"):
@@ -272,6 +279,19 @@ def test_makefile_uses_locked_uv_run() -> None:
 def test_version_matches_pyproject() -> None:
     cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert review_watch.__version__ == cfg["project"]["version"]
+    assert review_watch.__version__ == importlib.metadata.version("review-watch")
+
+
+def test_version_falls_back_when_metadata_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(_name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    try:
+        assert importlib.reload(review_watch).__version__ == "0+unknown"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(review_watch)
     assert review_watch.__version__ == importlib.metadata.version("review-watch")
 
 
@@ -358,6 +378,29 @@ def test_guard_refuses_shell_string_and_executable() -> None:
         subprocess.run("crontab -l", shell=True, check=False)
     with pytest.raises(AssertionError):
         subprocess.run(["x"], executable="/usr/bin/tmux", check=False)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["sh", "-c", "crontab -l"], ["env", "tmux", "ls"], ["nohup", "crontab", "-l"]],
+)
+def test_guard_refuses_wrapped_tools(argv: list[str]) -> None:
+    with pytest.raises(AssertionError, match="must not run"):
+        subprocess.run(argv, check=False)
+
+
+@pytest.mark.parametrize(
+    "command", ["crontab -l", "FOO=1 crontab -l", "cd x && tmux ls", "true;launchctl list"]
+)
+def test_guard_refuses_shell_commands(command: str) -> None:
+    with pytest.raises(AssertionError, match="must not run"):
+        subprocess.run(command, shell=True, check=False)
+    with pytest.raises(AssertionError, match="must not run"):
+        subprocess.run([command], shell=True, check=False)
+
+
+def test_guard_allows_benign_wrapped_command() -> None:
+    assert subprocess.run(["sh", "-c", "true"], check=False).returncode == 0
 
 
 def test_guard_allows_ordinary_programs() -> None:

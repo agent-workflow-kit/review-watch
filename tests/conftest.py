@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -96,28 +98,67 @@ def _program_basename(arg: object) -> str | None:
     return None
 
 
+# Programs that run another program given as a later argument.
+_WRAPPER_PROGRAMS = frozenset(
+    {"sh", "bash", "zsh", "dash", "env", "nohup", "sudo", "command", "xargs", "exec", "time",
+     "timeout", "nice"}
+)  # fmt: skip
+_COMMAND_SEPARATORS = re.compile(r"[\s;&|]+")
+
+
+def _scan_text(text: str) -> str | None:
+    """First state-changing tool named by any command word in a shell-ish string."""
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        words = text.split()
+    for word in words:
+        for piece in _COMMAND_SEPARATORS.split(word):
+            name = Path(piece).name if piece else None
+            if name in STATE_CHANGING_TOOLS:
+                return name
+    return None
+
+
+def _scan_tokens(tokens: list[str]) -> str | None:
+    for token in tokens:
+        if (name := _scan_text(token)) is not None:
+            return name
+    return None
+
+
 def refuse_state_changing_tool(
     args: object, shell: bool = False, executable: object = None
 ) -> None:
     """Raise AssertionError when a spawn would run crontab, tmux, ssh-add or launchctl.
 
-    Backstop only: it hooks subprocess.Popen (so run/check_output/call too). os.system and
-    os.exec* are covered only by the AST import test in test_layout.py.
+    Backstop only: it hooks subprocess.Popen (so run/check_output/call too). Shell strings,
+    shell=True lists and wrapper programs (sh -c, env, nohup, sudo, ...) are scanned token by
+    token, so it errs toward refusing. os.system and os.exec* are covered only by the AST
+    import test in test_layout.py.
     """
+    found: str | None = None
     candidates: list[object] = [executable]
+    tokens: list[str] = []
     if isinstance(args, (list, tuple)):
         candidates.append(args[0] if args else None)
-    elif shell and isinstance(args, (str, bytes)):
-        text = os.fsdecode(args).split()
-        candidates.append(text[0] if text else None)
-    else:
-        candidates.append(args)
+        tokens = [os.fsdecode(a) for a in args if isinstance(a, (str, bytes, os.PathLike))]
+        head = _program_basename(args[0]) if args else None
+        if shell or head in _WRAPPER_PROGRAMS:
+            found = _scan_tokens(tokens)
+    elif isinstance(args, (str, bytes, os.PathLike)):
+        text = os.fsdecode(args)
+        if shell:
+            found = _scan_text(text)
+        else:
+            candidates.append(args)
     for candidate in candidates:
-        if candidate is None:
-            continue
-        name = _program_basename(candidate)
-        if name in STATE_CHANGING_TOOLS:
-            raise AssertionError(f"tests must not run {name!r}; use a fake from the gateway")
+        if found is None and candidate is not None:
+            name = _program_basename(candidate)
+            if name in STATE_CHANGING_TOOLS:
+                found = name
+    if found is not None:
+        raise AssertionError(f"tests must not run {found!r}; use a fake from the gateway")
 
 
 @pytest.fixture(autouse=True)
