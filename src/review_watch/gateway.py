@@ -12,7 +12,7 @@ real and fake calls alike:
 - a call returns when its leader exits. Descendants that outlive the leader and keep its output
   pipes open are expected (``review-run run --no-wait`` leaves its agent running on purpose):
   the gateway drains what is readable for a short grace, closes the pipes and does not kill
-  them. Whether a hook may leave survivors is decided with the hooks (todo(#26));
+  them. Hooks leave survivors alone too (decided in ``hooks``: not killed);
 - text is decoded as UTF-8 with ``surrogateescape``, never the caller's locale;
 - state-changing tools (crontab, tmux, ssh-add, launchctl) and git-config writes are refused
   before a backend sees the call (``GatewayRefusal``); only the typed ``crontab_*`` calls may
@@ -24,9 +24,8 @@ Failures that are not a child's own exit status come back typed (``Outcome``), n
 exceptions: a timeout, a cancellation, an output over the cap, a missing program. Programming
 errors (a bad argv, a refused tool, an invalid limit) raise ``GatewayRefusal``. Callers on paths
 that carry user configuration (hooks, argv built from config) must catch it and turn it into a
-logged failure of that object; todo(#26): catch GatewayRefusal from run() and log it as a hook
-failure. Detached or async hook mode (interface.md "async") is also a #26 seam: todo(#26): async
-detached hook mode.
+logged failure of that object (``hooks.run_hook`` does). Async hooks run on worker threads of
+``hooks.OutboxDeliverer``, supervised by their timeout.
 
 The library installs no signal handlers. A SIGTERM or SIGHUP to the parent orphans captured
 children (``finally`` cleanup does not run on the default action); the CLI entry installs
@@ -781,8 +780,7 @@ def run(
     (seconds, at most 86400) is required. ``env`` is merged over the inherited environment (names
     are validated like ``jobs.pass_env``). ``cancel``: setting the event kills the group and
     returns ``Outcome.CANCELLED``. Prefer the typed calls below; this is the generic seam (hooks
-    use it, todo(#26)). Detached or async hooks are a #26 seam: todo(#26): async detached hook
-    mode.
+    use it).
     """
     merged = None if env is None else {**inherited_env(), **_check_env(env)}
     return _call(

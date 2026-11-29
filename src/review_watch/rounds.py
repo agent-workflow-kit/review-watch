@@ -58,7 +58,8 @@ Seams
   ``held`` with one escalation episode.
 * ``post-attention`` (#26): outcomes list :class:`Attention` records, already deduplicated
   (``round_limit`` once per item until a round is created). The hook runner enqueues them in
-  the same call that sees ``logged`` (todo(#26): make that atomic with the record).
+  the same call that sees ``logged`` (``hooks.enqueue_outcome``); ``hooks.reconcile_attention``
+  closes the crash window between the record and the enqueue (#26).
 * Tier (#33): the caller passes the creation tier and reasons (:func:`failed_read_tier` is the
   fail-closed value for a failed ``forgectl files`` read).
 * Launch capacity and the daily limit are not creation checks (#22, #25).
@@ -368,7 +369,7 @@ class Attention:
     reason: str
     object_type: str
     object_id: str
-    details: Mapping[str, str] = field(default_factory=dict)
+    details: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1246,11 +1247,9 @@ class Rounds:
         written = self._note_refusal(item, outcome.reason, self._stamp(item), outcome.decision_ids)
         attention: tuple[Attention, ...] = ()
         if written and outcome.reason == "round_limit":
-            # todo(#26): the attention is returned, not enqueued here: its stored payload needs
-            # the repo id and labels that only the hook runner knows. The caller must enqueue it
-            # in the same call that sees ``logged``; a crash in between loses it for good (the
-            # record dedupes the next cycle). #26 closes the gap, for example by passing the
-            # runner's enqueue in so it runs inside this transaction.
+            # The attention is returned, not enqueued here: its stored payload needs the repo
+            # id and labels that only the hook runner knows (``hooks.enqueue_outcome``); a crash
+            # in between is closed by ``hooks.reconcile_attention`` (#26).
             attention = (Attention("round_limit", "item", item.id, {}),)
         return NotCreated(
             outcome.item_id,

@@ -154,7 +154,7 @@ _REPO_RE: Final = re.compile(_HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
 _PR_RE: Final = re.compile(_HOST + r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}")
 _SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
 _DRAFT_RE: Final = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
-_ACTOR_RE: Final = re.compile(r"(?:human|auto):[A-Za-z0-9._@-]{1,64}")
+_ACTOR_RE: Final = re.compile(r"(human|auto):[A-Za-z0-9._@-]{1,64}")
 _REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _TIER_REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
@@ -449,9 +449,7 @@ def enqueue_attention(store: Store, attention: Attention) -> str:
         return store.enqueue_outbox(None, "post-attention", body, host=attention.object_id)
     if attention.object_type == "item":
         return store.enqueue_outbox(attention.object_id, "post-attention", body)
-    return store.enqueue_outbox(
-        body["item"], "post-attention", body, round_id=attention.object_id
-    )
+    return store.enqueue_outbox(body["item"], "post-attention", body, round_id=attention.object_id)
 
 
 def enqueue_post_draft(
@@ -1104,4 +1102,3 @@ class OutboxDeliverer:
         self.store.mark_outbox_delivered(row.event_id)
         self.recorder.warning("hook_" + code, row.hook)
         report.dead += 1
-

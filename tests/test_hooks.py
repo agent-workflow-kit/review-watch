@@ -248,9 +248,7 @@ def test_post_draft_and_post_post_payloads_validate(db: Store) -> None:
         ("submit_failed", {"code": "tool_missing"}),
     ],
 )
-def test_attention_round_payloads_validate(
-    db: Store, reason: str, details: dict[str, Any]
-) -> None:
+def test_attention_round_payloads_validate(db: Store, reason: str, details: dict[str, Any]) -> None:
     item_id = mk_item(db)
     rid = mk_round(db, item_id)
     body = hooks.attention_body(db, rz.Attention(reason, "round", rid, details))
@@ -379,9 +377,7 @@ def test_survivors_after_a_normal_exit_do_not_hold_the_call(tmp_path: Path) -> N
     """Decision: the leader's exit ends the hook; survivors are left alone (not killed)."""
     cmd = "sleep 3 >/dev/null 2>&1 & exit 0"
     start = time.monotonic()
-    run = hooks.run_hook(
-        spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1"
-    )
+    run = hooks.run_hook(spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1")
     assert run.exit_code == 0
     assert time.monotonic() - start < 2.9
 
@@ -394,9 +390,7 @@ def test_huge_stdout_is_cut_and_the_hook_fails(tmp_path: Path) -> None:
         ),
     )
     start = time.monotonic()
-    run = hooks.run_hook(
-        spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1"
-    )
+    run = hooks.run_hook(spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1")
     assert time.monotonic() - start < 15
     assert run.outcome == "output_too_large" and not run.ok
 
@@ -410,9 +404,7 @@ sys.stdout.buffer.write(b"\x00\x01\x02 not json \xff")
 sys.exit(3)
 """,
     )
-    run = hooks.run_hook(
-        spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1"
-    )
+    run = hooks.run_hook(spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1")
     assert run.exit_code == 3
     for raw in ("\x1b", "\x07", "‮", "\n"):
         assert raw not in run.stderr
@@ -633,7 +625,9 @@ def test_runner_with_real_round_creation_veto_and_hold(
 ) -> None:
     item_id = mk_item(db, 1)
     item = book.items.get(item_id)
-    veto = hooks.PreRoundRunner(hook_set(pre(tmp_path, 'print(\'{"decision_id":"v1"}\'); sys.exit(1)')), repo=REPO)
+    veto = hooks.PreRoundRunner(
+        hook_set(pre(tmp_path, 'print(\'{"decision_id":"v1"}\'); sys.exit(1)')), repo=REPO
+    )
     out = book.create(
         item_id,
         "first_sight",
@@ -808,9 +802,7 @@ def seed_drafts(db: Store, count: int = 1) -> list[str]:
     return ids
 
 
-def deliverer(
-    db: Store, leases: lz.Leases, hs: hooks.HookSet, **kw: Any
-) -> hooks.OutboxDeliverer:
+def deliverer(db: Store, leases: lz.Leases, hs: hooks.HookSet, **kw: Any) -> hooks.OutboxDeliverer:
     return hooks.OutboxDeliverer(db, leases, hs, **kw)
 
 
@@ -852,9 +844,7 @@ def test_every_configured_hook_runs_for_an_event(
     assert len(recorder_lines(o1)) == 1 and len(recorder_lines(o2)) == 1
 
 
-def test_no_configured_hook_marks_delivered_without_running(
-    db: Store, leases: lz.Leases
-) -> None:
+def test_no_configured_hook_marks_delivered_without_running(db: Store, leases: lz.Leases) -> None:
     seed_drafts(db, 2)
     report = deliverer(db, leases, hook_set()).run()
     assert report.delivered == 2 and report.no_hooks == 2
@@ -975,9 +965,7 @@ def test_a_hook_timeout_bounds_the_pass_and_is_a_failure(
     assert report.failed == 1 and len(db.pending_outbox(10)) == 1
 
 
-def test_a_refused_hook_command_is_a_delivery_failure(
-    db: Store, leases: lz.Leases
-) -> None:
+def test_a_refused_hook_command_is_a_delivery_failure(db: Store, leases: lz.Leases) -> None:
     seed_drafts(db)
     report = deliverer(db, leases, hook_set(spec("crontab -l"))).run()
     assert report.failed == 1
@@ -996,9 +984,7 @@ open({str(stamps)!r}, "a").write(f"{{a}} {{time.monotonic()}}\\n")
     c1 = script(tmp_path, body, "a1.py")
     c2 = script(tmp_path, body, "a2.py")
     start = time.monotonic()
-    report = deliverer(
-        db, leases, hook_set(spec(c1, is_async=True), spec(c2, is_async=True))
-    ).run()
+    report = deliverer(db, leases, hook_set(spec(c1, is_async=True), spec(c2, is_async=True))).run()
     elapsed = time.monotonic() - start
     assert report.delivered == 1
     first, second = (tuple(float(x) for x in ln.split()) for ln in recorder_lines(stamps))
@@ -1048,8 +1034,12 @@ def test_delivery_failure_of_the_log_sink_does_not_lose_the_row(
 def test_event_ids_count_per_object_and_hook(db: Store) -> None:
     item_id = mk_item(db)
     rid = mk_round(db, item_id)
-    first = hooks.enqueue_attention(db, rz.Attention("escalated", "round", rid, {"kind": "session"}))
-    second = hooks.enqueue_attention(db, rz.Attention("escalated", "round", rid, {"kind": "session"}))
+    first = hooks.enqueue_attention(
+        db, rz.Attention("escalated", "round", rid, {"kind": "session"})
+    )
+    second = hooks.enqueue_attention(
+        db, rz.Attention("escalated", "round", rid, {"kind": "session"})
+    )
     assert first.endswith("-post-attention-1") and second.endswith("-post-attention-2")
 
 
@@ -1143,3 +1133,51 @@ time.sleep(30)
         report = d.run()
         assert report.delivered == 1
         assert recorder_lines(out2) == ids
+
+
+# --- pins and hostile stored rows -----------------------------------------------------------
+
+
+def test_constants_equal_the_schemas() -> None:
+    defs = schema_helpers.load_schema("defs")["$defs"]
+    assert set(defs["attention_reason"]["enum"]) == set(hooks.ATTENTION_REASONS)
+    assert tuple(defs["trigger"]["enum"]) == hooks._TRIGGERS
+    assert tuple(defs["hook_name"]["enum"]) == hooks.HOOK_NAMES
+    assert tuple(defs["stale_reason"]["enum"]) == hooks._STALE_REASONS
+    assert tuple(defs["verdict"]["enum"]) == hooks._VERDICTS
+    assert tuple(defs["coverage_status"]["enum"]) == hooks._COVERAGE
+    assert set(defs["severity_counts"]["properties"]) == set(hooks._SEVERITIES)
+    details = schema_helpers.load_schema("hooks/post-attention")["properties"]["details"]
+    assert tuple(details["properties"]["kind"]["oneOf"][0]["enum"]) == hooks._KINDS
+    assert tuple(details["properties"]["code"]["oneOf"][0]["enum"]) == hooks._CODES
+    for name, regex in (("repo_id", hooks._REPO_RE), ("pr", hooks._PR_RE)):
+        assert defs[name]["pattern"] == f"^{regex.pattern}$"
+    assert defs["sha"]["pattern"] == f"^{hooks._SHA_RE.pattern}$"
+    assert defs["draft_id"]["pattern"] == f"^{hooks._DRAFT_RE.pattern}$"
+    assert defs["actor"]["pattern"] == f"^{hooks._ACTOR_RE.pattern}$"
+
+
+def test_a_stored_row_with_a_foreign_shape_goes_dead_and_blocks_nothing(
+    db: Store, leases: lz.Leases, tmp_path: Path
+) -> None:
+    item_id = mk_item(db)
+    db.enqueue_outbox(item_id, "post-draft", {"hook": "post-draft", "extra": "text"})
+    seed_drafts(db)  # a second item, a good row
+    cmd, out = appender(tmp_path)
+    report = deliverer(db, leases, hook_set(spec(cmd))).run()
+    assert report.dead == 1 and report.delivered == 1
+    assert db.pending_outbox(10) == []
+    assert len(recorder_lines(out)) == 1
+
+
+def test_a_hook_cannot_change_the_stored_document_it_was_given(
+    db: Store, leases: lz.Leases, tmp_path: Path
+) -> None:
+    ids = seed_drafts(db)
+    cmd = script(tmp_path, "sys.stdin.read(); open(os.environ['HOME'] + '/x', 'w').write('hi')")
+    deliverer(db, leases, hook_set(spec(cmd))).run()
+    assert db.pending_outbox(10) == []
+    assert ids  # delivered; the stored body has no event_id of its own
+    assert "event_id" not in json.loads(
+        db.conn.execute("SELECT data FROM events WHERE hook = 'post-draft'").fetchone()[0]
+    )
