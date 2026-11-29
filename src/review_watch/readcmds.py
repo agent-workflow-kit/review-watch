@@ -14,13 +14,17 @@ import re
 import time
 from typing import Any, Final
 
-from . import pollstate, views
+from . import gateway, pollstate, views
 from .command import CommandResult, Context
 from .discover import check_repo_filter
 from .errors import CliError, usage_error
-from .log import PR_RE
+from .finalize import Finalizer, FinalizeSettings
+from .items import Items
+from .leases import Leases
+from .log import EVENT_REQUIRED, EVENT_SPECS, PR_RE, LogRecordInvalid
+from .rounds import Rounds
 from .sanitize import GRAMMARS, dumps_ascii, sanitize_text
-from .store import RefNotFound, Store, StoreCorrupt
+from .store import RefNotFound, Store, StoreBusy, StoreCorrupt
 
 _KNOWN_STATES: Final = frozenset(views.ITEM_STATES) | frozenset(views.ROUND_STATES)
 
@@ -85,7 +89,41 @@ def _resolve(store: Store, ctx: Context) -> tuple[str, int | None]:
     return store.resolve_item_ref(ref), ctx.args.round
 
 
+def _finalize(ctx: Context, round_id: str) -> str:
+    """Finalize one round (interface: ``show``): ``done``, ``busy`` (the round's lease is held or
+    lost meanwhile, the store is busy, or the finalize was deferred because a tool decided nothing:
+    the stored row is printed) or ``skipped``. Finalizing writes, so the store is opened writable
+    here and only here."""
+    try:
+        with Store.open() as writable:
+            leases = Leases(writable)
+            rounds = Rounds(writable, leases, Items(writable))
+            finalizer = Finalizer(
+                writable,
+                leases,
+                rounds,
+                FinalizeSettings.from_config(ctx.config, writable.root),
+                ctx.config,
+            )
+            result = finalizer.finalize(round_id)
+    except StoreBusy:  # another writer holds the store: print what is stored
+        return "busy"
+    if result.status in ("busy", "lease_lost", "deferred"):
+        return "busy"
+    return "skipped" if result.status == "skipped" else "done"
+
+
 def show_command(ctx: Context) -> CommandResult:
+    """One read-only snapshot, unless a ``running`` or ``escalated`` round is finalized first
+    (without ``--no-refresh``): then the view is read again after the finalize."""
+    result, target = _show_view(ctx, None)
+    if target is None:
+        return result
+    return _show_view(ctx, _finalize(ctx, target))[0]
+
+
+def _show_view(ctx: Context, finalize: str | None) -> tuple[CommandResult, str | None]:
+    """The view, and the round to finalize first when ``finalize`` is None and one is due."""
     args = ctx.args
     with Store.open(readonly=True) as store, store.read_snapshot():
         item_id, n = _resolve(store, ctx)
@@ -99,8 +137,16 @@ def show_command(ctx: Context) -> CommandResult:
             rnd = views.round_by_n(conn, item_id, n)
             if rnd is None:
                 raise CliError("not_found", f"item {item_id} has no round {n}")
+        refresh = (
+            rnd is not None
+            and finalize is None
+            and not args.no_refresh
+            and rnd["state"] in ("running", "escalated")
+        )
+        if refresh and rnd is not None:
+            return CommandResult(None), str(rnd["id"])
         if args.draft:
-            return _draft(store, rnd)
+            return _draft(store, rnd), None
         revisions = (
             []
             if rnd is None
@@ -119,19 +165,15 @@ def show_command(ctx: Context) -> CommandResult:
         hooks = [] if rnd is None else views.hook_records(store, item_id, rnd["n"])
         max_rounds = ctx.config.for_repo(item["repo"]).max_rounds
         actions = views.next_actions(conn, item, rnd, max_rounds)
-    # TODO(#28): finalize a running or escalated round first with
-    # ``finalize.Finalizer.finalize`` (#23; needs a writable store and the round's lease); until
-    # then nothing is finalized and the stored row is printed.
-    finalize = None if rnd is None else "skipped"
     data = {
         "item": item,
         "round": rnd,
         "revisions": revisions,
         "hooks": hooks,
         "next_actions": actions,
-        "finalize": finalize,
+        "finalize": None if rnd is None else (finalize or "skipped"),
     }
-    return CommandResult(data, _show_lines(item, rnd, revisions, hooks, actions))
+    return CommandResult(data, _show_lines(item, rnd, revisions, hooks, actions)), None
 
 
 def _draft(store: Store, rnd: dict[str, Any] | None) -> CommandResult:
@@ -345,3 +387,85 @@ def _status_lines(data: dict[str, Any], undecided: dict[str, int]) -> list[str]:
         lines.append(f"config key matches no seen repo: {_s(key)}")
     lines.append("gatectl: " + data["gatectl"])
     return lines
+
+
+# --- logs ---------------------------------------------------------------------------------
+
+LOGS_DEFAULT_LIMIT: Final = 200
+MAX_RUNS_SHOWN: Final = 20
+MAX_RUN_BYTES: Final = 1 << 20
+
+
+def _event_record(event: Any) -> dict[str, Any] | None:
+    """One stored event as the ``log.jsonl`` record it mirrors, or None when it does not fit the
+    record's grammar (a row that the log would refuse is not shown as if it were a record)."""
+    specs = EVENT_SPECS.get(event.kind)
+    if specs is None or not isinstance(event.data, dict) or set(event.data) - set(specs):
+        return None
+    try:
+        body = {k: specs[k].check(v, k) for k, v in event.data.items()}
+    except LogRecordInvalid:
+        return None
+    if any(name not in body for name in EVENT_REQUIRED[event.kind]):
+        return None
+    return {"ts": event.ts, "level": event.level, "event": event.kind, **body}
+
+
+def _run_view(ctx: Context, run_id: str) -> dict[str, Any] | None:
+    """``review-run show <run> --no-refresh --json``, passed through. Anything that does not come
+    back as one small JSON object is left out (the output is untrusted and capped)."""
+    result = gateway.review_run(
+        ctx.config.settings.review_run_cmd, ["show", run_id, "--no-refresh", "--json"]
+    )
+    if result.outcome is not gateway.Outcome.EXITED or result.returncode != 0:
+        return None
+    if len(result.stdout) > MAX_RUN_BYTES:
+        return None
+    try:
+        doc = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def logs_command(ctx: Context) -> CommandResult:
+    args = ctx.args
+    limit = args.limit if args.limit is not None else LOGS_DEFAULT_LIMIT
+    with Store.open(readonly=True) as store, store.read_snapshot():
+        item_id, n = _resolve(store, ctx)
+        if n is not None and views.round_by_n(store.conn, item_id, n) is None:
+            raise CliError("not_found", f"item {item_id} has no round {n}")
+        stored = store.list_events(item_id, round_n=n, limit=limit)
+        run_ids: list[str] = []
+        if args.run:
+            for rnd in views.rounds_of_item(store.conn, item_id):
+                if n is not None and rnd["n"] != n:
+                    continue
+                for run_id in [*rnd["run_ids"], rnd["run_id"]]:
+                    if isinstance(run_id, str) and run_id not in run_ids:
+                        run_ids.append(run_id)
+    records = [r for r in (_event_record(e) for e in stored) if r is not None]
+    runs: list[dict[str, Any]] = []
+    not_shown = max(0, len(run_ids) - MAX_RUNS_SHOWN)
+    for run_id in run_ids[:MAX_RUNS_SHOWN]:
+        shown = _run_view(ctx, run_id)
+        if shown is not None:
+            runs.append(shown)
+    lines = [_log_line(r) for r in records]
+    dropped = len(stored) - len(records)
+    if dropped:
+        lines.append(f"{dropped} stored event(s) not shown (not valid log records)")
+    for run in runs:
+        lines.append("run: " + _s(dumps_ascii(run), 1024))
+    if not_shown:
+        lines.append(f"{not_shown} run(s) not shown (at most {MAX_RUNS_SHOWN} are fetched)")
+    return CommandResult({"item": item_id, "events": records, "runs": runs}, lines)
+
+
+def _log_line(record: dict[str, Any]) -> str:
+    rest = " ".join(
+        f"{k}={_s(json.dumps(v, ensure_ascii=True), 96)}"
+        for k, v in record.items()
+        if k not in ("ts", "level", "event")
+    )
+    return f"{record['ts']} {record['level']} {record['event']} {rest}".rstrip()

@@ -161,7 +161,7 @@ class ConfigError(Exception):
 # --- value grammars --------------------------------------------------------------------
 # The host grammar is sanitize.GRAMMARS["host"] (equal to schemas/defs.json); the repo id grammar
 # is that host grammar plus the path part of defs.json repo_id.
-# todo(#4): sanitize.GRAMMARS has no repo id, login, policy name, host account id, queue, skill or
+# todo(#90): sanitize.GRAMMARS has no repo id, login, policy name, host account id, queue, skill or
 # env name grammar; these local copies match schemas/defs.json and move there when it grows them.
 _HOST = GRAMMARS["host"]
 _REPO_ID = re.compile(_HOST.pattern + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
@@ -174,11 +174,11 @@ _QUEUE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _ACTOR_NAME = re.compile(r"[A-Za-z0-9._@-]{1,64}")
 _CRON = re.compile(r"[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}")
-# todo(#6): tighten cron.schedule validation to the field grammar cron.valid_schedule enforces
+# todo(#90): tighten cron.schedule validation to the field grammar cron.valid_schedule enforces
 # (month and day names only in fields 4 and 5); `cron install` already refuses the rest.
 CRON_SCHEDULE = _CRON  # the one grammar for cron.schedule, --schedule and the block parser
 _TZ = re.compile(r"[A-Za-z0-9._/+-]{1,64}")
-# todo(#6): defs.json duration allows any number of digits; the loader caps them at 9.
+# todo(#90): defs.json duration allows any number of digits; the loader caps them at 9.
 _DURATION = re.compile(r"([0-9]{1,9})(ms|s|m|h|d)")
 # schemas/config.json gate.timeout and poll.deadline patterns, verbatim.
 _GATE_TIMEOUT = re.compile(r"(?:[1-9]|[1-9][0-9]|[1-5][0-9]{2}|600)s|(?:[1-9]|10)m")
@@ -292,7 +292,7 @@ def _repo_id(value: str) -> str:
     return value
 
 
-# todo(#6): the schema must cap hosts at 253 name characters with a port of 1 to 65535, and repo
+# todo(#90): the schema must cap hosts at 253 name characters with a port of 1 to 65535, and repo
 # ids at 512 characters (the loader enforces both; defs.json host and repo_id have no caps).
 Host = Annotated[str, AfterValidator(_host)]
 RepoId = Annotated[str, AfterValidator(_repo_id)]
@@ -333,7 +333,7 @@ def _refuse(message: str) -> Callable[[Any], Any]:
 
 
 class Me(_Model):
-    # todo(#6): the schema must allow name: null (the loader fills the OS username) and cap the
+    # todo(#90): the schema must allow name: null (the loader fills the OS username) and cap the
     # name at 64 characters of A-Za-z0-9._@- (the loader's actor grammar; the schema says 128).
     name: (
         Annotated[str, AfterValidator(_matcher(_ACTOR_NAME, "1 to 64 of A-Za-z0-9._@-"))] | None
@@ -475,7 +475,7 @@ class Cron(_Model):
     ) = None
 
 
-# todo(#6): the schema's hook timeout takes any duration; the loader requires more than 0 and at
+# todo(#90): the schema's hook timeout takes any duration; the loader requires more than 0 and at
 # most 600 seconds (a zero must be the string "0" and is refused), and integer 1 to 600.
 def _hook_timeout(value: Any) -> Any:
     if isinstance(value, bool):
@@ -565,7 +565,7 @@ class Templates(_Model):
 
 # Per-repo overrides. A key that exists only globally is declared as a placeholder that always
 # refuses, so the error names the key instead of saying "unknown key".
-# todo(#6): a null per-repo value means "inherit" in the loader (review.skill null overrides);
+# todo(#90): a null per-repo value means "inherit" in the loader (review.skill null overrides);
 # the schema must allow null for every per-repo key except review.skill's special meaning.
 
 

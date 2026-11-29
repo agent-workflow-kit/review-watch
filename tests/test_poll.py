@@ -391,11 +391,14 @@ def test_the_log_gets_the_cycle_and_the_item_changes(fake_tools: Toolbox, rw: Cl
     assert records[1]["hosts"][0]["host"] == GH and records[1]["forgectl_version"] == ff.VERSION
 
 
-def test_poll_without_no_start_is_not_implemented_yet(fake_tools: Toolbox, rw: Cli) -> None:
+def test_the_full_poll_is_the_command_and_validates_against_its_schema(
+    fake_tools: Toolbox, rw: Cli
+) -> None:
     install(fake_tools, ff.world())
-    code, out, _ = rw("poll", "--json")
-    assert code == 2
-    assert json.loads(out)["error"]["details"] == {"command": "poll", "not_implemented": True}
+    code, doc = rw.json("poll")
+    assert code == 0
+    assert_valid(doc, "cli/poll")
+    assert (doc["started"], doc["finalized"], doc["already_running"]) == (0, 0, False)
 
 
 def test_a_missing_forgectl_is_exit_12_and_releases_the_lease(fake_tools: Toolbox, rw: Cli) -> None:

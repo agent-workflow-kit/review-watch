@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
 
-from . import gateway
+from . import gateway, tiers
 from .config import MAX_REPO_ID_CHARS, Settings
 from .errors import CliError, from_gateway_result, safe_line
 from .pathmatch import Glob, InvalidPath, compile_repo_id
@@ -745,7 +745,7 @@ class Snapshot:
     ``pr == repo#number``.
 
     ``doc`` is the whole document (untrusted; the fields poll consumes are type-checked, no
-    duplicate keys) for the skip rules (todo(#14)) and item matching (todo(#15)). Read it as the
+    duplicate keys) for the skip rules and item matching. Read it as the
     PR's current state only when :attr:`Taken.current`: ``head_sha`` is the head the snapshot
     saw, which may differ from the listing's, and a lagging replica may show an older state.
     """
@@ -980,6 +980,78 @@ def fetch_pr_read(
             head_sha=_read_head(doc),
             base_ref=_read_base(doc),
         )
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+MAX_FILES_LISTED: Final = 100_000
+
+
+@dataclass(frozen=True)
+class FilesRead:
+    """One ``forgectl files`` reply, bound to the pull request it was asked for. The paths are
+    untrusted text; they are only matched (``tiers``) and never printed."""
+
+    pr: str
+    head_sha: str
+    files: tuple[tiers.FileFact, ...]
+    files_complete: bool
+    changed_files: int | None
+
+
+def _file_fact(entry: object) -> tiers.FileFact:
+    item = _obj(entry, "files[]")
+    path = _need(item, "path", "files[]")
+    previous = _need(item, "previous_path", "files[]")
+    status = _need(item, "status", "files[]")
+    if not isinstance(path, str) or not path:
+        raise _mismatch("files[].path", "string", path)
+    if previous is not None and not isinstance(previous, str):
+        raise _mismatch("files[].previous_path", "string", previous)
+    if not isinstance(status, str):
+        raise _mismatch("files[].status", "string", status)
+    counts: list[int | None] = []
+    for key in ("additions", "deletions"):
+        value = _need(item, key, "files[]")
+        _count_or_none(value, f"files[].{key}")
+        counts.append(value)
+    return tiers.FileFact(path, previous, status, counts[0], counts[1])
+
+
+def fetch_files(
+    cmd: Sequence[str],
+    pr: str,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> FilesRead | HostFailure:
+    """``forgectl files <pr> --json`` (the creation tier reads it once). A failure of any kind
+    is a :class:`HostFailure` for this read; the caller fails closed (tier 3). ``tool_missing``
+    raises."""
+    host = pr.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        if len(pr) > MAX_REPO_ID_CHARS + 16 or _PR_RE.fullmatch(pr) is None:
+            return _failure(host, "invalid_pr", "not a valid pull request reference", health)
+        reply = _call(cmd, ["--json", "files", pr], host, health, cancel)
+        if reply.failure is not None:
+            return reply.failure
+        assert reply.doc is not None
+        if reply.partial:
+            return _failure(host, "partial_results", "forgectl reported partial results", health)
+        doc = reply.doc
+        if _need(doc, "pr", "files") != pr:
+            raise _mismatch("pr", "binding", _need(doc, "pr", "files"))
+        sha = _need(doc, "head_sha", "files")
+        if not isinstance(sha, str) or _SHA_RE.fullmatch(sha) is None:
+            raise _mismatch("head_sha", "sha", sha)
+        entries = _list(_need(doc, "files", "files"), "files")
+        if len(entries) > MAX_FILES_LISTED:
+            raise _mismatch("files", "count", len(entries))
+        complete = _bool(_need(doc, "files_complete", "files"), "files_complete")
+        changed = _need(doc, "changed_files", "files")
+        _count_or_none(changed, "changed_files")
+        return FilesRead(pr, sha, tuple(_file_fact(e) for e in entries), complete, changed)
     except LowerContractMismatch as exc:
         return _failure(host, CONTRACT_MISMATCH, str(exc), health)
 

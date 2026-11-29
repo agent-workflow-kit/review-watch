@@ -40,9 +40,10 @@ from .config import load_config
 from .cron import cron_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .poll import poll_command
-from .readcmds import list_command, show_command, status_command
+from .readcmds import list_command, logs_command, show_command, status_command
 from .render import PROG, Output
 from .sanitize import is_valid_id
+from .store import MAX_LIST_LIMIT
 
 DESCRIPTION = "Run reviews on incoming review requests unattended, as drafts you accept."
 SIGTERM_EXIT = 143
@@ -163,6 +164,13 @@ def _fail(message: str) -> NoReturn:
 def _posint(text: str) -> int:
     if not re.fullmatch(r"[0-9]{1,9}", text) or not 1 <= int(text) <= _MAX_INT:
         _fail("must be a whole number from 1 to 999999999")
+    return int(text)
+
+
+def _event_limit(text: str) -> int:
+    """``logs --limit``: the store lists at most ``MAX_LIST_LIMIT`` events."""
+    if not re.fullmatch(r"[0-9]{1,9}", text) or not 1 <= int(text) <= MAX_LIST_LIMIT:
+        _fail(f"must be a whole number from 1 to {MAX_LIST_LIMIT}")
     return int(text)
 
 
@@ -349,7 +357,7 @@ def _logs(b: _Builder) -> None:
     b.positional("id", "item id or round id")
     b.value("--round", _posint, "N", "this round only")
     b.flag("--run", "include review-run's view of each run")
-    b.value("--limit", _posint, "N", "at most N events")
+    b.value("--limit", _event_limit, "N", "the newest N events (at most 10000)")
 
 
 def _cron(b: _Builder) -> None:
@@ -426,8 +434,8 @@ HANDLERS["poll"] = poll_command
 HANDLERS["list"] = list_command
 HANDLERS["show"] = show_command
 HANDLERS["status"] = status_command
+HANDLERS["logs"] = logs_command
 # Registration: one line per command, added by the issue that owns it (import above, line here).
-#   HANDLERS["logs"] = logs_command        # TODO(#28)
 #   HANDLERS["edit"] = edit_command        # TODO(#30)
 #   HANDLERS["accept"] = accept_command    # TODO(#31)
 #   HANDLERS["reject"] = reject_command    # TODO(#32)
@@ -437,7 +445,7 @@ HANDLERS["status"] = status_command
 #   HANDLERS["prune"] = prune_command      # TODO(#35)
 #   HANDLERS["browse"] = browse_command    # TODO(#36)
 # The store's errors are already mapped (errors.py). Handlers open the store themselves.
-# poll: --no-start only; the full cycle is TODO(#28).
+# poll: the full cycle and its --no-start preview (poll.py).
 
 
 # --- the run ---------------------------------------------------------------------------
@@ -564,7 +572,7 @@ def _fail_with(out: Output, exc: BaseException) -> int:
         except Exception:
             return err.exit_code  # even that failed: the intended exit code, silently
     if err.code == "internal" and not isinstance(exc, CliError):
-        # todo(#9): write the log record here (an unexpected exception exits 1 with a log record;
+        # todo(#90): write the log record here (an unexpected exception exits 1 with a log record;
         # the log writer is #9, so for now only --verbose names the location).
         with contextlib.suppress(Exception):
             out.debug(f"internal error at {safe_line(_where(exc.__traceback__), 256)}")

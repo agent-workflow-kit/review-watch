@@ -44,7 +44,7 @@
         "skipped",
         null
       ],
-      "description": "done: finalize ran; busy: the round's lease is held and the stored row is printed; skipped: nothing to finalize or --no-refresh; null: no round."
+      "description": "done: finalize ran; busy: the round's lease is held, the store is busy or the finalize was deferred, and the stored row is printed; skipped: nothing to finalize or --no-refresh; null: no round."
     }
   },
   "additionalProperties": false,

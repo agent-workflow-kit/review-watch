@@ -55,6 +55,10 @@ class Env:
         assert isinstance(made, rz.Created)
         return item_id, made.round.id
 
+    def attentions(self) -> list[Any]:
+        """The queued ``post-attention`` rows (the launcher enqueues them in its transaction)."""
+        return [o for o in self.db.pending_outbox(1000) if o.hook == "post-attention"]
+
     def row(self, round_id: str) -> dict[str, Any]:
         cur = self.db.conn.execute("SELECT * FROM rounds WHERE id = ?", (round_id,))
         names = [d[0] for d in cur.description]

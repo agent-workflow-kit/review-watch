@@ -155,6 +155,12 @@ def round_by_n(conn: sqlite3.Connection, item_id: str, n: int) -> dict[str, Any]
     return None if row is None else round_object(row)
 
 
+def rounds_of_item(conn: sqlite3.Connection, item_id: str) -> list[dict[str, Any]]:
+    """Every round of the item, oldest first."""
+    sql = "SELECT " + _ROUND_COLS + " FROM rounds WHERE item_id = ? ORDER BY n"
+    return [round_object(r) for r in conn.execute(sql, (item_id,))]
+
+
 def item_object(conn: sqlite3.Connection, row: Sequence[Any]) -> dict[str, Any]:
     (
         item_id, pr_id, pr, repo, instance, state, skip_reason, vetoed, hook_ids, unreachable,

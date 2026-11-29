@@ -46,8 +46,8 @@ Decisions (the interface leaves them open; each has a test):
   is marked delivered only when all of its entries finished.
 * **Hook records** go to the store's ``events`` table (kind ``hook_result``, item scoped) and
   ``log.jsonl`` (``hook_result``): exit code, duration, flags, decision ids; never output text.
-  Copying item events into ``log.jsonl`` is the cycle's job (#28); only the direct write here
-  goes to the log.
+  Copying the other item events into ``log.jsonl`` is the cycle's job (``logsync``, which skips
+  ``hook_result``); only the direct write here goes to the log.
 * A hook's ``decision_id`` output is a JSON object with exactly that key (a string or a list);
   anything else is ignored with a warning, each id must match its grammar (a bad one is dropped)
   and more than 16 per hook drop them all.
@@ -57,8 +57,8 @@ Decisions (the interface leaves them open; each has a test):
   never hold it. A render failure sends the hook's default text and logs ``template_fallback``;
   a hook without a template gets exactly the 0.x payload.
 
-TODO(#28): call :func:`reconcile_attention` and ``OutboxDeliverer.run`` at step 12 of the cycle,
-passing ``templates=settings.templates.by_hook()``.
+The poll cycle calls :func:`reconcile_attention` and ``OutboxDeliverer.run`` at step 12
+(``poll._hooks_step``), passing ``templates=settings.templates.by_hook()``.
 TODO(#32): ``resume`` builds ``PreRoundRunner(..., escalation_is_allow=True)``.
 """
 
