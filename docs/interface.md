@@ -380,7 +380,7 @@ For each `running` or `escalated` round, `poll`, `show` and `accept` run one ide
 
 ### Daily limit
 
-`limits.rounds_per_day` (default 50, `null` is off) is checked only at submission, over this tool's rounds counted on the current local day (`limits.timezone`, default the machine's zone). A round counts once, at its first launch: a retry and a `resume` relaunch do not count, and a round with `limit_exempt: true` (set by `rerun --force`) neither counts nor waits. At the limit the round keeps `queue_reason: daily_limit` and submission order is `created_at`, oldest first; started runs finish. `post-attention` fires once per local day (`daily_limit`) and carries `details.waiting`, the number of rounds waiting on the limit. `rerun` is never refused for the limit; the round is created and waits. It is a flood bound against request spam, not spend accounting; with `author_external` on, the backlog can only come from members and trusted authors. A dollar cap is deferred to a 1.x release that follows review-run reporting a `cost_usd`.
+`limits.rounds_per_day` (default 50, `null` is off) is checked only at submission, over this tool's rounds counted on the current local day (`limits.timezone`, default the machine's zone). A round counts once, at its first launch: a retry of a launch that reached `running` and a `resume` relaunch do not count (a retry of a launch that never reached `running` is still the round's first counted launch), and a round with `limit_exempt: true` (set by `rerun --force`) neither counts nor waits. At the limit the round keeps `queue_reason: daily_limit` and submission order is `created_at`, oldest first; started runs finish. `post-attention` fires once per local day (`daily_limit`) and carries `details.waiting`, the number of rounds waiting on the limit. `rerun` is never refused for the limit; the round is created and waits. It is a flood bound against request spam, not spend accounting; with `author_external` on, the backlog can only come from members and trusted authors. A dollar cap is deferred to a 1.x release that follows review-run reporting a `cost_usd`.
 
 ### Staleness
 
@@ -788,7 +788,7 @@ How the loader reads files and layers (the contract the tests pin):
 | `poll.deadline` | `20m` | the whole-cycle deadline, 5 m to 2 h |
 | `poll.failure_alert_after` | 3 | consecutive failing cycles per host |
 | `retention.closed` | `90d` | `prune`; closed items; other items lose old revisions only |
-| `retention.log` | `180d` | `prune`; `log.jsonl` records and `events` rows of terminal or deleted items; `audit.jsonl` is never pruned |
+| `retention.log` | `180d` | `prune`; `log.jsonl` records and `events` rows of terminal or deleted items; `audit.jsonl` is never pruned; the daily limit counts from the event log, so keep it longer than a day |
 | `cron.schedule`, `cron.env_file` | `*/5 * * * *`, `null` | |
 | `forgectl_cmd`, `review_run_cmd`, `pr_comment_cmd`, `gatectl_cmd`, `jobsctl_cmd` | the tool names | binding A; the value is an argv list run without a shell, absolute paths recommended under cron |
 | `hooks.<name>` | `{}` | lists of `{cmd, timeout, async}`; `async` is refused on `pre-round` |
