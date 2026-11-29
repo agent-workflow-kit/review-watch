@@ -116,6 +116,16 @@ _MAX_RETRY_AFTER: Final = 86400
 _MAX_DECISION_IDS: Final = 32
 _BLOCKED_META: Final = "launch_blocked"
 _CANCEL_META: Final = "launch_cancel_pending"  # {round id: job id} whose cancel did not land
+# TODO(#24): a cancel recorded in _CANCEL_META is settled only by _decide (the next launch of
+# the round); round closure must cancel every job id still in it, or a closed round leaves a
+# live queued job. Deferred: closure is #24's.
+# Deferral details that mean a tool is unavailable or answered unusably (a timeout, a failed
+# lookup, a refused or unspawnable call): they repeat for every later round, so the cycle ends.
+# Every other deferral is this round's own data and the next round is tried.
+_TOOL_LEVEL_DETAILS: Final = frozenset({
+    "gateway_refused", "spawn_failed", "run_lookup_failed", "run_lookup_truncated",
+    "previous_lookup_failed", "capacity_unreadable", "job_lookup_failed", "job_add_failed",
+})  # fmt: skip
 _MAX_HOOK_IDS: Final = 16  # decision ids kept on a round (the same cap as the CLI's)
 _OVERRIDE_ACTOR_RE: Final = re.compile(r"human:[A-Za-z0-9._@-]{1,64}")
 # jobsctl ``add`` exits that mean the job was never stored (or, for 20, refused): the round fails
@@ -475,10 +485,7 @@ class Launcher:
     def _tool_level_deferral(result: LaunchResult) -> bool:
         """A deferral that a tool or its answer caused would repeat for every later round (each
         waiting out a timeout); one that only this round's own data caused would not."""
-        detail = result.detail or ""
-        return result.status == "deferred" and not (
-            detail.endswith("_damaged") or detail == "round_error"
-        )
+        return result.status == "deferred" and result.detail in _TOOL_LEVEL_DETAILS
 
     def launch(self, round_id: str) -> LaunchResult:
         """Launch one round if it is queued, not held and due; see :class:`LaunchResult`."""
@@ -904,13 +911,23 @@ class Launcher:
         )
 
     def _cancel_settled(self, held: _Held, job_id: str) -> bool:
-        """``jobsctl cancel`` landed, or has nothing to do (the job is gone: 10; it is no longer
-        queued: 20). A busy jobsctl, a timeout or an unreadable answer is not settled."""
+        """``jobsctl cancel`` landed (0), or the job is gone (10). Exit 20 is a refusal, ``live``
+        for a running job: it is settled only when ``show`` finds the job withdrawn (canceled, or
+        failed ``missing_env``). A busy jobsctl, a timeout or an unreadable answer is not
+        settled."""
         try:
             res = self._jc(held, ["cancel", job_id, "--json", "--actor", ACTOR])
+            if res.ok or res.returncode == 10:
+                return True
+            if res.returncode != 20:
+                return False
+            shown = self._jc(held, ["show", job_id, "--no-output", "--json"])
         except _Undecided:
             return False
-        return res.ok or res.returncode in (10, 20)
+        if shown.returncode == 10:
+            return True
+        doc = _json_doc(shown.stdout) if shown.ok else None
+        return doc is not None and isinstance(doc.get("status"), str) and self._withdrawn(doc)
 
     def _set_pending_cancel(self, round_id: str, job_id: str | None) -> None:
         with self.store.transaction():

@@ -559,3 +559,22 @@ def test_a_damaged_override_actor_launches_nothing(env: Env, actor: str) -> None
     res = env.launcher.launch(rid)
     assert res.status == "deferred" and res.detail == "launch_override_damaged"
     assert run_calls(env) == []
+
+
+def test_a_round_local_invalid_record_does_not_stop_the_younger_rounds(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_env(tmp_path, fake_tools)
+    _, first = e.new_round(1)
+    _, second = e.new_round(2)
+    seen = []
+
+    def fake_launch(round_id: str) -> lc.LaunchResult:
+        seen.append(round_id)
+        if round_id == first:
+            return lc.LaunchResult(round_id, "deferred", "run_lookup_invalid")
+        return lc.LaunchResult(round_id, "started", None)
+
+    e.launcher.launch = fake_launch  # type: ignore[method-assign]
+    report = e.launcher.launch_queued()
+    assert seen == [first, second] and len(report.results) == 2

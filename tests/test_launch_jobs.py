@@ -418,3 +418,25 @@ def test_a_cancel_that_keeps_failing_never_adopts_the_job(
         assert res.status == "blocked"
         e.db.conn.execute("UPDATE rounds SET not_before = NULL")
     assert len(adds(e)) == 1 and e.row(rid)["job_id"] is None
+
+
+def test_a_cancel_refused_live_keeps_the_job_pending_and_is_never_adopted(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    live = fj.error("refused", reason="live")
+    e = jenv(
+        tmp_path,
+        fake_tools,
+        jc=fj.world(faults=[fj.fault(command="cancel", error=live)]),
+        extra="  pass_env: [GH_TOKEN]\n",
+    )
+    _, rid = e.new_round()
+    for _ in range(3):
+        res = e.launcher.launch(rid)
+        assert res.status == "blocked" and res.detail == "pass_env_undefined"
+        e.db.conn.execute("UPDATE rounds SET not_before = NULL")
+    assert len(adds(e)) == 1 and e.row(rid)["job_id"] is None
+    pending = e.db.conn.execute(
+        "SELECT value FROM meta WHERE key = 'launch_cancel_pending'"
+    ).fetchone()
+    assert pending is not None and rid in pending[0]
