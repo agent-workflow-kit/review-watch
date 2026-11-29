@@ -307,3 +307,114 @@ def test_jobs_run_review_run_that_exists_before_any_add(
     assert res.status == "adopted" and res.run_id == "rr-cccccccc"
     assert adds(e) == []
     assert json.loads(e.row(rid)["run_ids"]) == ["rr-cccccccc"]
+
+
+@pytest.mark.parametrize(
+    ("err", "reason"),
+    [
+        (fj.error("usage"), "launch_usage"),
+        (fj.error("unknown_queue"), "launch_usage"),
+        (fj.error("vetoed"), "pre_run_vetoed"),
+        (fj.error("needs_human"), "lower_refused"),
+        (fj.error("refused", reason="other_queue"), "lower_refused"),
+    ],
+)
+def test_a_permanent_add_failure_fails_the_round_with_a_known_reason(
+    tmp_path: Path, fake_tools: Toolbox, err: dict[str, Any], reason: str
+) -> None:
+    e = jenv(tmp_path, fake_tools, jc=fj.world(faults=[fj.fault(command="add", error=err)]))
+    _, rid = e.new_round()
+    res = e.launcher.launch(rid)
+    assert res.status == "failed" and res.detail == reason
+    row = e.row(rid)
+    assert (row["state"], row["attempt"], row["job_id"]) == ("failed", 1, None)
+    assert json.loads(row["failure"])["reason"] == reason
+    assert [a.reason for a in res.attention] == ["failed"]
+    assert len(adds(e)) == 1  # never added twice
+
+
+@pytest.mark.parametrize("code", ["busy", "internal"])
+def test_a_transient_add_failure_defers(tmp_path: Path, fake_tools: Toolbox, code: str) -> None:
+    e = jenv(
+        tmp_path, fake_tools, jc=fj.world(faults=[fj.fault(command="add", error=fj.error(code))])
+    )
+    _, rid = e.new_round()
+    assert e.launcher.launch(rid).status == "deferred"
+    assert e.row(rid)["state"] == "queued" and e.row(rid)["attempt"] == 0
+
+
+def _missing_env(rid: str) -> dict[str, Any]:
+    return fj.world(
+        env_defined=["GH_TOKEN"],
+        env_file="available",
+        overlay={f"review:{rid}:1": fj.job_fields(status="failed", reason="missing_env")},
+    )
+
+
+def test_a_job_that_failed_missing_env_right_after_add_is_blocked(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = jenv(tmp_path, fake_tools, extra="  pass_env: [GH_TOKEN]\n")
+    _, rid = e.new_round()
+    e.jc.set_scenario(_missing_env(rid))  # type: ignore[union-attr]
+    res = e.launcher.launch(rid)
+    assert res.status == "blocked" and res.detail == "pass_env_undefined"
+    row = e.row(rid)
+    assert (row["state"], row["attempt"], row["job_id"]) == ("queued", 0, None)
+
+
+def test_a_failed_missing_env_job_found_by_key_is_never_adopted(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = jenv(tmp_path, fake_tools, extra="  pass_env: [GH_TOKEN]\n")
+    _, rid = e.new_round()
+    e.jc.set_scenario(_missing_env(rid))  # type: ignore[union-attr]
+    with gateway.use_backend(lose_answer_after("add")):  # the add answer is lost
+        res = e.launcher.launch(rid)
+    assert res.status == "blocked" and res.detail == "pass_env_undefined"
+    assert e.row(rid)["state"] == "queued"
+    assert adds(e) and len(adds(e)) == 1 and e.row(rid)["job_id"] is None
+    # a later cycle submits again: the failed job holds no key, it is not adopted
+    e.db.conn.execute("UPDATE rounds SET not_before = NULL")
+    again = e.launcher.launch(rid)
+    assert again.status == "blocked" and again.attention == () and len(adds(e)) == 2
+
+
+def test_a_failed_cancel_keeps_the_round_blocked_and_is_retried(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = jenv(
+        tmp_path,
+        fake_tools,
+        jc=fj.world(faults=[fj.fault(command="cancel", nth=1, error=fj.error("busy"))]),
+        extra="  pass_env: [GH_TOKEN]\n",
+    )
+    _, rid = e.new_round()
+    first = e.launcher.launch(rid)
+    assert first.status == "blocked" and first.detail == "pass_env_undefined"
+    assert len(e.runs_of(e.jc, "cancel")) == 1  # type: ignore[arg-type]
+    # the live job is not adopted next cycle: the cancel is retried first
+    e.db.conn.execute("UPDATE rounds SET not_before = NULL")
+    second = e.launcher.launch(rid)
+    assert second.status == "blocked" and e.row(rid)["state"] == "queued"
+    cancels = e.runs_of(e.jc, "cancel")  # type: ignore[arg-type]
+    # the first job's cancel is retried (and lands); the job added after it is canceled too
+    assert len(cancels) == 3 and cancels[0].argv[2] == cancels[1].argv[2] != cancels[2].argv[2]
+    assert len(adds(e)) == 2
+
+
+def test_a_cancel_that_keeps_failing_never_adopts_the_job(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = jenv(
+        tmp_path,
+        fake_tools,
+        jc=fj.world(faults=[fj.fault(command="cancel", error=fj.error("busy"))]),
+        extra="  pass_env: [GH_TOKEN]\n",
+    )
+    _, rid = e.new_round()
+    for _ in range(3):
+        res = e.launcher.launch(rid)
+        assert res.status == "blocked"
+        e.db.conn.execute("UPDATE rounds SET not_before = NULL")
+    assert len(adds(e)) == 1 and e.row(rid)["job_id"] is None

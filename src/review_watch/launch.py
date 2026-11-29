@@ -34,19 +34,25 @@ They write no ``audit.jsonl`` pair: the interface keeps ``poll`` and state chang
 
 Seams: ``admit`` (#25 daily limit: return a queue reason to hold a round), the returned
 :class:`~review_watch.rounds.Attention` records (#26 enqueues them), ``LaunchResult.check_closure``
-(#24: ``not_open``), ``LaunchReport.started`` (#28: the poll report's ``started`` counter) and
-:func:`classify_no_run` (#23).
+(#24: ``not_open``), ``LaunchReport.started`` and the ``deadline`` of ``launch_queued`` (#28: the
+poll report's ``started`` counter and the cycle's deadline) and :func:`classify_no_run` (#23).
+
+Leases: the round lease is held for the whole launch; the ``launch-slot`` lease is held from the
+capacity check to the commit (up to the 30-minute ``review-run run --no-wait`` call, inline), is
+never waited for (a launch that finds it held reports ``busy``) and is checked again just before
+the commit, so a launch that lost it writes nothing (the run it started is found by its labels).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
@@ -65,9 +71,9 @@ from .leases import (
     round_lease_name,
 )
 from .pollstate import get_json, put_json
-from .rounds import Attention, RoundChange, RoundRow, Rounds
+from .rounds import Attention, IllegalRoundTransition, RoundChange, RoundRow, Rounds
 from .sanitize import is_valid_id
-from .store import Store, check_private_dir, format_utc, map_oserror
+from .store import Store, StoreError, check_private_dir, format_utc, map_oserror
 
 __all__ = [
     "BLOCKING_CODES",
@@ -109,6 +115,16 @@ _EXIT_OF_CODE: Final = {
 _MAX_RETRY_AFTER: Final = 86400
 _MAX_DECISION_IDS: Final = 32
 _BLOCKED_META: Final = "launch_blocked"
+_CANCEL_META: Final = "launch_cancel_pending"  # {round id: job id} whose cancel did not land
+_MAX_HOOK_IDS: Final = 16  # decision ids kept on a round (the same cap as the CLI's)
+_OVERRIDE_ACTOR_RE: Final = re.compile(r"human:[A-Za-z0-9._@-]{1,64}")
+# jobsctl ``add`` exits that mean the job was never stored (or, for 20, refused): the round fails
+# with an existing failure reason. Exit 1 (busy, internal), timeouts and anything else are
+# transient: the key is asked for and the next cycle tries again.
+_ADD_EXIT_REASON: Final = {
+    2: "launch_usage", 10: "launch_usage", 11: "pre_run_vetoed", 13: "lower_refused",
+    20: "lower_refused",
+}  # fmt: skip
 _LOWER_REASON_RE_OK: Final = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -155,7 +171,9 @@ class LaunchSettings:
 
 
 def ensure_jobs_dir(path: Path) -> None:
-    """Create ``<state dir>/jobs`` (mode 0700) when missing and check it is ours and private."""
+    """Create ``<state dir>/jobs`` (mode 0700) when missing and check it is ours and private.
+
+    TODO(#28): the poll cycle calls this at its start."""
     try:
         os.mkdir(path, 0o700)
     except FileExistsError:
@@ -188,7 +206,8 @@ class LaunchResult:
     attention: tuple[Attention, ...] = ()
     run_id: str | None = None
     job_id: str | None = None
-    check_closure: bool = False  # review-run said ``not_open``: the closure check is #24's
+    # TODO(#24): review-run said ``not_open``; the closure check that acts on it is #24's.
+    check_closure: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,11 +216,14 @@ class LaunchReport:
 
     @property
     def started(self) -> int:
-        """Rounds that moved to ``running`` (the poll report's ``started``)."""
+        """Rounds that moved to ``running`` (the poll report's ``started``).
+
+        TODO(#28): the poll cycle reads this for its report."""
         return sum(1 for r in self.results if r.status in ("started", "adopted"))
 
     @property
     def attention(self) -> tuple[Attention, ...]:
+        # TODO(#26): the poll cycle enqueues these as ``post-attention`` records.
         return tuple(a for r in self.results for a in r.attention)
 
 
@@ -249,7 +271,10 @@ def _retry_after(details: object) -> int | None:
 
 
 def classify_no_run(returncode: int, error: object) -> Verdict | None:
-    """The verdict for ``review-run run`` that exited ``returncode`` printing the envelope
+    """TODO(#23): finalize reuses this for a job's exit code and observes the job run (an
+    escalated round with no run, a job that ended) the same way.
+
+    The verdict for ``review-run run`` that exited ``returncode`` printing the envelope
     ``error`` (the object under ``error``), or None when the pair is off contract (the caller
     then treats the launch as lost or a contract mismatch). The exit code must be the one the
     envelope's ``code`` maps to."""
@@ -258,15 +283,21 @@ def classify_no_run(returncode: int, error: object) -> Verdict | None:
     code = error.get("code")
     if not isinstance(code, str) or _EXIT_OF_CODE.get(code) != returncode:
         return None
-    reason = error.get("reason")
+    raw_reason = error.get("reason")
+    reason = raw_reason if isinstance(raw_reason, str) else None  # a list or dict is no reason
     lower = _lower_reason(error.get("lower_code"))
     if returncode == 13:
+        if error.get("hook") != "pre-run":
+            return None
         ids = error.get("decision_ids", [])
-        if error.get("hook") != "pre-run" or not isinstance(ids, list):
-            return None
-        if len(ids) > _MAX_DECISION_IDS or not all(is_valid_id("decision_id", i) for i in ids):
-            return None
-        return Verdict("escalate", None, 13, decision_ids=tuple(ids))
+        kept: tuple[str, ...] = ()  # the escalation stands even when its ids are malformed
+        if (
+            isinstance(ids, list)
+            and len(ids) <= _MAX_DECISION_IDS
+            and all(is_valid_id("decision_id", i) for i in ids)
+        ):
+            kept = tuple(str(i) for i in ids)
+        return Verdict("escalate", None, 13, decision_ids=kept)
     if returncode == 11:
         return Verdict("failed", "pre_run_vetoed", 11)
     if returncode == 12:
@@ -274,14 +305,12 @@ def classify_no_run(returncode: int, error: object) -> Verdict | None:
             return Verdict("blocked", str(reason), 12)
         details = error.get("details")
         if isinstance(details, Mapping) and details.get("retryable") is True:
-            why = (
-                reason if isinstance(reason, str) and reason in FAILURE_REASONS else "lower_failed"
-            )
+            why = reason if reason in FAILURE_REASONS else "lower_failed"
             return Verdict("retry", why, 12, lower, _retry_after(details))
-        why = reason if isinstance(reason, str) and reason in FAILURE_REASONS else None
+        why = reason if reason in FAILURE_REASONS else None
         return Verdict("failed", why or "lower_contract_mismatch", 12, lower)
     if returncode == 20:
-        why = reason if isinstance(reason, str) and reason in FAILURE_REASONS else None
+        why = reason if reason in FAILURE_REASONS else None
         return Verdict(
             "failed", why or "lower_contract_mismatch", 20, lower, check_closure=why == "not_open"
         )
@@ -382,6 +411,7 @@ class _Held:
         self.lease = lease
         self.beat = beat
         self.cancel = cancel
+        self.fence: Lease | None = None  # the launch-slot lease, checked at the commit
         self._leases = leases
 
     def close(self) -> None:
@@ -403,7 +433,7 @@ class Launcher:
         settings: LaunchSettings,
         loaded: LoadedConfig,
         *,
-        admit: Callable[[RoundRow], str | None] | None = None,
+        admit: Callable[[RoundRow], str | None] | None = None,  # TODO(#25): the daily limit
         heartbeat_interval: float | None = None,
     ) -> None:
         self.store = store
@@ -417,22 +447,46 @@ class Launcher:
     # -- public ----------------------------------------------------------------------------
 
     def launch_queued(self, *, deadline: float | None = None) -> LaunchReport:
-        """Launch every due queued round, oldest first, until capacity, a block or ``deadline``
-        (``time.monotonic`` seconds) stops it. Never raises for one round's trouble."""
+        """Launch every due queued round, oldest first, until capacity, a block, a tool-level
+        deferral or ``deadline`` (``time.monotonic`` seconds) stops it. Never raises for one
+        round's trouble: a damaged round is deferred and the next one is tried.
+
+        TODO(#28): the cycle's deadline and its report counters are #28's."""
         results: list[LaunchResult] = []
         for (round_id,) in self.store.conn.execute(_QUEUED_SQL).fetchall():
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            result = self.launch(round_id)
+            try:
+                result = self.launch(round_id)
+            except (StoreError, gateway.GatewayRefusal) as error:
+                result = LaunchResult(round_id, "deferred", "round_error")
+                self._warn_round(round_id, "launch_deferred", type(error).__name__)
             if result.status != "skipped":
                 results.append(result)
-            if result.status == "blocked" or result.detail in ("jobsctl_full", "launch_slot_busy"):
+            if (
+                result.status == "blocked"
+                or result.detail in ("jobsctl_full", "launch_slot_busy")
+                or self._tool_level_deferral(result)
+            ):
                 break  # no further launch this cycle
         return LaunchReport(tuple(results))
 
-    def launch(self, round_id: str, *, deadline: float | None = None) -> LaunchResult:
+    @staticmethod
+    def _tool_level_deferral(result: LaunchResult) -> bool:
+        """A deferral that a tool or its answer caused would repeat for every later round (each
+        waiting out a timeout); one that only this round's own data caused would not."""
+        detail = result.detail or ""
+        return result.status == "deferred" and not (
+            detail.endswith("_damaged") or detail == "round_error"
+        )
+
+    def launch(self, round_id: str) -> LaunchResult:
         """Launch one round if it is queued, not held and due; see :class:`LaunchResult`."""
-        row = self._load(round_id)
+        try:
+            row = self._load(round_id)
+        except _Stop as stop:  # a damaged column: nothing is decided
+            self._warn_round(round_id, "launch_deferred", stop.detail)
+            return LaunchResult(round_id, stop.status, stop.detail)
         why = self._ineligible(row)
         if why is not None:
             return LaunchResult(round_id, "skipped", why)
@@ -449,13 +503,19 @@ class Launcher:
                 slot = self._hold(self.leases.acquire(SLOT_LEASE), held.cancel)
             except LeaseHeld:
                 return LaunchResult(round_id, "busy", "launch_slot_busy")
+            held.fence = slot.lease
             return self._launch_held(round_id, held)
         except _LeaseGone:
             return LaunchResult(round_id, "lease_lost")
         except LeaseLost:
             return LaunchResult(round_id, "lease_lost")
+        except _Stop as stop:  # outside _launch_held's own handler (a damaged read)
+            self._warn_round(round_id, "launch_deferred", stop.detail)
+            return LaunchResult(round_id, stop.status, stop.detail)
         except (CasLost, LeaseHeld, ItemCasLost):
             return LaunchResult(round_id, "busy", "cas_lost")
+        except IllegalRoundTransition:  # e.g. the round was held meanwhile
+            return LaunchResult(round_id, "busy", "transition_refused")
         finally:
             if slot is not None:
                 slot.close()
@@ -504,6 +564,8 @@ class Launcher:
         return datetime.strptime(self.store.now(), _TS_FORMAT).replace(tzinfo=UTC)
 
     def _ineligible(self, row: _Row) -> str | None:
+        # TODO(#28): ``queue_reason`` is recomputed each cycle there; here only the stored one
+        # and ``not_before`` decide.
         if row.state != "queued":
             return "not_queued"
         if row.queue_reason == "held":
@@ -544,10 +606,11 @@ class Launcher:
         if found is not None:
             return self._commit_launch(held, row, item, "run_adopted", run_id=found)
         if use_jobs:
+            self._settle_pending_cancel(held, row)
             job = self._job_by_key(held, row)
             if job is not None:
                 return self._commit_launch(held, row, item, "launched", job_id=job, adopted=True)
-        if self._admit is not None:
+        if self._admit is not None:  # TODO(#25): the daily limit and ``limit_exempt``
             hold = self._admit(self.rounds.get(row.id))
             if hold is not None:
                 raise _Waiting(hold)
@@ -555,7 +618,7 @@ class Launcher:
         previous = self._previous(held, row, item) if self.settings.previous else None
         args = self._run_args(row, item, repo, previous)
         if use_jobs:
-            return self._submit_job(held, row, item, args)
+            return self._submit_job(held, row, item, repo, args)
         return self._start_inline(held, row, item, repo, args)
 
     # -- tools -----------------------------------------------------------------------------
@@ -635,6 +698,8 @@ class Launcher:
                 raise _Undecided("run_state_unknown")
             if state == "failed" and r["run_id"] in row.run_ids:
                 continue
+            if state == "failed" and r.get("reason") == "canceled" and r.get("cancel_requested_at"):
+                continue  # one this launch canceled itself (the round moved on): never adopted
             stamp = r.get("created_at")
             key = (stamp if isinstance(stamp, str) else "", r["run_id"])
             if best is None or key > best:
@@ -680,7 +745,7 @@ class Launcher:
         actor = ACTOR
         if row.launch_override is not None:
             who = row.launch_override.get("actor")
-            if not isinstance(who, str) or not who.startswith("human:") or len(who) > 80:
+            if not isinstance(who, str) or _OVERRIDE_ACTOR_RE.fullmatch(who) is None:
                 raise _Undecided("launch_override_damaged")
             args += ["--override-escalation"]
             actor = who
@@ -734,9 +799,18 @@ class Launcher:
             raise _Undecided("job_invalid")
         return doc
 
-    def _job_by_key(self, held: _Held, row: _Row) -> str | None:
-        """This launch's own job (by its key), or None. A job this tool withdrew (canceled
-        before it ran) is not this launch's: it is submitted again."""
+    @staticmethod
+    def _withdrawn(job: Mapping[str, Any]) -> bool:
+        """A job this launch cannot own: canceled before it ran (by this tool, for
+        ``pass_env_undefined``) or failed ``missing_env`` at its start. Neither holds the key
+        any more, so the launch is submitted again (and is blocked again when the variable is
+        still undefined)."""
+        return (job["status"] == "canceled" and job.get("reason") == "canceled") or (
+            job["status"] == "failed" and job.get("reason") == "missing_env"
+        )
+
+    def _find_job(self, held: _Held, row: _Row) -> dict[str, Any] | None:
+        """The job with this launch's key, or None when there is none."""
         key = self._key(row)
         res = self._jc(held, ["show", "--unique-key", key, "--no-output", "--json"])
         if res.returncode == 10:
@@ -744,13 +818,33 @@ class Launcher:
         doc = _json_doc(res.stdout) if res.ok else None
         if doc is None:
             raise _Undecided("job_lookup_failed")
-        job = self._job_doc(doc, key)
-        if job["status"] == "canceled" and job.get("reason") == "canceled":
+        return self._job_doc(doc, key)
+
+    def _job_by_key(self, held: _Held, row: _Row) -> str | None:
+        """This launch's own job (by its key), or None. A withdrawn job (:meth:`_withdrawn`) is
+        not this launch's. The job record does not say whether its ``--pass-env`` names were
+        defined, so a job found here with names declared is adopted as it stands: if a name was
+        undefined it fails ``missing_env`` at its start (a launch lost, #23) and the next launch
+        is blocked by ``add``'s own warning (Residual risks)."""
+        job = self._find_job(held, row)
+        if job is None or self._withdrawn(job):
             return None
         return str(job["id"])
 
+    def _add_verdict(self, res: gateway.Result) -> Verdict | None:
+        """The failed round for an ``add`` that exited with a permanent refusal, else None."""
+        if res.outcome is not gateway.Outcome.EXITED or res.returncode is None:
+            return None
+        reason = _ADD_EXIT_REASON.get(res.returncode)
+        if reason is None:
+            return None
+        doc = _json_doc(res.stdout)
+        error = doc.get("error") if doc is not None else None
+        code = error.get("code") if isinstance(error, dict) else None
+        return Verdict("failed", reason, res.returncode, _lower_reason(code))
+
     def _submit_job(
-        self, held: _Held, row: _Row, item: ItemRow, run_args: list[str]
+        self, held: _Held, row: _Row, item: ItemRow, repo: RepoSettings, run_args: list[str]
     ) -> LaunchResult:
         s = self.settings
         key = self._key(row)
@@ -769,13 +863,27 @@ class Launcher:
             res = self._jc(held, args)
         except _Undecided:
             res = None
+        if res is not None and not res.ok:
+            verdict = self._add_verdict(res)
+            if verdict is not None:
+                if verdict.exit_code == 20:  # refused: a job may hold the key (duplicate_key)
+                    found = self._job_by_key(held, row)
+                    if found is not None:
+                        return self._commit_launch(
+                            held, row, item, "launched", job_id=found, adopted=True
+                        )
+                return self._apply(held, row, item, repo, verdict)
         doc = _json_doc(res.stdout) if res is not None and res.ok else None
         if doc is None or not isinstance(doc.get("job"), dict):
             # The answer is lost or unusable: the job may exist. Ask by key; never add twice.
-            job_id = self._job_by_key(held, row)
-            if job_id is None:
+            job = self._find_job(held, row)
+            if job is not None and job["status"] == "failed" and job.get("reason") == "missing_env":
+                raise _Blocked("pass_env_undefined", hold=True)
+            if job is None or self._withdrawn(job):
                 raise _Undecided("job_add_failed")
-            return self._commit_launch(held, row, item, "launched", job_id=job_id, adopted=True)
+            return self._commit_launch(
+                held, row, item, "launched", job_id=str(job["id"]), adopted=True
+            )
         job = self._job_doc(doc["job"], key)
         created = doc.get("created") is True
         warnings = doc.get("warnings")
@@ -784,18 +892,47 @@ class Launcher:
             if isinstance(warnings, list)
             else set()
         )
+        if created and job["status"] == "failed" and job.get("reason") == "missing_env":
+            # the pass that ``add`` triggered already started and failed it: nothing to cancel
+            raise _Blocked("pass_env_undefined", hold=True)
         if created and "pass_env_undefined" in codes:
-            self._cancel_job(held, str(job["id"]))
+            if not self._cancel_settled(held, str(job["id"])):
+                self._set_pending_cancel(row.id, str(job["id"]))
             raise _Blocked("pass_env_undefined", hold=True)
         return self._commit_launch(
             held, row, item, "launched", job_id=str(job["id"]), adopted=not created, created=created
         )
 
-    def _cancel_job(self, held: _Held, job_id: str) -> None:
+    def _cancel_settled(self, held: _Held, job_id: str) -> bool:
+        """``jobsctl cancel`` landed, or has nothing to do (the job is gone: 10; it is no longer
+        queued: 20). A busy jobsctl, a timeout or an unreadable answer is not settled."""
         try:
-            self._jc(held, ["cancel", job_id, "--json", "--actor", ACTOR])
+            res = self._jc(held, ["cancel", job_id, "--json", "--actor", ACTOR])
         except _Undecided:
-            pass  # recovered by key next time (a live job is adopted)
+            return False
+        return res.ok or res.returncode in (10, 20)
+
+    def _set_pending_cancel(self, round_id: str, job_id: str | None) -> None:
+        with self.store.transaction():
+            pending = get_json(self.store.conn, _CANCEL_META)
+            pending = pending if isinstance(pending, dict) else {}
+            if job_id is None:
+                pending.pop(round_id, None)
+            else:
+                pending[round_id] = job_id
+            put_json(self.store.conn, _CANCEL_META, pending, self.store.now())
+
+    def _settle_pending_cancel(self, held: _Held, row: _Row) -> None:
+        """A job this tool withdrew (``pass_env_undefined``) whose cancel did not land is
+        canceled before anything else: the round stays blocked until it is, so the live job is
+        never adopted as the launch."""
+        pending = get_json(self.store.conn, _CANCEL_META)
+        job_id = pending.get(row.id) if isinstance(pending, dict) else None
+        if not isinstance(job_id, str):
+            return
+        if not self._cancel_settled(held, job_id):
+            raise _Blocked("pass_env_undefined", hold=True)
+        self._set_pending_cancel(row.id, None)
 
     # -- inline ----------------------------------------------------------------------------
 
@@ -860,21 +997,23 @@ class Launcher:
             return self._retry_wait(held, row, item, v)
         base: dict[str, str | int | None] = {"attempt": after, "not_before": None}
         if v.kind == "escalate":
+            before = self.rounds.get(row.id).hook_decision_ids  # a pre-round hook's ids stay
+            merged = list(dict.fromkeys([*before, *v.decision_ids]))[:_MAX_HOOK_IDS]
             updates = {
                 **base,
                 "escalation_kind": "pre_run",
-                "hook_decision_ids": json.dumps(list(v.decision_ids)),
+                "hook_decision_ids": json.dumps(merged),
             }
             change = self._transition(held, row, "escalated", "pre_run_escalated", updates)
-            note = Attention("escalated", "round", row.id, {"kind": "pre_run"})
+            note = Attention("escalated", "round", row.id, {"kind": "pre_run"})  # TODO(#26)
             return LaunchResult(row.id, "escalated", change=change, attention=(note,))
+        if v.kind == "retry":  # the launches are used up: the failure is final
+            v = replace(v, kind="failed")
         updates = {**base, "failure": _failure_json(v)}
         change = self._transition(held, row, "failed", "launch_failed", updates)
+        # TODO(#26): the poll cycle enqueues this as ``post-attention``.
         note = Attention(
-            "failed",
-            "round",
-            row.id,
-            {"failure_reason": str(v.reason), "retryable": v.kind == "retry"},
+            "failed", "round", row.id, {"failure_reason": str(v.reason), "retryable": False}
         )
         return LaunchResult(
             row.id, "failed", v.reason, change=change, attention=(note,),
@@ -910,6 +1049,7 @@ class Launcher:
             if code not in fired:
                 fired[code] = self.store.now()
                 put_json(self.store.conn, _BLOCKED_META, fired, self.store.now())
+                # TODO(#26): the poll cycle enqueues this as ``post-attention``.
                 attention = (Attention("submit_failed", "round", row.id, {"code": code}),)
         return LaunchResult(row.id, "blocked", code, attention=attention)
 
@@ -989,8 +1129,12 @@ class Launcher:
             updates["run_ids"] = json.dumps([*row.run_ids, run_id])
             updates["launch_override"] = None  # a run of the round exists now
         try:
+            if held.fence is not None:  # the slot is still ours (a lost one: recovered by key)
+                self.leases.ensure_held(held.fence)
             change = self._transition(held, row, "running", cause, updates)
-        except CasLost:
+        except (LeaseLost, _LeaseGone):
+            raise  # what was created is found again by its labels or key
+        except Exception:
             if created:
                 self._cancel_created(held, run_id, job_id)
             raise
@@ -1009,6 +1153,18 @@ class Launcher:
             pass
 
     # -- log -------------------------------------------------------------------------------
+
+    def _warn_round(self, round_id: str, code: str, key: str | None) -> None:
+        """A warning for a round that could not be read as a whole (best effort)."""
+        try:
+            base = self.rounds.get(round_id)
+            item = self.rounds.items.get(base.item_id)
+            data: dict[str, Any] = {"code": code, "round": round_id, "pr": item.pr}
+            if key is not None:
+                data["key"] = key
+            self.store.append_event(item.id, "warning", data, round_id=round_id, level="warn")
+        except StoreError:
+            pass
 
     def _warn(self, row: _Row, item: ItemRow, code: str, key: str | None) -> None:
         data: dict[str, Any] = {"code": code, "round": row.id, "pr": item.pr}

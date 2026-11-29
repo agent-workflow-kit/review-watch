@@ -311,7 +311,9 @@ def test_retryable_envelope_waits_then_fails_after_max_attempts(
     row = e.row(rid)
     assert row["state"] == "failed" and row["attempt"] == 2
     assert len(run_calls(e)) == 2  # exactly max_attempts launches
-    assert json.loads(row["failure"])["reason"] == "lower_failed"
+    failure = json.loads(row["failure"])
+    assert failure["reason"] == "lower_failed" and failure["retryable"] is False
+    assert [a.details["retryable"] for a in second.attention] == [False]
 
 
 def test_killed_launch_with_no_run_retries_then_fails_with_no_run(
@@ -349,14 +351,14 @@ def test_held_round_is_never_submitted(env: Env) -> None:
 
 
 def test_max_concurrent_bounds_running_rounds(tmp_path: Path, fake_tools: Toolbox) -> None:
-    e = make_env(tmp_path, fake_tools, extra="max_concurrent: 2\n".replace("max", "max"))
+    e = make_env(tmp_path, fake_tools, extra="max_concurrent: 1\n")
     rids = [e.new_round(n)[1] for n in (1, 2, 3)]
     report = e.launcher.launch_queued()
-    assert report.started == 2
-    assert [e.row(r)["state"] for r in rids] == ["running", "running", "queued"]
-    assert len(run_calls(e)) == 2
-    assert e.launcher.launch(rids[2]).status == "waiting"
-    assert e.row(rids[2])["queue_reason"] == "waiting_slot"
+    assert report.started == 1
+    assert [e.row(r)["state"] for r in rids] == ["running", "queued", "queued"]
+    assert len(run_calls(e)) == 1
+    assert e.launcher.launch(rids[1]).status == "waiting"
+    assert e.row(rids[1])["queue_reason"] == "waiting_slot"
 
 
 def test_admit_seam_can_hold_a_round(tmp_path: Path, fake_tools: Toolbox) -> None:
@@ -367,7 +369,9 @@ def test_admit_seam_can_hold_a_round(tmp_path: Path, fake_tools: Toolbox) -> Non
     assert run_calls(e) == []
 
 
-def test_pre_run_round_survives_five_polls(tmp_path: Path, fake_tools: Toolbox) -> None:
+def test_launch_never_touches_an_escalated_round(tmp_path: Path, fake_tools: Toolbox) -> None:
+    """Launch only reads ``queued`` rounds: an escalated one is skipped by ``launch_queued``.
+    That the poll keeps it escalated, and does not relaunch it, is the finalize's (TODO(#23))."""
     e = make_env(tmp_path, fake_tools, rr=fr.scenario("pre_run_escalated"))
     _, rid = e.new_round()
     e.launcher.launch_queued()
@@ -436,13 +440,122 @@ def test_random_faults_never_create_two_runs_for_one_round(
         e = make_env(sub, fake_tools)
         _, rid = e.new_round()
         for _ in range(4):
-            mode = rng.choice(["ok", "lose", "lose", "crash"])
+            mode = rng.choice(["ok", "lose", "lose"])
             if mode == "lose":
                 with gateway.use_backend(lose_answer_after("--no-wait")):
                     e.launcher.launch(rid)
             else:
                 e.launcher.launch(rid)
-            e.db.conn.execute("UPDATE rounds SET not_before = NULL WHERE state = 'queued'")
+            # the round is queued again (as a crash before the record leaves it), whatever the
+            # launch did: the next launch must find the run by its labels, not start another
+            e.db.conn.execute(
+                "UPDATE rounds SET state = 'queued', queue_reason = 'waiting_slot',"
+                " run_id = NULL, job_id = NULL, run_ids = NULL, attempt = 0, not_before = NULL"
+                " WHERE id = ?",
+                (rid,),
+            )
         live = [c for c in run_calls(e)]
         assert len(live) == 1, len(live)
         e.db.close()
+
+
+def test_pre_run_escalation_merges_with_the_ids_the_round_already_has(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_env(tmp_path, fake_tools, rr=fr.scenario("pre_run_escalated"))
+    _, rid = e.new_round()
+    e.db.conn.execute("UPDATE rounds SET hook_decision_ids = ? WHERE id = ?", ('["d0", "d1"]', rid))
+    assert e.launcher.launch(rid).status == "escalated"
+    assert json.loads(e.row(rid)["hook_decision_ids"]) == ["d0", "d1"]  # d1 once
+
+
+def test_a_damaged_older_round_does_not_stop_the_younger_ones(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_env(tmp_path, fake_tools)
+    _, bad_ids = e.new_round(1)
+    _, bad_override = e.new_round(2)
+    _, good = e.new_round(3)
+    e.db.conn.execute("UPDATE rounds SET run_ids = '{bad' WHERE id = ?", (bad_ids,))
+    e.db.conn.execute("UPDATE rounds SET launch_override = '[' WHERE id = ?", (bad_override,))
+    report = e.launcher.launch_queued()
+    assert report.started == 1 and e.row(good)["state"] == "running"
+    by_round = {r.round_id: r for r in report.results}
+    assert by_round[bad_ids].status == "deferred" and by_round[bad_ids].detail == "run_ids_damaged"
+    assert by_round[bad_override].detail == "launch_override_damaged"
+    assert e.row(bad_ids)["state"] == "queued" and e.row(bad_ids)["attempt"] == 0
+    direct = e.launcher.launch(bad_ids)  # never raises
+    assert direct.status == "deferred"
+
+
+def test_a_tool_level_deferral_ends_the_cycle_after_one_round(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_env(
+        tmp_path,
+        fake_tools,
+        rr=fr.world(faults=[fr.fault(command="list", error=fr.error("internal"))]),
+    )
+    rids = [e.new_round(n)[1] for n in (1, 2, 3)]
+    report = e.launcher.launch_queued()
+    assert [r.status for r in report.results] == ["deferred"]
+    assert len(e.runs_of(e.rr, "list")) == 1
+    assert all(e.row(r)["state"] == "queued" for r in rids)
+
+
+def test_a_run_this_tool_canceled_is_not_adopted(tmp_path: Path, fake_tools: Toolbox) -> None:
+    e = make_env(tmp_path, fake_tools)
+    item, rid = e.new_round()
+    gone = fr.run("rr-cccccccc", state="failed", reason="canceled", labels=labels(item))
+    e.rr.set_scenario(fr.world([gone]))
+    res = e.launcher.launch(rid)
+    assert res.status == "started" and res.run_id != "rr-cccccccc"
+
+
+def test_a_failed_commit_of_any_kind_cancels_the_run_it_created(
+    tmp_path: Path, fake_tools: Toolbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch import rounds as rz
+
+    e = make_env(tmp_path, fake_tools)
+    _, rid = e.new_round()
+
+    def refuse(*a: object, **k: object) -> object:
+        raise rz.IllegalRoundTransition("held meanwhile", details={})
+
+    monkeypatch.setattr(e.book, "transition", refuse)
+    res = e.launcher.launch(rid)
+    assert res.status == "busy"
+    assert len(e.runs_of(e.rr, "cancel")) == 1
+
+
+def test_the_launch_slot_is_checked_at_the_commit(tmp_path: Path, fake_tools: Toolbox) -> None:
+    e = make_env(tmp_path, fake_tools)
+    _, rid = e.new_round()
+
+    def backend(call: gateway.Call) -> gateway.Result:
+        res = gateway._spawn(call)  # pyright: ignore[reportPrivateUsage]
+        if "--no-wait" in call.argv:  # another process takes the slot over while we start
+            e.db.conn.execute("UPDATE leases SET token = 'stolen' WHERE name = 'launch-slot'")
+        return res
+
+    with gateway.use_backend(backend):
+        res = e.launcher.launch(rid)
+    assert res.status == "lease_lost" and e.row(rid)["state"] == "queued"
+    e.db.conn.execute("DELETE FROM leases WHERE name = 'launch-slot'")
+    again = e.launcher.launch(rid)  # the run is found by its labels
+    assert again.status == "adopted" and len(run_calls(e)) == 1
+
+
+@pytest.mark.parametrize(
+    "actor", ["auto:review-watch", "human:", "human:a b", "human:" + "x" * 65, "x"]
+)
+def test_a_damaged_override_actor_launches_nothing(env: Env, actor: str) -> None:
+    _, rid = env.new_round()
+    env.db.conn.execute(
+        "UPDATE rounds SET launch_override = ? WHERE id = ?",
+        (json.dumps({"actor": actor, "at": "2026-10-02T12:00:00.000000Z"}), rid),
+    )
+    res = env.launcher.launch(rid)
+    assert res.status == "deferred" and res.detail == "launch_override_damaged"
+    assert run_calls(env) == []

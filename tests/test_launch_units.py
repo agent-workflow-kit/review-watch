@@ -62,8 +62,6 @@ def test_classify(rc: int, error: object, kind: str, reason: str | None) -> None
     [
         (1, env("internal")),
         (13, env("escalated")),  # no hook
-        (13, env("escalated", hook="pre-run", decision_ids=["bad id"])),
-        (13, env("escalated", hook="pre-run", decision_ids="d1")),
         (12, env("vetoed")),  # the exit does not match the code
         (0, env("failed")),
         (12, "not an object"),
@@ -73,6 +71,20 @@ def test_classify(rc: int, error: object, kind: str, reason: str | None) -> None
 )
 def test_off_contract_pairs_have_no_verdict(rc: int, error: object) -> None:
     assert lc.classify_no_run(rc, error) is None
+
+
+@pytest.mark.parametrize("ids", [["bad id"], [["x"]], [1], "d-1", ["d1"] * 40, {"a": 1}, None])
+def test_exit_13_with_malformed_decision_ids_still_escalates_without_them(ids: object) -> None:
+    v = lc.classify_no_run(13, env("escalated", hook="pre-run", decision_ids=ids))
+    assert v is not None and v.kind == "escalate" and v.decision_ids == ()
+
+
+@pytest.mark.parametrize("reason", [["x"], {"a": 1}, 7, None, [], {}])
+@pytest.mark.parametrize("rc", [12, 20])
+def test_a_reason_that_is_not_a_string_never_raises(rc: int, reason: object) -> None:
+    code = "failed" if rc == 12 else "refused"
+    v = lc.classify_no_run(rc, env(code, reason=reason, details={"retryable": True}))
+    assert v is not None and v.kind in ("retry", "failed")
 
 
 def test_retry_after_is_bounded() -> None:
