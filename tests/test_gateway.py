@@ -17,6 +17,7 @@ import pytest
 
 from review_watch import gateway
 from review_watch.gateway import GatewayRefusal, Launch, Outcome
+from tests import pass_env_corpus
 from tests.fakegateway import FakeGateway
 
 PY = sys.executable
@@ -1114,3 +1115,32 @@ def test_gatectl_check_refuses_a_diverging_timeout_arg(
     with pytest.raises(GatewayRefusal):
         gateway.gatectl(["g"], ["check", "p", *extra], gate_timeout=60)
     assert fake_gateway.calls == []
+
+
+# #65: one public predicate for the refused pass_env names (config validation uses it too).
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.REFUSED + pass_env_corpus.MALFORMED)
+def test_pass_env_refusal_reports_a_reason_for_refused_and_malformed(name: str) -> None:
+    assert gateway.pass_env_refusal(name)
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.ALLOWED)
+def test_pass_env_refusal_allows_the_allowed_corpus(name: str) -> None:
+    assert gateway.pass_env_refusal(name) is None
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.CORPUS)
+def test_launch_env_agrees_with_the_predicate(name: str) -> None:
+    refused = gateway.pass_env_refusal(name) is not None
+    try:
+        gateway.launch_env([name])
+    except GatewayRefusal:
+        assert refused
+    else:
+        assert not refused
+
+
+@pytest.mark.parametrize("bad", [None, 1, b"A", ["A"]])
+def test_pass_env_refusal_rejects_non_strings(bad: object) -> None:
+    assert gateway.pass_env_refusal(bad)

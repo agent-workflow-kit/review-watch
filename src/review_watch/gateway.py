@@ -84,6 +84,7 @@ LAUNCH_ENV_NAMES = (
     "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
 )
+_LAUNCH_ENV_UPPER = frozenset(n.upper() for n in LAUNCH_ENV_NAMES)
 
 STATE_CHANGING_TOOLS = frozenset({"crontab", "tmux", "ssh-add", "launchctl"})
 
@@ -105,6 +106,7 @@ _KEYWORDS = frozenset(
 _GLUED_REDIRECT = re.compile(r"\d*[<>]&?\d*-?\Z")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_PASS_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")  # the config schema's pattern
 
 # Variables that change what a child executes or loads (case-insensitive). Neither ``run(env=)``
 # nor ``jobs.pass_env`` may name them. GIT_ASKPASS, SSH_ASKPASS and credential names stay allowed.
@@ -431,6 +433,22 @@ def _check_cwd(cwd: str | os.PathLike[str] | None) -> str | None:
     return path
 
 
+def pass_env_refusal(name: object) -> str | None:
+    """Why ``name`` may not be in ``jobs.pass_env``, or ``None`` when it may.
+
+    The one rule for the gateway's ``launch_env`` and for config validation: a valid variable
+    name (at most 128 characters), not on the blocklist (matched case-insensitively), and not
+    one of ``LAUNCH_ENV_NAMES`` (already passed; matched case-insensitively too).
+    """
+    if not isinstance(name, str) or not _PASS_ENV_NAME.fullmatch(name):
+        return "is not a valid environment variable name"
+    if _BLOCKED_ENV.match(name):
+        return "may not be passed to a child"
+    if name.upper() in _LAUNCH_ENV_UPPER:
+        return "is already in the launch environment"
+    return None
+
+
 def _check_env_name(name: object, what: str) -> str:
     if not isinstance(name, str) or not _ENV_NAME.match(name):
         raise GatewayRefusal(f"{what} name {name!r} is not a valid variable name")
@@ -472,11 +490,10 @@ def launch_env(pass_env: Sequence[str] = ()) -> dict[str, str]:
     The match is case-insensitive.
     """
     names: list[str] = list(LAUNCH_ENV_NAMES)
-    fixed = {n.upper() for n in LAUNCH_ENV_NAMES}
     for name in pass_env:
-        _check_env_name(name, "pass_env")
-        if name.upper() in fixed:
-            raise GatewayRefusal(f"pass_env name {name!r} is already in the launch environment")
+        reason = pass_env_refusal(name)
+        if reason:
+            raise GatewayRefusal(f"pass_env name {name!r} {reason}")
         names.append(name)
     return {n: os.environ[n] for n in dict.fromkeys(names) if n in os.environ}
 

@@ -33,6 +33,7 @@ from pydantic import (
     field_validator,
 )
 
+from review_watch.gateway import pass_env_refusal
 from review_watch.pathmatch import validate_allowlist_glob, validate_glob
 from review_watch.sanitize import GRAMMARS
 
@@ -168,7 +169,6 @@ _POLICY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ACCOUNT_ID = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:[A-Za-z0-9][A-Za-z0-9:/_=.+-]{0,127}")
 _QUEUE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
-_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _ACTOR_NAME = re.compile(r"[A-Za-z0-9._@-]{1,64}")
 _CRON = re.compile(r"[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}")
 _TZ = re.compile(r"[A-Za-z0-9._/+-]{1,64}")
@@ -181,6 +181,13 @@ _POLL_DEADLINE = re.compile(
     r"(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s"
 )
 _UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _pass_env_name(value: str) -> str:
+    reason = pass_env_refusal(value)  # the gateway owns the rule; config rejects at load
+    if reason:
+        raise ValueError(f"must be an environment variable name the gateway passes: it {reason}")
+    return value
 
 
 def _matcher(regex: re.Pattern[str], what: str) -> Callable[[str], str]:
@@ -335,7 +342,7 @@ class Jobs(_Model):
     use_jobsctl: Any = "auto"
     queue: Annotated[str, AfterValidator(_matcher(_QUEUE, "1 to 64 of A-Za-z0-9._-"))] = "reviews"
     pass_env: Annotated[
-        list[Annotated[str, AfterValidator(_matcher(_ENV_NAME, "an environment variable name"))]],
+        list[Annotated[str, AfterValidator(_pass_env_name)]],
         AfterValidator(_unique),
     ] = Field(default_factory=list)
 

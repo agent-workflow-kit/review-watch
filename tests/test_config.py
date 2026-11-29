@@ -15,6 +15,7 @@ import yaml
 
 from review_watch import config as cfg
 from review_watch.config import ConfigError, LoadedConfig, load_config
+from tests import pass_env_corpus
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config.example.yaml"
@@ -1401,3 +1402,50 @@ def test_auto_approve_error_blames_the_flag_that_enabled_it(main_file: Path) -> 
         load_config(flags={"auto_approve.enabled": True})
     assert exc.value.key == "auto_approve.enabled"
     assert exc.value.problems[0].source == "flag auto_approve.enabled"
+
+
+# #65: pass_env rejects exactly the names the gateway refuses.
+
+
+def _config_refuses(name: str) -> bool:
+    try:
+        cfg.Jobs.model_validate({"pass_env": [name]})
+    except ValueError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.CORPUS)
+def test_pass_env_rejected_set_equals_the_gateways(name: str) -> None:
+    from review_watch import gateway
+
+    assert _config_refuses(name) == (gateway.pass_env_refusal(name) is not None)
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.REFUSED + pass_env_corpus.MALFORMED)
+def test_pass_env_refused_name_fails_load_naming_the_key(tmp_path: Path, name: str) -> None:
+    e = fails(tmp_path, body(f"jobs: {{pass_env: [A_OK, {json.dumps(name)}]}}\n"))
+    assert e.key == "jobs.pass_env[1]", str(e)
+
+
+@pytest.mark.parametrize("name", pass_env_corpus.ALLOWED)
+def test_pass_env_allowed_name_loads(tmp_path: Path, name: str) -> None:
+    c = load_text(tmp_path, body(f"jobs: {{pass_env: [{json.dumps(name)}]}}\n"))
+    assert c.settings.jobs.pass_env == [name]
+
+
+def test_pass_env_huge_list_of_allowed_names_loads_and_one_bad_is_found(tmp_path: Path) -> None:
+    names = [f"V{i}" for i in range(5000)]
+    c = load_text(tmp_path, body(f"jobs: {{pass_env: {json.dumps(names)}}}\n"))
+    assert len(c.settings.jobs.pass_env) == 5000
+    e = fails(tmp_path, body(f"jobs: {{pass_env: {json.dumps([*names, 'LD_PRELOAD'])}}}\n"))
+    assert e.key == "jobs.pass_env[5000]"
+
+
+def test_pass_env_empty_list_loads(tmp_path: Path) -> None:
+    assert load_text(tmp_path, body("jobs: {pass_env: []}\n")).settings.jobs.pass_env == []
+
+
+def test_pass_env_case_variants_of_one_name_are_distinct_allowed_names(tmp_path: Path) -> None:
+    c = load_text(tmp_path, body("jobs: {pass_env: [My_Tok, MY_TOK]}\n"))
+    assert c.settings.jobs.pass_env == ["My_Tok", "MY_TOK"]
