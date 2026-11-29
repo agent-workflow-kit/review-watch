@@ -480,8 +480,8 @@ def test_the_state_files_are_private_to_the_user(tool: FakeTool, tmp_path: Path)
     finally:
         os.umask(old)
     files = sorted(p.name for p in tool.state_dir.iterdir())
-    assert "posted.json" in files and "posted.json.tmp" not in files
-    for name in ("posted.json", "posted.lock", "calls.jsonl"):
+    assert "state.json" in files and "state.json.tmp" not in files
+    for name in ("state.json", "state.lock", "calls.jsonl"):
         assert stat.S_IMODE((tool.state_dir / name).stat().st_mode) == 0o600, name
 
 
@@ -527,3 +527,27 @@ def test_a_caller_holding_stdin_open_does_not_keep_the_call_unrecorded(
     assert child.returncode == 0, out
     (call,) = tool.calls
     assert call.stdin == text and call.extra["command"] == "review"
+
+
+def test_a_stdin_nobody_closes_is_a_harness_error_not_a_hang(fake_tools: Toolbox) -> None:
+    """The shared stdin deadline (``max_hang_seconds``): an open pipe that is never written to or
+    closed ends the fake with exit 99 and a harness-error line, after the call was recorded."""
+    tool = fp.install(fake_tools, {**fp.scenario("github_open"), "max_hang_seconds": 1})
+    child = subprocess.Popen(
+        ["pr-comment", "draft", "check", "-", "--json"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        child.wait(timeout=30)  # stdin is left open until the fake gives up
+        assert child.stderr is not None
+        err = child.stderr.read()
+    finally:
+        if child.poll() is None:
+            child.kill()  # a child this test started, by its own handle
+            child.wait()
+    assert child.returncode == 99, err
+    assert "harness error" in err and "max_hang_seconds" in err
+    assert len(tool.calls) == 1

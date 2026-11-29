@@ -753,7 +753,7 @@ def test_a_signal_during_a_hung_write_is_outcome_unknown_and_the_write_landed(
     plan = f.plan()
     child = start(fp.review_args(f.path, plan=plan))
     try:
-        wait_for(lambda: (tool.state_dir / "posted.json").exists(), "the write to land")
+        wait_for(lambda: (tool.state_dir / "state.json").exists(), "the write to land")
         time.sleep(0.2)
         child.send_signal(sig)
         out, err_text = child.communicate(timeout=20)
@@ -860,7 +860,7 @@ def keyed(f: Flow, key: str, *, post: bool) -> Result:
 
 
 def posted_state(tool: FakeTool) -> dict[str, Any]:
-    result: dict[str, Any] = json.loads((tool.state_dir / "posted.json").read_text("utf-8"))
+    result: dict[str, Any] = json.loads((tool.state_dir / "state.json").read_text("utf-8"))
     return result
 
 
@@ -919,7 +919,7 @@ def test_a_dry_run_is_not_blocked_by_a_hung_write(fake_tools: Toolbox, tmp_path:
     plan = f.plan()
     child = start(fp.review_args(f.path, plan=plan))
     try:
-        wait_for(lambda: (tool.state_dir / "posted.json").exists(), "the write to land")
+        wait_for(lambda: (tool.state_dir / "state.json").exists(), "the write to land")
         started = time.monotonic()
         got = subprocess.run(
             ["pr-comment", *fp.review_args(f.path)],
@@ -976,7 +976,7 @@ def test_a_gitlab_write_that_landed_before_a_signal_is_complete_on_rerun(
     plan = f.plan()
     child = start(fp.review_args(f.path, **f.kw, plan=plan))
     try:
-        wait_for(lambda: (tool.state_dir / "posted.json").exists(), "the write to land")
+        wait_for(lambda: (tool.state_dir / "state.json").exists(), "the write to land")
         time.sleep(0.3)
         child.send_signal(signal.SIGTERM)
         child.communicate(timeout=20)
@@ -1250,7 +1250,7 @@ def test_a_post_time_stale_head_posts_nothing_and_the_rerun_posts(
     assert got.returncode == 20
     err = doc(got)["error"]
     assert (err["reason"], err["details"]) == ("stale_head", {"head_sha": fp.HEAD2})
-    assert not (tool.state_dir / "posted.json").exists()
+    assert not (tool.state_dir / "state.json").exists()
     tool.set_scenario(fp.scenario("github_open"))
     assert doc(f.post(plan))["already_posted"] is False
 

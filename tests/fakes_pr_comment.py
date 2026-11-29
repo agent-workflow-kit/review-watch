@@ -15,7 +15,7 @@ The fake models the two commands review-watch runs, ``review`` (dry run and post
 - ``landed``: dedupe keys already on the host, ``{key: entry}`` (``landed_entry(...)``; an entry
   holds the key for the scenario's PRs, or for the one named by its ``pr``); a post that lands
   adds its key for its target PR (a key is per PR), so a rerun answers ``already_posted`` (state
-  kept in ``posted.json`` of the state dir, mode 0600, not in the scenario, so
+  kept in ``state.json`` of the state dir, mode 0600, not in the scenario, so
   ``FakeTool.set_scenario`` between calls keeps it). Two simultaneous runs can both post: the
   state is locked only while a write loads, changes and saves it, never across a hang or sleep.
 - ``faults``: ordered; the first whose ``when`` (``command``, ``host``, ``pr``, ``mode``, ``nth``)

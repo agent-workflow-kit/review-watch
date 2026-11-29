@@ -28,7 +28,6 @@ scenario, a bug in the fake) prints ``fake pr-comment: harness error: ...`` and 
 from __future__ import annotations
 
 import copy
-import fcntl
 import hashlib
 import html
 import json
@@ -1512,28 +1511,13 @@ class World:
 # --- state: what has landed, kept in the state dir ---------------------------------------------
 
 
-def save_state(state_dir: str, state: dict[str, Any]) -> None:
-    path = os.path.join(state_dir, "posted.json")
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)  # a leftover temp file from an older run keeps its mode otherwise
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(state, f)
-    os.replace(tmp, path)
-
-
 def slot(pr: str, key: str) -> str:
     """The dedupe store key: per target PR, as forgectl's is (a PR never holds a newline)."""
     return f"{pr.lower()}\n{key}"
 
 
-def _load(state_dir: str, scenario: dict[str, Any]) -> dict[str, Any]:
-    try:
-        with open(os.path.join(state_dir, "posted.json"), encoding="utf-8") as f:
-            loaded: dict[str, Any] = json.load(f)
-        return loaded
-    except FileNotFoundError:
-        pass
+def _seed(scenario: dict[str, Any]) -> dict[str, Any]:
+    """The keys on the host before any write: the scenario's ``landed`` entries."""
     keys: dict[str, Any] = {}
     prs = [p["pr"] for p in scenario.get("prs", [])]
     for key, entry in scenario.get("landed", {}).items():
@@ -1543,34 +1527,35 @@ def _load(state_dir: str, scenario: dict[str, Any]) -> dict[str, Any]:
     return {"seq": 0, "keys": keys}
 
 
-@contextmanager
-def state_lock(state_dir: str) -> Iterator[None]:
-    fd = os.open(os.path.join(state_dir, "posted.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)  # closing releases the lock
-
-
 def snapshot(state_dir: str, scenario: dict[str, Any]) -> dict[str, Any]:
-    """The keys on the host as of now, read under the lock; nothing is kept locked or written."""
-    with state_lock(state_dir):
-        return _load(state_dir, scenario)
+    """The keys on the host as of now. The state file is replaced atomically (FakeRun.state), so a
+    read needs no lock; nothing is written, so a read leaves no file behind."""
+    try:
+        with open(os.path.join(state_dir, "state.json"), encoding="utf-8") as f:
+            loaded: dict[str, Any] = json.load(f)
+        if loaded:
+            return loaded
+    except FileNotFoundError:
+        pass
+    return _seed(scenario)
 
 
 @contextmanager
-def posted_state(state_dir: str, scenario: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """Load, modify and save the keys on the host in one locked step, saved however the step ends
-    (a write that landed stays landed when its answer is an error). Never held across a hang, a
-    sleep or a raw answer: two simultaneous runs can both post (docs/interface.md), and the
-    second one to write finds the key of the first."""
-    with state_lock(state_dir):
-        state = _load(state_dir, scenario)
+def posted_state(run: fakecommon.FakeRun, scenario: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Load, modify and save the keys on the host in one locked step (FakeRun.state), saved however
+    the step ends (a write that landed stays landed when its answer is an error). Never held
+    across a hang, a sleep or a raw answer: two simultaneous runs can both post
+    (docs/interface.md), and the second one to write finds the key of the first."""
+    failure: Exception | None = None
+    with run.state() as state:
+        if not state:
+            state.update(_seed(scenario))
         try:
             yield state
-        finally:
-            save_state(state_dir, state)
+        except Exception as exc:  # noqa: BLE001 - re-raised below, after the state is saved
+            failure = exc
+    if failure is not None:
+        raise failure
 
 
 def thread_id(n: int, i: int) -> str:
@@ -2304,7 +2289,7 @@ def run_review(
 
         def land() -> None:
             # the write reaches the host (and is saved) before the fault hangs or answers
-            with posted_state(run.state_dir, scenario) as state:
+            with posted_state(run, scenario) as state:
                 try:
                     box["wrote"] = review.write(state, tolerate=True)
                 except Fail:
@@ -2314,7 +2299,7 @@ def run_review(
             return review.result(box["wrote"], None, False) if "wrote" in box else {}
 
         apply_fault(run, call_fault, backend, json_mode, landing=land, outcome=outcome)
-    with posted_state(run.state_dir, scenario) as state:
+    with posted_state(run, scenario) as state:
         wrote = review.write(state)
     doc = review.result(wrote, None, False)
     if json_mode:
@@ -2446,9 +2431,8 @@ def main(argv: list[str]) -> int:
         record(command=args.command, pr=pr_text, host=host_text, mode=mode)
         stdin_bytes: bytes | None = None
         if reads_stdin(args):
-            data: bytes = sys.stdin.buffer.read(MAX_DRAFT_BYTES + 1)
-            stdin_bytes = data
-            record_stdin(run, data.decode("utf-8", "surrogateescape"))
+            stdin_bytes = run.read_stdin(MAX_DRAFT_BYTES + 1)
+            record_stdin(run, run.stdin_seen or "")
         if args.command not in ("review", "draft check"):
             fakecommon.write_text(
                 sys.stderr, f"fake pr-comment: not modeled: command {args.command}\n"
