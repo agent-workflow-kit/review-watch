@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-pytest_plugins = ["pytester"]
+pytest_plugins = ["pytester", "tests.fakegateway"]
 
 # Variables that point real tools (tmux, git, ssh, gh, glab, gpg, editors, XDG-aware programs)
 # at the user's state or credentials.

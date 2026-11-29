@@ -251,7 +251,10 @@ Each call to a sibling has a fixed timeout, and a timeout kills the exact child'
 | `gatectl check` | `gate.timeout` plus 30 s |
 | `gatectl outcome`, `stats` | 60 s |
 | jobsctl | 60 s |
+| `crontab -l`, `crontab -` (the fixed crontab argv) | 30 s |
 | hooks | per config |
+
+A call ends when its leader exits: descendants that outlive the leader and hold its output pipes are not waited for or killed (`review-run run --no-wait` leaves its agent running on purpose); the gateway drains what is readable for about a second and closes the pipes. A holder that loses its lease cancels an in-flight call through the call's cancel event (the same kill as a timeout, outcome `cancelled`). Every call may take a working directory (`<state dir>/jobs` for sibling calls). The gateway refuses a timeout above 86400 s and a `gatectl check` whose `--timeout` differs from `gate.timeout` rounded up to whole seconds.
 
 A timed-out call is a failure of that object only. Child stdout is capped at 32 MiB. Every lease (the `poll` lease and each round's) records the holder's PID plus process start time and an expiry. The holder renews it from a heartbeat every 60 s for as long as the process lives, including while a sibling call or a hook runs; the expiry is 5 minutes after the last renewal and is what lets another process take over the lease of a holder that died. A holder whose renewal fails (the lease was taken over after it stalled) stops at once: it kills the process group of a `pr-comment` write in flight (the same kill as a timeout), discards the result of any other call in flight and writes nothing more, and normal recovery picks up whatever the call did (a run is found by its labels, Run outcomes; a post is resolved through its intent, Post intent and recovery). A lease taker never starts a `pr-comment` write while the previous holder's write may still be running (Post intent and recovery), because two simultaneous runs of the same post can both land. A host with two timed-out calls in one cycle is skipped for the rest of the cycle and counts as a failed host for `poll_failed`. The whole cycle has the deadline `poll.deadline` (Detection and the poll cycle).
 
@@ -662,7 +665,7 @@ How the loader reads files and layers (the contract the tests pin):
 | `max_attempts` | 2 | launches per round; per repo free |
 | `jobs.use_jobsctl` | `auto` | `auto`, `true`, `false` |
 | `jobs.queue` | `reviews` | jobsctl queue; review-watch passes `--kill-grace 125s` and `--max-retries 0` |
-| `jobs.pass_env` | `[]` | names passed to the review job, through jobsctl's env file or, without jobsctl, from `poll`'s environment |
+| `jobs.pass_env` | `[]` | names passed to the review job, through jobsctl's env file or, without jobsctl, from `poll`'s environment; valid variable names only, and never a name (matched case-insensitively) that changes what a child loads or runs: `GIT_CONFIG*`, `LD_*`, `DYLD_*`, `PYTHON*`, `BASH_FUNC_*`, `MALLOC_*`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `PROMPT_COMMAND`, `NODE_OPTIONS`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_PROXY_COMMAND`, `GIT_DIR`, `GIT_WORK_TREE`, `GCONV_PATH`, `NLSPATH`, `LOCPATH` and the names already in the launch environment (`GIT_ASKPASS`, `SSH_ASKPASS` and token names are allowed); config validation rejects the same names as the gateway |
 | `review.skill` | `null` | review-run's default skill; per repo override |
 | `review.previous` | `true` | pass the PR's newest done review as `--previous` |
 | `tiers.lines` | `[50, 300]` | per-repo override may only be lower or equal elementwise |
