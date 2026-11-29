@@ -571,7 +571,7 @@ def test_a_revision_stored_during_the_edit_wins(
     assert [r.n for r in world.revisions()] == [1, 2] and len(private_files(world)) == 1
 
 
-def test_a_benign_rev_bump_during_the_edit_does_not_lose_the_edit(
+def test_a_state_change_between_editable_states_during_the_edit_does_not_lose_the_edit(
     world: World, tty: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("EDITOR", "ed")
@@ -603,3 +603,112 @@ def test_a_real_scripted_editor_through_the_real_gateway(
     assert code == 0 and out["revision"] == 2, out
     with Store.open(world.e.root) as s:
         assert json.loads(s.get_revision(world.rid, 2))["body"] == "scripted"
+
+
+# --- late failures keep the path, the editor's stdout, hints (review round 1) ----------------
+
+
+def _edit_body(world: World, body: str = "mine") -> None:
+    def editor(path: Path) -> int:
+        doc = json.loads(path.read_text())
+        doc["body"] = body
+        path.write_text(json.dumps(doc))
+        return 0
+
+    world.editor = editor
+
+
+def test_a_full_round_is_refused_before_the_editor_opens(
+    world: World, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOR", "ed")
+    with Store.open(world.e.root) as s:
+        for i in range(49):
+            s.add_revision(world.rid, "edit", f'{{"n": {i}}}'.encode(), author="human:me")
+    code, out = world.edit_tty()
+    assert (code, *reason(out)) == (2, "usage", "invalid_draft")
+    assert out["error"]["details"]["cause"] == "revision_limit"
+    assert world.editor_calls == [] and private_files(world) == []
+
+
+@pytest.mark.parametrize("which", ["limit", "busy", "lease"])
+def test_a_store_failure_after_the_editor_keeps_and_names_the_file(
+    world: World, tty: None, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    from review_watch import store as store_mod
+
+    monkeypatch.setenv("EDITOR", "ed")
+    _edit_body(world)
+    raised: dict[str, Exception] = {
+        "limit": store_mod.RevisionLimit("full"),
+        "busy": store_mod.StoreBusy("busy"),
+        "lease": store_mod.StoreError("lease", reason="lease_lost"),
+    }
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise raised[which]
+
+    monkeypatch.setattr(store_mod.Store, "add_revision", boom)
+    code, out = world.edit_tty()
+    (kept,) = private_files(world)
+    assert code != 0 and out["error"]["details"]["path"] == str(kept)
+    assert str(kept) in out["error"]["message"]
+    if which == "limit":
+        assert (code, *reason(out)) == (2, "usage", "invalid_draft")
+    if which == "busy":
+        assert (code, *reason(out)) == (12, "failed", "store_busy")
+
+
+def test_an_interrupt_after_the_editor_names_the_kept_file_on_stderr(
+    world: World, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch import edit as edit_mod
+
+    monkeypatch.setenv("EDITOR", "ed")
+    _edit_body(world)
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(edit_mod, "_pr_comment_check", boom)
+    code, _out, err = world.cli("edit", world.rid, "--actor", "human:me")
+    (kept,) = private_files(world)
+    assert code != 0 and f"edit kept at {kept}" in err
+
+
+def test_the_editors_stdout_never_reaches_a_piped_stdout(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    script = tmp_path / "noisy.sh"
+    script.write_text("#!/bin/sh\necho NOISE-ON-STDOUT\n")
+    script.chmod(0o755)
+    capfd.readouterr()
+    result = gateway._spawn(Call((str(script), str(tmp_path / "f")), {}, interactive=True))
+    cap = capfd.readouterr()
+    assert result.returncode == 0
+    assert cap.out == "" and "NOISE-ON-STDOUT" in cap.err
+
+
+def test_an_unchanged_result_hints_that_the_editor_must_wait(
+    world: World, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOR", "ed")
+    code, out, _ = world.cli("edit", world.rid, "--actor", "human:me")
+    assert code == 0 and "--wait" in out
+
+
+def test_a_spawn_failure_names_its_detail(
+    world: World, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOR", "ed")
+    real_backend = gateway._backend
+
+    def backend(call: Call) -> Result:
+        if call.interactive:
+            return Result(call.argv, Outcome.SPAWN_FAILED, None, detail="PermissionError: nope")
+        return real_backend(call)
+
+    with gateway.use_backend(backend):
+        code, out = world.edit_tty()
+    assert (code, out["error"]["code"]) == (12, "failed")
+    assert "PermissionError: nope" in out["error"]["message"]

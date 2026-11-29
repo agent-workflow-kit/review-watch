@@ -37,17 +37,19 @@ from typing import Any, Final
 
 from . import gateway
 from .command import CommandResult, Context
-from .errors import CliError, safe_line, usage_error
+from .errors import MESSAGE_MAX, CliError, safe_line, to_cli_error, usage_error
 from .finalize import DraftInvalid, check_draft
 from .launch import ensure_jobs_dir
 from .leases import Leases
 from .sanitize import dumps_ascii
 from .store import (
     MAX_REVISION_BYTES,
+    MAX_REVISIONS_PER_ROUND,
     RefNotFound,
     Revision,
     Store,
     StoreCorrupt,
+    StoreError,
     create_private_file,
 )
 
@@ -157,6 +159,12 @@ def _start(ctx: Context) -> _Start:
                 f"the latest revision is {base.n}, not {args.base_revision}",
                 reason="revision_changed",
                 details={"revision": base.n},
+            )
+        if len(revisions) >= MAX_REVISIONS_PER_ROUND:
+            raise _invalid(
+                None,
+                "revision_limit",
+                f"the round already has {MAX_REVISIONS_PER_ROUND} revisions",
             )
         base_doc = _load(store.get_revision(round_id, base.n), "draft")
         first = _load(store.get_revision(round_id, 1), "draft")
@@ -274,7 +282,10 @@ def _round_trip(start: _Start) -> tuple[bytes, Path]:
         )
     if result.outcome is not gateway.Outcome.EXITED:
         _unlink(path)
-        raise CliError("failed", "the editor could not be started", details={"tool": "editor"})
+        detail = f": {safe_line(result.detail, 200)}" if result.detail else ""
+        raise CliError(
+            "failed", f"the editor could not be started{detail}", details={"tool": "editor"}
+        )
     if result.returncode != 0:
         _unlink(path)
         raise CliError(
@@ -390,6 +401,9 @@ def _store_revision(start: _Start, canon: bytes, actor: str, keep: Path | None) 
         if row is None:
             raise RefNotFound(f"no round {start.round_id}")
         state, rev = row
+        # ``rev`` is read here, inside the transaction that commits, so the compare-and-set below
+        # cannot lose to a bump during the edit (a state change between editable states is
+        # tolerated); the protection against a racing edit is the revision-count check below.
         if state not in EDITABLE_STATES:
             raise _err(
                 keep,
@@ -429,11 +443,29 @@ def edit_command(ctx: Context) -> CommandResult:
     if args.draft_file == "-" and ctx.stdin_tty:
         raise usage_error("--draft-file - reads stdin, which is a terminal")
     start = _start(ctx)
-    keep: Path | None = None
-    if args.draft_file is None:
-        raw, keep = _round_trip(start)
-    else:
-        raw = _read_draft_file(args.draft_file)
+    if args.draft_file is not None:
+        return _finish(ctx, start, _read_draft_file(args.draft_file), None)
+    raw, keep = _round_trip(start)
+    try:
+        return _finish(ctx, start, raw, keep)
+    except (CliError, StoreError) as error:
+        raise _with_path(error, keep) from None
+    except BaseException:
+        if keep.exists():
+            print(f"edit kept at {keep}", file=sys.stderr)
+        raise
+
+
+def _with_path(error: CliError | StoreError, keep: Path) -> CliError:
+    """``error`` as a CliError that names the kept edit file (code, reason and exit unchanged)."""
+    out = error if isinstance(error, CliError) else to_cli_error(error)
+    if "path" not in out.details:
+        out.details["path"] = str(keep)
+        out.message = safe_line(f"{out.message}; your edit is kept in {keep}", MESSAGE_MAX)
+    return out
+
+
+def _finish(ctx: Context, start: _Start, raw: bytes, keep: Path | None) -> CommandResult:
     doc = _validate(start, raw, keep)
     if _canonical(doc) == _canonical(start.base_doc):
         _unlink(keep)
@@ -446,7 +478,15 @@ def edit_command(ctx: Context) -> CommandResult:
                 "sha256": base.sha256,
                 "size": base.size,
             },
-            [f"{start.round_id}: the draft is unchanged; nothing was stored"],
+            [
+                f"{start.round_id}: the draft is unchanged; nothing was stored"
+                + (
+                    " (if you changed it, the editor must wait until the file is closed: use its"
+                    " wait flag, for example --wait)"
+                    if keep is not None
+                    else ""
+                )
+            ],
         )
     canon = (dumps_ascii(doc, indent=2) + "\n").encode("ascii")
     if len(canon) > MAX_REVISION_BYTES:
