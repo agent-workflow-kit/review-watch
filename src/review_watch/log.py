@@ -946,7 +946,8 @@ def read_jsonl(
         newline = data.find(b"\n", pos)
         end = end_of_data if newline < 0 else newline
         begin, pos = pos, end + 1
-        if end - begin > MAX_RECORD_BYTES:
+        # The cap counts the newline, as _complete_lines does for the rewrite path.
+        if end - begin + (1 if newline >= 0 else 0) > MAX_RECORD_BYTES:
             skipped += 1
             continue
         raw = data[begin:end]

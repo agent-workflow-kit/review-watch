@@ -322,6 +322,24 @@ def test_reader_skips_a_giant_line(root: Path, writer: lg.LogWriter) -> None:
     assert [r["code"] for r in result.records] == ["a", "b"] and result.skipped == 1
 
 
+@pytest.mark.parametrize("line_bytes", [lg.MAX_RECORD_BYTES, lg.MAX_RECORD_BYTES + 1])
+def test_reader_and_rewrite_agree_on_the_line_cap_boundary(
+    root: Path, writer: lg.LogWriter, line_bytes: int
+) -> None:
+    writer.write("warning", "info", code="a")
+    prefix = b'{"x":"'
+    suffix = b'"}'
+    filler = line_bytes - 1 - len(prefix) - len(suffix)  # the line, newline included
+    with open(root / "log.jsonl", "ab") as handle:
+        handle.write(prefix + b"a" * filler + suffix + b"\n")
+    allowed = line_bytes <= lg.MAX_RECORD_BYTES
+    read = lg.read_log(root)
+    assert len(read.records) == (2 if allowed else 1)
+    with lg.log_lock(root) as locked:
+        result = locked.rewrite(lambda ls: ls)
+    assert result.written == (2 if allowed else 1)
+
+
 # --- disk full, durability ---------------------------------------------------------------
 
 
