@@ -34,6 +34,7 @@
     "n": {
       "type": "integer",
       "minimum": 1,
+      "maximum": 999999999,
       "description": "The number the round will get."
     },
     "head_sha": {

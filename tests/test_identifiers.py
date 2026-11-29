@@ -176,7 +176,7 @@ def test_non_strings_are_mismatches(kind: str, bad: object) -> None:
 SCHEMA_NAMES = {
     "host": "host",
     "item_id": "item_id",
-    "round_id": "round_id",
+    "review_id": "review_id",
     "run_id": "run_id",
     "job_id": "job_id",
     "decision_id": "decision_id",
@@ -193,13 +193,17 @@ def test_patterns_match_defs_json(kind: str, name: str) -> None:
 
 
 def test_review_id_cap_matches_schema() -> None:
-    assert DEFS["post_result"]["properties"]["review_id"]["maxLength"] == 128
+    assert DEFS["review_id"]["maxLength"] == 128
 
 
-def test_round_id_is_stricter_than_the_schema_only_on_the_number() -> None:
-    assert DEFS["round_id"]["pattern"] == "^rw-[a-z2-7]{8}#[0-9]+$"
-    assert not s.is_valid_id("round_id", "rw-abcdefgh#0")
-    assert s.is_valid_id("round_id", "rw-abcdefgh#9")
+def test_round_id_matches_the_schema_number_rule() -> None:
+    # the grammar is looser on the number; the number check makes the two agree
+    assert DEFS["round_id"]["pattern"] == "^rw-[a-z2-7]{8}#[1-9][0-9]{0,8}$"
+    assert s.GRAMMARS["round_id"].pattern == r"rw-[a-z2-7]{8}#[0-9]+"
+    for value in ["rw-abcdefgh#0", "rw-abcdefgh#01", "rw-abcdefgh#1000000000"]:
+        assert not s.is_valid_id("round_id", value)
+    for value in ["rw-abcdefgh#1", "rw-abcdefgh#9", "rw-abcdefgh#999999999"]:
+        assert s.is_valid_id("round_id", value)
 
 
 def test_huge_input_is_rejected_without_scanning() -> None:
