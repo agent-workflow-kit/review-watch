@@ -23,7 +23,8 @@ Rules this module keeps:
   stepped back, a damaged row) is never trusted: the taker that sees it rewrites the stamps to
   ``now`` / ``now + ttl`` (same token, so a live holder is unaffected) and refuses with
   :class:`LeaseHeld`; it is then takeable one ``ttl`` later like any lease that stopped
-  renewing, so it can neither block forever nor be honored beyond one ``ttl``. The *holder* reasons with the monotonic clock: :meth:`Leases.ensure_held`
+  renewing, so it can neither block forever nor be honored beyond one ``ttl``.
+  The *holder* reasons with the monotonic clock: :meth:`Leases.ensure_held`
   fails once ``ttl`` has passed (monotonic) since its last successful renewal, whatever the
   wall clock says, because by then a taker may legitimately have stolen it. The stamp is taken
   *before* the renewing transaction, so the holder's local expiry is never later than the
@@ -51,6 +52,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -77,7 +79,9 @@ _TOKEN_RE: Final = re.compile(r"([0-9]{1,15})\.([0-9a-f]{32}|released)")
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _ROUND_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._#@+=-]{0,199}")
 # Columns a CAS commit never sets: identity, the CAS counter and the stamp it maintains.
-_PROTECTED_ROUND_COLUMNS: Final = frozenset({"id", "item_id", "n", "rev", "created_at", "updated_at"})
+_PROTECTED_ROUND_COLUMNS: Final = frozenset(
+    {"id", "item_id", "n", "rev", "created_at", "updated_at"}
+)
 _MAX_JOIN_SECONDS: Final = 10.0
 _FUTURE_GRACE_SECONDS: Final = 5.0
 
@@ -100,7 +104,7 @@ class LeaseHeld(LeaseError):
 
 
 class LeaseLost(LeaseError):
-    """The caller's lease was taken over, released, or has aged out locally: stop and write nothing."""
+    """The caller's lease was taken over, released or aged out locally: write nothing more."""
 
     reason = "lease_lost"
 
@@ -122,7 +126,7 @@ class Clock:
     """Wall-clock UTC (persisted values only) and a monotonic clock (local reasoning)."""
 
     wall: Callable[[], datetime] = lambda: datetime.now(UTC)
-    monotonic: Callable[[], float] = lambda: __import__("time").monotonic()
+    monotonic: Callable[[], float] = time.monotonic
 
 
 SYSTEM_CLOCK: Final = Clock()
@@ -408,7 +412,9 @@ class Leases:
                         (name, who.pid, who.start, token, stamp, stamp, expires),
                     )
                 except sqlite3.IntegrityError as error:
-                    raise LeaseHeld(f"lease {name} was taken first", details={"name": name}) from error
+                    raise LeaseHeld(
+                        f"lease {name} was taken first", details={"name": name}
+                    ) from error
             else:
                 cur = self.store.conn.execute(
                     "UPDATE leases SET holder_pid = ?, holder_start = ?, token = ?,"

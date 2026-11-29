@@ -16,7 +16,7 @@ import pytest
 
 from review_watch import leases as lz
 from review_watch.store import RefNotFound, Store, StoreBusy, StoreCorrupt, StoreInputError
-from tests.test_store import ITEM, ROUND1, add_item, add_round
+from tests.test_store import ROUND1, add_item, add_round
 
 WORKER = Path(__file__).parent / "lease_worker.py"
 T0 = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
@@ -161,9 +161,7 @@ def test_distinct_names_do_not_interfere(leases) -> None:
     assert (a.fence, b.fence) == (1, 1)
 
 
-def test_expired_lease_is_taken_over_even_if_holder_looks_alive(
-    leases, db, fc, plat, root
-) -> None:
+def test_expired_lease_is_taken_over_even_if_holder_looks_alive(leases, db, fc, plat, root) -> None:
     old = leases.acquire("poll")
     fc.advance(301)
     thief = other(root, fc, plat)
@@ -309,9 +307,7 @@ def test_renew_after_expiry_succeeds_if_nobody_took_it(leases, fc) -> None:
     leases.renew(lease)
 
 
-def test_renew_after_takeover_fails_loudly_and_changes_nothing(
-    leases, db, fc, plat, root
-) -> None:
+def test_renew_after_takeover_fails_loudly_and_changes_nothing(leases, db, fc, plat, root) -> None:
     old = leases.acquire("poll")
     plat.alive.discard((4242, "linux:boot:100"))
     new = other(root, fc, plat).acquire("poll")
@@ -524,7 +520,9 @@ def test_lease_loss_wins_over_cas_loss(leases, db, rnd, fc) -> None:
 def test_commit_inside_a_caller_transaction_joins_it(leases, db, rnd) -> None:
     with pytest.raises(RuntimeError):
         with db.transaction():
-            leases.commit_round(rnd, expected_rev=0, expected_state="queued", updates={"phase": "x"})
+            leases.commit_round(
+                rnd, expected_rev=0, expected_state="queued", updates={"phase": "x"}
+            )
             raise RuntimeError("caller aborts")
     assert round_row(db)["rev"] == 0
 
@@ -663,9 +661,7 @@ def wait_file(path: Path, timeout: float = 30) -> None:
         time.sleep(0.01)
 
 
-def test_many_processes_steal_one_expired_lease_exactly_one_wins(
-    root, tmp_path: Path
-) -> None:
+def test_many_processes_steal_one_expired_lease_exactly_one_wins(root, tmp_path: Path) -> None:
     with Store.open(root) as store:
         leases = lz.Leases(store, ttl=300)
         leases.acquire("poll")
