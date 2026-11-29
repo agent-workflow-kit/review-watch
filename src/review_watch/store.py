@@ -530,8 +530,8 @@ _OUTBOX_INSERT: Final = (
     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _OUTBOX_PENDING: Final = (
-    "SELECT event_id, hook, item_id, round_id, object_id, data, ts FROM events"
-    " WHERE hook IS NOT NULL AND delivered_at IS NULL ORDER BY id LIMIT ?"
+    "SELECT event_id, hook, item_id, round_id, object_id, data, ts, id FROM events"
+    " WHERE hook IS NOT NULL AND delivered_at IS NULL AND id > ? ORDER BY id LIMIT ?"
 )
 _OUTBOX_DELIVER: Final = (
     "UPDATE events SET delivered_at = ? WHERE event_id = ? AND delivered_at IS NULL"
@@ -752,6 +752,7 @@ class OutboxEvent:
     object_id: str  # the round, item or host the event_id counts under
     payload: dict[str, Any]
     created_at: str
+    seq: int = 0  # the table's row order; pass it as ``after`` to read the next page
 
 
 # --- the store ----------------------------------------------------------------------------
@@ -1394,11 +1395,13 @@ class Store:
         if not is_valid_id("host", host) or is_valid_id("item_id", host):
             raise StoreInputError("invalid host")
 
-    def pending_outbox(self, limit: int = 100) -> list[OutboxEvent]:
-        """Undelivered outbox rows, oldest first."""
+    def pending_outbox(self, limit: int = 100, *, after: int = 0) -> list[OutboxEvent]:
+        """Undelivered outbox rows, oldest first; ``after`` is the ``seq`` of the last row seen."""
         _check_limit(limit)
-        rows = self.conn.execute(_OUTBOX_PENDING, (limit,))
-        return [OutboxEvent(r[0], r[1], r[2], r[3], r[4], json.loads(r[5]), r[6]) for r in rows]
+        rows = self.conn.execute(_OUTBOX_PENDING, (after, limit))
+        return [
+            OutboxEvent(r[0], r[1], r[2], r[3], r[4], json.loads(r[5]), r[6], r[7]) for r in rows
+        ]
 
     def mark_outbox_delivered(self, event_id: str, *, ts: str | None = None) -> bool:
         """Mark one outbox row delivered; False when unknown or already delivered."""
