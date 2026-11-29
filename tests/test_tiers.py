@@ -143,7 +143,8 @@ def test_author_trusted_associations(assoc: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "assoc", ["CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE", "MANNEQUIN", "owner", ""]
+    "assoc",
+    ["CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE", "MANNEQUIN", "owner", ""],
 )
 def test_author_untrusted(assoc: str) -> None:
     r = run(facts(author_association=assoc))
@@ -222,7 +223,19 @@ def test_input_missing_files_read_failed() -> None:
 
 @pytest.mark.parametrize(
     "bad",
-    ['"quoted"', "", "/abs", "a//b", "a/./b", "../x", "a\\b", "a\x00b", "a\nb", "a\x7fb", "x" * 4097],
+    [
+        '"quoted"',
+        "",
+        "/abs",
+        "a//b",
+        "a/./b",
+        "../x",
+        "a\\b",
+        "a\x00b",
+        "a\nb",
+        "a\x7fb",
+        "x" * 4097,
+    ],
 )
 def test_input_missing_bad_path_even_with_empty_globs(bad: str) -> None:
     c = cfg(off_limits=[], sensitive_globs=[])
@@ -511,7 +524,9 @@ def test_from_settings_uses_effective_repo_values() -> None:
     assert c.lines == (10, 20) and c.files == (1, 2) and c.allow_forks is False
     assert "off_limits" in run(facts(files=[ff("internal/x")]), c).reasons
     assert "sensitive_path" in run(facts(files=[ff("secret/x")]), c).reasons
-    assert "author_untrusted" not in run(facts(author_association=None, author_login="BOB"), c).reasons
+    assert (
+        "author_untrusted" not in run(facts(author_association=None, author_login="BOB"), c).reasons
+    )
 
 
 # --- properties: determinism, order independence, totality, monotonicity -----------------------
