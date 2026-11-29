@@ -15,13 +15,16 @@ import pytest
 
 from review_watch import prune as prune_mod
 from review_watch.audit import AuditWriter
-from review_watch.export import check_audit_record, check_log_record, parse_since
-from review_watch.hooks import _meta_key
+from review_watch.audit import check_record as check_audit_record
+from review_watch.export import check_log_record, parse_since
+from review_watch.hooks import outbox_meta_key
 from review_watch.leases import Leases
 from review_watch.log import LogWriter, read_log
 from review_watch.store import Store, format_utc, state_dir
+from tests.faketools import Toolbox
 from tests.pollharness import Cli, add_item, add_round, write_config
 from tests.schema_helpers import assert_valid
+from tests.test_poll_cycle import World
 
 NOW = datetime.now(UTC)
 
@@ -39,6 +42,7 @@ def rw(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> Cli:
 
 
 def run(rw: Cli, *argv: str) -> dict[str, Any]:
+    Store.open().close()  # a real prune never creates the store
     code, doc = rw.json("prune", *argv)
     assert code == 0, doc
     assert_valid(doc, "cli/prune")
@@ -118,14 +122,30 @@ def test_rejected_item_of_open_pr_survives_prune_older_than_zero(rw: Cli) -> Non
     assert result_of(again, iid) is None  # idempotent
 
 
-def test_next_poll_starts_nothing_for_the_rejected_item(rw: Cli) -> None:
+def test_polls_after_prune_start_no_new_round_for_the_rejected_item(
+    tmp_path: Path, fake_tools: Toolbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = World(tmp_path, fake_tools, capsys)
+    world.poll()
+    world.finish_run()
+    world.poll()
+    (rnd,) = world.rounds()
     with Store.open() as store:
-        iid = old_item(store.conn, 1, "rejected", "rejected")
-    run(rw, "--older-than", "0")
-    code, doc = rw.json("show", iid)
-    assert code == 0
-    assert doc["item"]["state"] == "rejected"
-    assert doc["item"]["rounds"] == 1
+        store.conn.execute(
+            "UPDATE rounds SET state = 'rejected', updated_at = ? WHERE id = ?", (OLD, rnd["id"])
+        )
+        store.conn.execute(
+            "UPDATE items SET state = 'rejected', updated_at = ? WHERE id = ?",
+            (OLD, rnd["item_id"]),
+        )
+    code, doc = world.rw.json("prune", "--older-than", "0")
+    assert code == 0, doc
+    assert result_of(doc, rnd["item_id"]) in (("trimmed", None), None)
+    world.poll()
+    world.poll()
+    (after,) = world.rounds()
+    assert after["id"] == rnd["id"]
+    assert world.row("SELECT state FROM items WHERE id = ?", rnd["item_id"])[0] == "rejected"
 
 
 def test_posted_and_skipped_items_are_trimmed_not_deleted(rw: Cli) -> None:
@@ -355,14 +375,14 @@ def test_orphan_ob_and_veto_rows_are_removed(rw: Cli) -> None:
         iid = old_item(store.conn, 1, "open", "drafted")
         eid = outbox(store.conn, iid, 1, None)
         put = "INSERT INTO meta (key, value, updated_at) VALUES (?, '{}', ?)"
-        store.conn.execute(put, (_meta_key(eid), OLD))
-        store.conn.execute(put, (_meta_key("gone-event"), OLD))
+        store.conn.execute(put, (outbox_meta_key(eid), OLD))
+        store.conn.execute(put, (outbox_meta_key("gone-event"), OLD))
         store.conn.execute(put, (f"veto:{iid}", OLD))
         store.conn.execute(put, ("veto:rw-aaaaaaaa", OLD))
     run(rw)
     keys = {r[0] for r in sqlite3.connect(state_dir() / "state.db").execute("SELECT key FROM meta")}
-    assert _meta_key(eid) in keys and f"veto:{iid}" in keys
-    assert _meta_key("gone-event") not in keys and "veto:rw-aaaaaaaa" not in keys
+    assert outbox_meta_key(eid) in keys and f"veto:{iid}" in keys
+    assert outbox_meta_key("gone-event") not in keys and "veto:rw-aaaaaaaa" not in keys
 
 
 # --- log.jsonl and audit.jsonl -----------------------------------------------------------
@@ -685,3 +705,253 @@ def test_export_does_not_write(rw: Cli) -> None:
     before = sorted(p.name for p in state_dir().iterdir())
     rw("export")
     assert sorted(p.name for p in state_dir().iterdir()) == before
+
+
+# --- review round 1 ----------------------------------------------------------------------
+
+
+def young_world() -> tuple[str, str]:
+    """A young closed item (with an event and a log record) and a young rejected one."""
+    with Store.open() as store:
+        closed = old_item(store.conn, 1, "closed", "closed", stamp=ago(5))
+        rejected = old_item(store.conn, 2, "rejected", "rejected", stamp=ago(5))
+        store.add_revision(f"{rejected}#1", "draft", b"{}")
+        event(store, closed, ago(5))
+        last = event(store, closed, ago(4))
+        set_cursor(store, last)
+    write_raw([rec(ago(5), closed)])
+    return closed, rejected
+
+
+def assert_young_world_intact(closed: str, rejected: str) -> None:
+    assert count("SELECT count(*) FROM items") == 2
+    assert count("SELECT count(*) FROM events") == 2
+    assert count("SELECT count(*) FROM revisions WHERE blob IS NOT NULL") == 1
+    assert len((state_dir() / "log.jsonl").read_text().splitlines()) == 1
+
+
+def test_format_utc_zero_pads_early_years() -> None:
+    assert format_utc(datetime(931, 10, 1, tzinfo=UTC)).startswith("0931-10-01")
+
+
+def test_huge_older_than_prunes_nothing(rw: Cli) -> None:
+    closed, rejected = young_world()
+    doc = run(rw, "--older-than", "400000d")
+    assert doc["results"] == []
+    assert_young_world_intact(closed, rejected)
+
+
+@pytest.mark.parametrize("key", ["closed", "log"])
+def test_huge_retention_from_config_prunes_nothing(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, key: str
+) -> None:
+    cfg = write_config(tmp_path / "c.yaml", ["github.com"], f"retention: {{{key}: 400000d}}\n")
+    closed, rejected = young_world()
+    code, doc = Cli(capsys, cfg).json("prune")
+    assert code == 0 and doc["results"] == []
+    assert_young_world_intact(closed, rejected)
+
+
+def test_export_since_huge_duration_includes_everything(rw: Cli) -> None:
+    write_raw([rec(ago(10), "rw-aaaaaaaa"), rec(ago(1), "rw-aaaaaaaa")])
+    assert len(rw.json("export", "--log", "--since", "400000d")[1]) == 2
+    assert parse_since("400000d", NOW) < "1000"
+    assert parse_since("999999999d", NOW) == "0001-01-01T00:00:00.000000Z"
+    assert parse_since("0500-01-01T00:00:00Z", NOW) == "0500-01-01T00:00:00.000000Z"
+
+
+def test_symlinked_tmp_leaves_everything_intact(rw: Cli, tmp_path: Path) -> None:
+    with Store.open() as store:
+        iid = old_item(store.conn, 1, "closed", "closed")
+    real = tmp_path / "elsewhere"
+    real.mkdir(mode=0o700)
+    os.symlink(real, state_dir() / "tmp")
+    code, _ = rw.json("prune")
+    assert code == 12
+    assert count("SELECT count(*) FROM items WHERE id = ?", iid) == 1
+
+
+def test_stale_events_keep_round_state_predecessors_of_a_young_launch(rw: Cli) -> None:
+    from review_watch.dailylimit import rounds_started_today
+
+    with Store.open() as store:
+        iid = old_item(store.conn, 1, "posted", "posted", stamp=ago(0.3))
+        rid = f"{iid}#1"
+        for days, frm, to in (
+            (2.6, None, "queued"),
+            (2.5, "queued", "running"),
+            (2.4, "running", "queued"),
+            (0.5, "queued", "running"),
+            (0.4, "running", "drafted"),
+            (0.3, "drafted", "posted"),
+        ):
+            store.append_event(
+                iid, "round_state", {"from": frm, "to": to}, round_id=rid, ts=ago(days)
+            )
+        set_cursor(store, 10_000)
+        before = rounds_started_today(store.conn, ago(1))
+    assert before == 0  # the later running row is not a first launch
+    run(rw, "--older-than", "2d")
+    with Store.open() as store:
+        assert rounds_started_today(store.conn, ago(1)) == before
+    assert count("SELECT count(*) FROM events WHERE kind = 'round_state'") == 6
+
+
+def test_round_not_created_after_the_last_round_state_is_kept(rw: Cli) -> None:
+    with Store.open() as store:
+        iid = old_item(store.conn, 1, "rejected", "rejected", stamp=ago(5))
+        older_refusal = store.append_event(iid, "round_not_created", {}, ts=ago(10))
+        store.append_event(iid, "round_state", {"to": "rejected"}, round_id=f"{iid}#1", ts=ago(9))
+        newer = store.append_event(iid, "round_not_created", {}, ts=ago(8))
+        store.append_event(iid, "item_state", {}, ts=ago(3))
+        set_cursor(store, 10_000)
+    run(rw, "--older-than", "2d")
+    left = {
+        r[0] for r in sqlite3.connect(state_dir() / "state.db").execute("SELECT id FROM events")
+    }
+    assert newer in left
+    assert older_refusal not in left
+
+
+def test_outbox_backoff_row_survives_while_its_event_exists(rw: Cli, tmp_path: Path) -> None:
+    from review_watch import hooks
+    from tests import test_hooks as th
+
+    with Store.open() as db:
+        ids = th.seed_drafts(db)
+        hooks_failing = th.failing_run
+        mp = pytest.MonkeyPatch()
+        try:
+            mp.setattr(hooks, "run_hook", hooks_failing)
+            report = th.deliverer(db, Leases(db), th.hook_set(th.spec("true"))).run()
+        finally:
+            mp.undo()
+        assert report.failed == 1
+        key = hooks.outbox_meta_key(ids[0])
+        assert hooks.OUTBOX_META_PREFIX == "ob:" and key.startswith(hooks.OUTBOX_META_PREFIX)
+    run(rw, "--older-than", "0")
+    assert count("SELECT count(*) FROM meta WHERE key = ?", key) == 1
+    with Store.open() as db:
+        db.conn.execute("DELETE FROM events WHERE event_id = ?", (ids[0],))
+    run(rw, "--older-than", "0")
+    assert count("SELECT count(*) FROM meta WHERE key = ?", key) == 0
+
+
+def test_export_round_trips_every_action_input_and_result_key(rw: Cli) -> None:
+    from review_watch import audit
+
+    sample: dict[str, Any] = {
+        "head_sha": "a" * 40,
+        "draft_id": "0" * 26,
+        "draft_sha256": "b" * 64,
+        "config_sha256": "c" * 64,
+        "plan_sha256": "d" * 64,
+        "round": "rw-aaaaaaaa#1",
+        "override_escalation": True,
+        "intent_decision_ids": ["d1"],
+        "actor_source": "flag",
+        "stdin_tty": False,
+    }
+    assert set(sample) == set(audit.INPUT_SPECS)
+    results: dict[str, Any] = {
+        "exit_code": 0,
+        "reason": sorted(audit.REASONS)[0],
+        "review_id": "rv-1",
+        "already_posted": False,
+        "plan_sha256": "d" * 64,
+        "run_canceled": True,
+        "job_resolved": False,
+        "outcome": "agree",
+        "lower_code": "some_code",
+        "lower_reason": "some_reason",
+    }
+    assert set(results) | {"status"} == set(audit.RESULT_SPECS)
+    writer = AuditWriter()
+    for action in audit.ACTIONS:
+        for status in audit.STATUSES:
+            pair = writer.attempt(
+                action=action,
+                actor="auto:x",
+                target="github.com/a/b#1",
+                decision_id="d1",
+                inputs=sample,
+            )
+            pair.finish({"status": status, **results})
+    code, doc = rw.json("export")
+    assert code == 0
+    assert len(doc) == 2 * len(audit.ACTIONS) * len(audit.STATUSES)
+    for record in doc:
+        assert audit.check_record(record) == record
+
+
+def test_tmp_name_rule_matches_a_whole_id_token_only(rw: Cli) -> None:
+    with Store.open() as store:
+        quiet = old_item(store.conn, 1, "rejected", "rejected", stamp=ago(1))
+    tmp = state_dir() / "tmp"
+    tmp.mkdir(mode=0o700, exist_ok=True)
+    names = [f"edit-{quiet}#1-ab.json", f"x{quiet}.json", f"{quiet}z.json", f"{quiet}b.json"]
+    for name in names:
+        (tmp / name).write_text("x")
+    run(rw)
+    assert {p.name for p in tmp.iterdir()} == set(names[1:])
+
+
+def test_log_records_naming_no_item_are_dropped_when_old(rw: Cli) -> None:
+    write_raw([rec(OLD), rec(ago(1))])
+    run(rw)
+    assert len((state_dir() / "log.jsonl").read_text().splitlines()) == 1
+
+
+def test_log_rewrite_discards_blank_and_torn_lines(rw: Cli) -> None:
+    keep = rec(ago(1))
+    write_raw([keep, ""])
+    with (state_dir() / "log.jsonl").open("ab") as handle:
+        handle.write(b'{"torn tail')
+    run(rw)
+    assert (state_dir() / "log.jsonl").read_text().splitlines() == [keep]
+
+
+def test_item_reopened_before_the_log_lock_keeps_its_records(
+    rw: Cli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Store.open() as store:
+        iid = old_item(store.conn, 1, "rejected", "rejected")
+    write_raw([rec(OLD, iid)])
+    real = prune_mod.log_lock
+
+    def reopen_then_lock(root: Path) -> Any:
+        with Store.open() as other:
+            other.conn.execute("UPDATE items SET state = 'open' WHERE id = ?", (iid,))
+        return real(root)
+
+    monkeypatch.setattr(prune_mod, "log_lock", reopen_then_lock)
+    run(rw)
+    assert len((state_dir() / "log.jsonl").read_text().splitlines()) == 1
+
+
+def test_real_prune_on_a_missing_store_creates_nothing(rw: Cli) -> None:
+    assert not state_dir().exists() or not (state_dir() / "state.db").exists()
+    code, doc = rw.json("prune")
+    assert code == 10 and doc["error"]["reason"] == "store_missing"
+    assert not (state_dir() / "state.db").exists()
+
+
+def test_schema_pins_warning_codes_and_skip_reasons() -> None:
+    schema = json.loads((Path(__file__).parent.parent / "schemas/cli/prune.json").read_text())
+    warnings = set(schema["properties"]["warnings"]["items"]["enum"])
+    assert warnings == {"older_than_clamped", "retention_log_clamped", "retention_closed_clamped"}
+    reasons = set(
+        schema["properties"]["results"]["items"]["properties"]["reason"]["oneOf"][0]["enum"]
+    )
+    source = Path(prune_mod.__file__).read_text()
+    for reason in reasons:
+        assert f'"{reason}"' in source
+    assert reasons == {
+        "round_in_flight",
+        "poll_running",
+        "round_leased",
+        "meta_damaged",
+        "cancel_pending",
+        "undelivered_events",
+        "log_not_synced",
+    }

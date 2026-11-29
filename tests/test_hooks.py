@@ -1468,7 +1468,7 @@ def test_a_corrupt_attempts_value_is_treated_as_none(
 ) -> None:
     ids = seed_drafts(db)
     monkeypatch.setattr(hooks, "run_hook", failing_run)
-    key = hooks._meta_key(ids[0])
+    key = hooks.outbox_meta_key(ids[0])
     db.conn.execute(
         "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
         (key, '{"attempts": ' + bad + "}", db.now()),
@@ -1485,7 +1485,7 @@ def test_a_corrupt_not_before_value_does_not_park_or_crash(
     ids = seed_drafts(db)
     db.conn.execute(
         "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
-        (hooks._meta_key(ids[0]), '{"attempts": 1, "not_before": ' + bad + "}", db.now()),
+        (hooks.outbox_meta_key(ids[0]), '{"attempts": 1, "not_before": ' + bad + "}", db.now()),
     )
     cmd, out = appender(tmp_path)
     assert deliverer(db, leases, hook_set(spec(cmd))).run().delivered == 1
@@ -1496,11 +1496,11 @@ def test_a_corrupt_meta_document_is_ignored(db: Store, leases: lz.Leases, tmp_pa
     for value in ("[1]", "not json", '"x"'):
         db.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
-            (hooks._meta_key(ids[0]), value, db.now()),
+            (hooks.outbox_meta_key(ids[0]), value, db.now()),
         )
         d = deliverer(db, leases, hook_set(spec("exit 1")))
         assert d.run().failed == 1
-        db.conn.execute("DELETE FROM meta WHERE key = ?", (hooks._meta_key(ids[0]),))
+        db.conn.execute("DELETE FROM meta WHERE key = ?", (hooks.outbox_meta_key(ids[0]),))
 
 
 def test_exit_zero_output_between_the_old_and_the_new_cap_is_accepted(tmp_path: Path) -> None:

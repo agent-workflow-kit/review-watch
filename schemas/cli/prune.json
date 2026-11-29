@@ -28,8 +28,15 @@
           "reason": {
             "oneOf": [
               {
-                "type": "string",
-                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                "enum": [
+                  "round_in_flight",
+                  "poll_running",
+                  "round_leased",
+                  "meta_damaged",
+                  "cancel_pending",
+                  "undelivered_events",
+                  "log_not_synced"
+                ]
               },
               {
                 "type": "null"
@@ -48,8 +55,11 @@
     "warnings": {
       "type": "array",
       "items": {
-        "type": "string",
-        "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        "enum": [
+          "older_than_clamped",
+          "retention_log_clamped",
+          "retention_closed_clamped"
+        ]
       }
     },
     "dry_run": {

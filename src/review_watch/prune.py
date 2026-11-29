@@ -20,7 +20,10 @@ store and a rerun finishes the job):
    deleted (and records that name no item) are dropped through
    :meth:`~review_watch.log.LockedLog.rewrite` under the log lock, so a concurrent append is
    never lost. ``audit.jsonl`` is never opened for writing here.
-5. **tmp/.** Regular files older than 24 hours, or named after a terminal item.
+5. **tmp/.** Regular files older than 24 hours, or whose name holds the whole id of a terminal
+   item as a token (forward-looking: the edit command names no file after an item yet).
+   ``tmp/`` is checked and opened before anything is deleted, so an unsafe one changes nothing.
+   The steps commit independently; after a failure (for instance ``log_busy``) a rerun is safe.
 
 A deletion is refused (a ``skipped`` result with a reason code) while anything may still need the
 item: a round that is not terminal (``round_in_flight``), a live ``poll`` or round lease
@@ -35,12 +38,14 @@ than any local day) is ever deleted by items, events or the log, whatever ``--ol
 ``retention_log_clamped``, ``retention_closed_clamped``) says so. Revision trimming touches no
 event and is not clamped.
 
-Unknown facts keep the data: an unknown item state counts as live, a log line that is not a
-valid record or has no valid ``ts`` is kept, a damaged cursor stops event deletion.
+Unknown facts keep the data: an unknown item state counts as live, a log record with an
+unreadable ``ts`` or malformed item field is kept, a damaged cursor stops event deletion. The
+log rewrite itself discards blank, torn-tail and over-long lines.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -55,7 +60,7 @@ from typing import Any, Final
 from .command import CommandResult, Context
 from .config import parse_duration
 from .errors import CliError, usage_error
-from .hooks import _meta_key as outbox_meta_key
+from .hooks import OUTBOX_META_PREFIX, outbox_meta_key
 from .items import CLOSURE_PENDING_KEY, VETO_KEY_PREFIX
 from .launch import CANCEL_PENDING_KEY
 from .leases import Leases
@@ -64,11 +69,14 @@ from .logsync import META_CURSOR
 from .poll import LEASE_NAME as POLL_LEASE
 from .pollstate import get_json
 from .store import (
+    DB_NAME,
     TMP_DIR_NAME,
     Store,
     StoreError,
+    StoreMissing,
     check_private_dir,
     format_utc,
+    state_dir,
 )
 
 MIN_EVENT_AGE: Final = timedelta(days=2)
@@ -79,7 +87,7 @@ _TERMINAL_ROUNDS: Final = "('posted', 'failed', 'rejected', 'closed')"
 _QUIET_ITEM_STATES: Final = "('closed', 'posted', 'rejected', 'skipped')"
 _TRIM_STATES: Final = frozenset({"posted", "rejected", "skipped"})
 _NEVER: Final = "0000-00-00T00:00:00.000000Z"  # sorts before every stored timestamp
-_ITEM_RE: Final = re.compile(r"rw-[a-z2-7]{8}")
+_ITEM_RE: Final = re.compile(r"(?<![A-Za-z0-9])rw-[a-z2-7]{8}(?![A-Za-z0-9])")
 _RECORD_ID_RE: Final = re.compile(r"(rw-[a-z2-7]{8})(?:#[1-9][0-9]{0,8})?")
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -115,6 +123,12 @@ WHERE e.hook IS NULL AND e.ts < :cutoff AND e.id <= :cursor
   AND NOT EXISTS (SELECT 1 FROM rounds r WHERE r.item_id = i.id
                   AND r.state NOT IN {_TERMINAL_ROUNDS})
   AND e.id < (SELECT max(x.id) FROM events x WHERE x.item_id = e.item_id AND x.hook IS NULL)
+  AND NOT (e.kind = 'round_state' AND e.round_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM events y WHERE y.round_id = e.round_id AND y.hook IS NULL
+                       AND y.kind = 'round_state' AND y.ts >= :cutoff))
+  AND NOT (e.kind = 'round_not_created'
+           AND e.id > coalesce((SELECT max(z.id) FROM events z WHERE z.item_id = e.item_id
+                                AND z.hook IS NULL AND z.kind = 'round_state'), 0))
 ORDER BY e.id LIMIT :limit
 """
 _LIVE_ITEMS: Final = f"""
@@ -152,6 +166,8 @@ def _parse(stamp: str) -> datetime:
 
 
 def _before(now: datetime, age: timedelta) -> str:
+    """The stamp ``age`` before ``now``; before year 1 nothing is old enough (:data:`_NEVER`).
+    ``format_utc`` zero-pads the year, so an early year sorts before every real stamp."""
     try:
         return format_utc(now - age)
     except (OverflowError, ValueError):
@@ -353,7 +369,10 @@ def _orphan_meta(conn: sqlite3.Connection) -> list[str]:
     }
     orphans = [
         key
-        for (key,) in conn.execute("SELECT key FROM meta WHERE substr(key, 1, 3) = 'ob:'")
+        for (key,) in conn.execute(
+            "SELECT key FROM meta WHERE substr(key, 1, ?) = ?",
+            (len(OUTBOX_META_PREFIX), OUTBOX_META_PREFIX),
+        )
         if key not in live
     ]
     orphans += [
@@ -416,8 +435,9 @@ def _live_items(store: Store) -> set[str]:
         return {r[0] for r in store.conn.execute(_LIVE_ITEMS)}
 
 
-def _prune_log(root: Path, live: set[str], cut: Cutoffs, dry_run: bool, report: Report) -> None:
+def _prune_log(store: Store, root: Path, cut: Cutoffs, dry_run: bool, report: Report) -> None:
     if dry_run:
+        live = _live_items(store)
         read = read_log(root)
         report.log_records = sum(1 for r in read.records if droppable(r, cut.log, live))
         return
@@ -432,6 +452,7 @@ def _prune_log(root: Path, live: set[str], cut: Cutoffs, dry_run: bool, report: 
                 yield raw
 
     with log_lock(root) as locked:
+        live = _live_items(store)  # read inside the lock: an item reopened meanwhile stays live
         locked.rewrite(keep)
     report.log_records = dropped
 
@@ -439,35 +460,40 @@ def _prune_log(root: Path, live: set[str], cut: Cutoffs, dry_run: bool, report: 
 # --- tmp/ -------------------------------------------------------------------------------
 
 
-def _prune_tmp(root: Path, quiet: set[str], cut: Cutoffs, dry_run: bool, report: Report) -> None:
+def _open_tmp(root: Path) -> int | None:
+    """An fd on a safe ``tmp/`` (None when there is none); fails ``state_unsafe`` otherwise."""
     tmp = root / TMP_DIR_NAME
     try:
         check_private_dir(tmp)
-        fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        return os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
-        return
+        return None
     except OSError as error:
-        raise CliError("state_unsafe", "tmp/ cannot be opened safely", reason="symlink") from error
-    try:
-        old = cut.now.timestamp() - TMP_MAX_AGE.total_seconds()
-        for name in os.listdir(fd):
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise CliError(
+                "state_unsafe", "tmp/ cannot be opened safely", reason="symlink"
+            ) from error
+        raise
+
+
+def _prune_tmp(fd: int, quiet: set[str], cut: Cutoffs, dry_run: bool, report: Report) -> None:
+    old = cut.now.timestamp() - TMP_MAX_AGE.total_seconds()
+    for name in os.listdir(fd):
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            continue  # never follow or remove a link, a directory or a stranger's file
+        ids = {m.group(0) for m in _ITEM_RE.finditer(name)}
+        if not (info.st_mtime < old or (ids and ids <= quiet)):
+            continue
+        if not dry_run:
             try:
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                os.unlink(name, dir_fd=fd)
             except FileNotFoundError:
                 continue
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-                continue  # never follow or remove a link, a directory or a stranger's file
-            ids = set(_ITEM_RE.findall(name))
-            if not (info.st_mtime < old or (ids and ids <= quiet)):
-                continue
-            if not dry_run:
-                try:
-                    os.unlink(name, dir_fd=fd)
-                except FileNotFoundError:
-                    continue
-            report.tmp_files += 1
-    finally:
-        os.close(fd)
+        report.tmp_files += 1
 
 
 # --- the command ------------------------------------------------------------------------
@@ -481,14 +507,19 @@ def run(
     dry_run: bool,
     report: Report,
 ) -> Report:
-    _prune_items(store, cutoffs, dry_run, report)
-    _prune_events(store, cutoffs, dry_run, report)
-    _prune_meta(store, dry_run, report)
-    with store.read_snapshot():
-        quiet = {r[0] for r in store.conn.execute(_QUIET_ITEMS)}
-    live = _live_items(store)
-    _prune_log(root, live, cutoffs, dry_run, report)
-    _prune_tmp(root, quiet, cutoffs, dry_run, report)
+    tmp_fd = _open_tmp(root)  # before any deletion: an unsafe tmp/ changes nothing
+    try:
+        _prune_items(store, cutoffs, dry_run, report)
+        _prune_events(store, cutoffs, dry_run, report)
+        _prune_meta(store, dry_run, report)
+        _prune_log(store, root, cutoffs, dry_run, report)
+        if tmp_fd is not None:
+            with store.read_snapshot():
+                quiet = {r[0] for r in store.conn.execute(_QUIET_ITEMS)}
+            _prune_tmp(tmp_fd, quiet, cutoffs, dry_run, report)
+    finally:
+        if tmp_fd is not None:
+            os.close(tmp_fd)
     return report
 
 
@@ -497,6 +528,9 @@ def prune_command(ctx: Context) -> CommandResult:
     retention = ctx.config.settings.retention
     older_than = args.older_than
     dry_run = bool(args.dry_run)
+    make_cutoffs(datetime.now(UTC), retention.closed, retention.log, older_than)  # usage first
+    if not dry_run and not os.path.lexists(state_dir() / DB_NAME):
+        raise StoreMissing(f"no state.db in {state_dir()}")  # a real run never creates a store
     store_cm = Store.open(readonly=True) if dry_run else Store.open()
     with store_cm as store:
         now = _parse(store.now())

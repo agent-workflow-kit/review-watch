@@ -23,7 +23,6 @@ from .log import (
     EVENT_REQUIRED,
     EVENT_SPECS,
     LEVELS,
-    PR_SPEC,
     LogRecordInvalid,
     check_ts,
     read_jsonl,
@@ -35,9 +34,7 @@ _RFC3339: Final = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})"
     r"(?:\.([0-9]{1,9}))?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))"
 )
-_AUDIT_KEYS: Final = frozenset(
-    ("ts", "phase", "attempt_id", "actor", "decision_id", "target", "action", "inputs", "result")
-)
+_OLDEST: Final = "0001-01-01T00:00:00.000000Z"
 
 
 def parse_since(text: str, now: datetime) -> str:
@@ -45,9 +42,13 @@ def parse_since(text: str, now: datetime) -> str:
     m = _RFC3339.fullmatch(text) if len(text) <= 64 else None
     if m is None:
         try:
-            return format_utc(now - timedelta(seconds=parse_duration(text)))
+            age = timedelta(seconds=parse_duration(text))
         except (ValueError, OverflowError) as error:
             raise usage_error("--since takes an RFC 3339 time or a duration") from error
+        try:
+            return format_utc(now - age)
+        except (ValueError, OverflowError):
+            return _OLDEST  # before year 1: everything is at or after it
     year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
     micro = int((m.group(7) or "0").ljust(6, "0")[:6])
     try:
@@ -81,42 +82,6 @@ def check_log_record(raw: Any) -> dict[str, Any] | None:
         return None
 
 
-def check_audit_record(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict) or set(raw) != _AUDIT_KEYS:
-        return None
-    try:
-        phase = raw["phase"]
-        if phase not in ("attempted", "outcome"):
-            return None
-        result = raw["result"]
-        if phase == "attempted":
-            if result is not None:
-                return None
-            checked_result = None
-        else:
-            if not isinstance(result, dict) or "status" not in result:
-                return None
-            if set(result) - set(audit.RESULT_SPECS):
-                return None
-            checked_result = {k: audit.RESULT_SPECS[k].check(v, k) for k, v in result.items()}
-        inputs = raw["inputs"]
-        if not isinstance(inputs, dict) or set(inputs) - set(audit.INPUT_SPECS):
-            return None
-        return {
-            "ts": check_ts(raw["ts"]),
-            "phase": phase,
-            "attempt_id": audit.ATTEMPT_ID_SPEC.check(raw["attempt_id"], "attempt_id"),
-            "actor": audit.ACTOR_SPEC.check(raw["actor"], "actor"),
-            "decision_id": audit._check_decision_id(raw["decision_id"]),
-            "target": PR_SPEC.check(raw["target"], "target"),
-            "action": audit.ACTION_SPEC.check(raw["action"], "action"),
-            "inputs": {k: audit.INPUT_SPECS[k].check(v, k) for k, v in inputs.items()},
-            "result": checked_result,
-        }
-    except LogRecordInvalid:
-        return None
-
-
 def export_command(ctx: Context) -> CommandResult:
     args = ctx.args
     since = (
@@ -125,7 +90,7 @@ def export_command(ctx: Context) -> CommandResult:
         else None
     )
     name, check = (
-        ("log.jsonl", check_log_record) if args.log else ("audit.jsonl", check_audit_record)
+        ("log.jsonl", check_log_record) if args.log else ("audit.jsonl", audit.check_record)
     )
     read = read_jsonl(None, name)
     records: list[dict[str, Any]] = []
@@ -142,4 +107,4 @@ def export_command(ctx: Context) -> CommandResult:
     return CommandResult(records, [dumps_ascii(r) for r in records])
 
 
-__all__ = ["check_audit_record", "check_log_record", "export_command", "parse_since"]
+__all__ = ["check_log_record", "export_command", "parse_since"]
