@@ -8,7 +8,7 @@ never from a working tree. They are test data: nothing imports them at run time.
   review-watch runs (`check`, `outcome`, `stats`) and the error envelope.
 - `golden/`: gatectl's own outputs (`tests/golden/...` at the tag): the `check` results (a shadow
   allow, an enforced deny, a shadow failure, `off`, `not_applicable`), `outcome`, `stats` and two
-  error envelopes. The fake must reproduce them from an equivalent scenario.
+  error envelopes. The fake must reproduce them from an equivalent scenario (the whole document, but `input_sha256`, whose input is not part of the golden).
 - `PIN.json`: the tag, the commit, and for each file its source path and SHA-256.
 
 Checks (`tests/test_gatectl_pinned.py`): the files match `PIN.json` (an accidental edit fails);

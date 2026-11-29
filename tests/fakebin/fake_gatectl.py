@@ -16,6 +16,22 @@ decision gets a fresh ``gd-<12 base32>`` id and is kept in ``state.json`` with i
 later ``outcome`` finds it (an unknown id exits 10). Exits follow gatectl: 0 for an allow, for
 every shadow answer, for ``off`` and for ``not_applicable``; 11 for an enforced deny; 13 for an
 enforced escalate. The result is printed on stdout whatever ``--json`` says.
+
+An input that is not a strict JSON object, or is over 1 MiB, is unusable: the decision is
+``escalate`` with reason ``input_invalid`` (exit 13 enforced, 0 shadow), recorded like any decision
+with the hash of the raw bytes read; ``off`` still answers ``off`` and records nothing.
+``--timeout`` takes gatectl's grammar (a plain decimal number above 0 and at most 86400, exit 2
+otherwise).
+``input_sha256`` is the hash of the canonical serialization of the parsed input (sorted keys,
+compact separators, ``ensure_ascii=False``). ``error: true`` on a policy is a recording failure:
+in ``shadow`` exit 0 with an ``error`` and no id, in ``enforced`` exit 1 with the error envelope;
+nothing is recorded either way. Nothing is recorded under ``off``, ``not_applicable`` or an unknown
+policy, even with a fault that ``lands``. ``--dry-run`` is not modeled (exit 99).
+
+Not modeled: the automatic drop to ``shadow`` after a ``disagree`` outcome on an enforced ``allow``
+(gatectl's Outcomes, "Automatic drop to shadow"). An ``outcome`` here never changes a policy's
+state, so a test cannot see the drop; a caller that must handle it needs its own scenario change
+(``FakeTool.set_scenario``) between calls.
 """
 
 from __future__ import annotations
@@ -54,14 +70,22 @@ REASONS = (
     "budget_exhausted", "busy", "tool_missing", "agent_unreported", "artifact_invalid",
     "low_confidence", "sandbox_unavailable", "check_error",
 )  # fmt: skip
-SIGNALS = ("human", "auto", "revert", "incident")
+SIGNAL = re.compile(r"[a-z][a-z0-9_-]{0,31}")  # gatectl's signal grammar: a free label
+TIMEOUT = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+MAX_TIMEOUT = 86400
 MAX_SLEEP = 30.0
 
 
 class Fail(Exception):
-    def __init__(self, code: str, message: str, reason: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        reason: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
-        self.code, self.message, self.reason = code, message, reason
+        self.code, self.message, self.reason, self.details = code, message, reason, details
 
 
 def harness(message: str) -> NoReturn:
@@ -74,7 +98,14 @@ def emit(doc: Any) -> None:
 
 def report(err: Fail) -> int:
     emit(
-        {"error": {"code": err.code, "message": err.message, "reason": err.reason, "details": None}}
+        {
+            "error": {
+                "code": err.code,
+                "message": err.message,
+                "reason": err.reason,
+                "details": err.details,
+            }
+        }
     )
     fakecommon.write_text(sys.stderr, f"gatectl: {err.code}\n")
     return EXIT_BY_CODE[err.code]
@@ -117,10 +148,18 @@ def parse(argv: list[str]) -> tuple[str, list[str], dict[str, str], set[str]]:
     return command, positional, values, flags
 
 
-def whole_seconds(text: str) -> int:
-    if not re.fullmatch(r"[1-9][0-9]{0,5}", text):
-        raise Fail("usage", "--timeout takes a plain number of whole seconds")
-    return int(text)
+def timeout_seconds(text: str) -> int | float:
+    """gatectl's ``--timeout``: an unsigned ASCII decimal number (``5``, ``.5``, ``5.``, ``1e2``)
+    above 0 and at most 86400; anything else exits 2 (also without ``--dry-run``)."""
+    if TIMEOUT.fullmatch(text) is None:
+        raise Fail("usage", "--timeout takes a plain number of seconds")
+    try:
+        value = float(text)
+    except (ValueError, OverflowError):
+        raise Fail("usage", "--timeout is out of range") from None
+    if not (0 < value <= MAX_TIMEOUT):
+        raise Fail("usage", "--timeout is out of range")
+    return int(value) if value == int(value) else value
 
 
 # --- scenario --------------------------------------------------------------------------------
@@ -145,6 +184,8 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
             "scope",
             "error",
             "no_id",
+            "fingerprint",
+            "checks",
         }:
             harness(f"policy {name!r}: unknown keys {sorted(unknown)}")
         if spec.get("state", "enforced") not in STATES:
@@ -155,6 +196,15 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
             harness(f"policy {name!r}: bad reason")
         if not set(spec.get("warnings", [])) <= set(WARNINGS):
             harness(f"policy {name!r}: bad warnings")
+        if spec.get("error") and spec.get("state", "enforced") not in ("shadow", "enforced"):
+            harness(f"policy {name!r}: error needs shadow or enforced (nothing is recorded else)")
+        if "fingerprint" in spec and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", str(spec["fingerprint"])
+        ):
+            harness(f"policy {name!r}: bad fingerprint")
+        checks = spec.get("checks", [])
+        if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+            harness(f"policy {name!r}: checks must be a list of objects")
     faults = scenario.get("faults", [])
     if not isinstance(faults, list):
         harness("scenario faults must be a list")
@@ -232,6 +282,37 @@ def apply_fault(run: fakecommon.FakeRun, fault: dict[str, Any], land: Any = None
     return None
 
 
+def strict_object(raw: bytes) -> dict[str, Any] | None:
+    """The input as a strict JSON object (UTF-8, no duplicate key, no ``NaN``), else None: an
+    unusable input (also one over the size cap)."""
+    if len(raw) > MAX_INPUT:
+        return None
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    def refuse(token: str) -> NoReturn:
+        raise ValueError(token)
+
+    try:
+        parsed = json.loads(
+            raw.decode("utf-8", "strict"), object_pairs_hook=pairs, parse_constant=refuse
+        )
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def input_sha256(parsed: dict[str, Any] | None, raw: bytes) -> str:
+    """The canonical serialization of the parsed input; the raw bytes read when none parsed."""
+    if parsed is None:
+        return hashlib.sha256(raw).hexdigest()
+    canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def cmd_check(
     run: fakecommon.FakeRun, positional: list[str], values: dict[str, str], flags: set[str]
 ) -> int:
@@ -242,23 +323,31 @@ def cmd_check(
         raise Fail("usage", "invalid policy name")
     if values.get("--input") != "-":
         harness("the fake models only --input -")
-    timeout = whole_seconds(values["--timeout"]) if "--timeout" in values else None
+    timeout = timeout_seconds(values["--timeout"]) if "--timeout" in values else None
+    if "--dry-run" in flags:
+        harness("the fake does not model --dry-run (it records nothing and prints a plan)")
     repo = values.get("--repo")
     raw = run.read_stdin(MAX_INPUT + 1)
     run.record(command="check", policy=policy, repo=repo, timeout=timeout)
-    if len(raw) > MAX_INPUT:
-        raise Fail("usage", "input too large")
     spec = run.scenario.get("policies", {}).get(policy)
+    parsed = strict_object(raw)
+    decision_of = (spec or {}).get("decision", "allow")
 
     def land() -> None:
+        # a call whose answer was lost: the decision is recorded, but only where gatectl records
+        if spec is None or spec.get("state", "enforced") in ("off", "not_applicable"):
+            return
         with run.state() as state:
-            record_decision(state, policy, repo, spec or {}, raw, run)
+            record_decision(
+                state, policy, repo, spec, raw,
+                decision_of if parsed is not None else "escalate",
+            )  # fmt: skip
 
     fault = run.matching_fault(command="check", policy=policy, repo=repo)
     if fault is not None and (code := apply_fault(run, fault, land)) is not None:
         return code
     if spec is None:
-        raise Fail("config_invalid", f"unknown policy {policy}")
+        raise Fail("usage", f"unknown policy {policy}", details={"kind": "unknown_policy"})
     scope = spec.get("scope", repo if repo else "*")
     shadow_state = spec.get("state", "enforced")
     decision = spec.get("decision", "allow")
@@ -268,35 +357,35 @@ def cmd_check(
     doc: dict[str, Any] = {
         "schema_version": 1, "policy": policy, "scope": scope, "state": shadow_state,
         "shadow": shadow_state == "shadow", "enforced": shadow_state == "enforced",
-        "decision": decision, "reason": reason, "fingerprint": FINGERPRINT, "checks": [],
+        "decision": decision, "reason": reason,
+        "fingerprint": spec.get("fingerprint", FINGERPRINT), "checks": list(spec.get("checks", [])),
         "warnings": list(spec.get("warnings", [])), "error": None,
     }  # fmt: skip
     if shadow_state == "off":
-        doc.update(decision=None, reason=None, state="off")
+        doc.update(decision=None, reason=None, state="off", checks=[])
     elif shadow_state == "not_applicable":
+        if parsed is None:
+            # gatectl treats an unusable input as applicable (fail closed); not modeled
+            harness("a not_applicable policy needs a usable JSON object input")
         doc.update(state="enforced", shadow=False, enforced=False, decision="allow",
-                   reason="not_applicable")  # fmt: skip
+                   reason="not_applicable", checks=[])  # fmt: skip
     else:
-        digest_of = raw
-        try:
-            parsed = json.loads(raw.decode("utf-8", "strict"))
-            if not isinstance(parsed, dict):
-                raise ValueError("not an object")
-            digest_of = json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode()
-        except ValueError:
-            doc.update(decision="deny", reason="input_invalid")
-        with run.state() as state:
-            decision_id = spec.get("decision_id") or new_decision_id(state)
-            record_decision(state, policy, repo, doc, raw, run, decision_id)
-        if not spec.get("no_id"):
-            doc = {"schema_version": 1, "decision_id": decision_id, **{
-                k: v for k, v in doc.items() if k != "schema_version"
-            }, "input_sha256": hashlib.sha256(digest_of).hexdigest()}  # fmt: skip
-        if spec.get("error"):
+        if parsed is None:  # an unusable input: no check runs, a human is needed
+            doc.update(decision="escalate", reason="input_invalid", checks=[])
+        if spec.get("error"):  # the decision could not be recorded; nothing was
+            if shadow_state == "enforced":
+                raise Fail("internal", "could not record the decision")
             doc["error"] = {"code": "internal", "message": "could not record the decision",
                             "reason": None, "details": None}  # fmt: skip
-            doc.pop("decision_id", None)
-            doc.pop("input_sha256", None)
+            fakecommon.write_text(sys.stderr, f"gatectl: warning shadow_failure {policy}@{scope}\n")
+        else:
+            with run.state() as state:
+                decision_id = spec.get("decision_id") or new_decision_id(state)
+                record_decision(state, policy, repo, spec, raw, doc["decision"], decision_id)
+            if not spec.get("no_id"):
+                doc = {"schema_version": 1, "decision_id": decision_id, **{
+                    k: v for k, v in doc.items() if k != "schema_version"
+                }, "input_sha256": input_sha256(parsed, raw)}  # fmt: skip
     emit(doc)
     if doc["state"] == "enforced" and doc["enforced"]:
         return {"allow": 0, "deny": 11, "escalate": 13}[doc["decision"]]
@@ -305,11 +394,11 @@ def cmd_check(
 
 def record_decision(
     state: dict[str, Any], policy: str, repo: str | None, spec: dict[str, Any], raw: bytes,
-    run: fakecommon.FakeRun, decision_id: str | None = None,
+    decision: str | None, decision_id: str | None = None,
 ) -> None:  # fmt: skip
     ident = decision_id or new_decision_id(state)
     state.setdefault("decisions", {})[ident] = {
-        "policy": policy, "repo": repo, "decision": spec.get("decision", "allow"),
+        "policy": policy, "repo": repo, "decision": decision,
         "state": spec.get("state", "enforced"), "input": raw.decode("utf-8", "replace")[:4096],
         "outcomes": [],
     }  # fmt: skip
@@ -327,8 +416,10 @@ def cmd_outcome(run: fakecommon.FakeRun, positional: list[str], values: dict[str
     actor = values.get("--actor", "auto:unknown")
     if re.fullmatch(r"(?:human|auto):[A-Za-z0-9._@-]{1,64}", actor) is None:
         raise Fail("usage", "invalid --actor value")
-    signal = values.get("--signal") or ("human" if actor.startswith("human:") else "auto")
-    if signal not in SIGNALS:
+    signal = values.get("--signal")
+    if signal is None:
+        signal = "human" if actor.startswith("human:") else "auto"
+    if SIGNAL.fullmatch(signal) is None:
         raise Fail("usage", "invalid --signal value")
     fault = run.matching_fault(command="outcome")
     if fault is not None and (code := apply_fault(run, fault)) is not None:

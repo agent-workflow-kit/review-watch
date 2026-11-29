@@ -143,40 +143,46 @@ def test_the_goldens_validate_against_the_pinned_schemas() -> None:
         assert_valid(golden(name), "gatectl", "cli/error")
 
 
-def _scrub(doc: dict[str, Any]) -> dict[str, Any]:
-    out = dict(doc)
-    for key in ("decision_id", "input_sha256", "fingerprint", "scope"):
-        out.pop(key, None)
-    return out
+def _golden_policy(want: dict[str, Any], state: str, decision: str | None) -> dict[str, Any]:
+    """The scenario policy that makes the fake print ``want``: its scope, fingerprint, checks,
+    warnings and id are the golden's own."""
+    fields: dict[str, Any] = {
+        "scope": want["scope"], "fingerprint": want["fingerprint"], "checks": want["checks"],
+        "warnings": want["warnings"],
+    }  # fmt: skip
+    if want["error"] is not None:
+        fields["error"] = True
+    if want["reason"] not in (None, "not_applicable"):  # the fake derives those two itself
+        fields["reason"] = want["reason"]
+    if "decision_id" in want:
+        fields["decision_id"] = want["decision_id"]
+    return fg.policy(state, decision, **fields)
 
 
 @pytest.mark.parametrize(
-    ("name", "spec", "exit_code"),
+    ("name", "state", "decision", "exit_code", "repo"),
     [
-        ("check-shadow-allow", fg.policy("shadow"), 0),
-        ("check-enforced-deny", fg.policy("enforced", "deny"), 11),
-        ("check-off", fg.policy("off", None), 0),
-        ("check-not-applicable", fg.policy("not_applicable"), 0),
+        ("check-shadow-allow", "shadow", "allow", 0, "github.com/org/repo"),
+        ("check-enforced-deny", "enforced", "deny", 11, "github.com/org/repo"),
+        ("check-shadow-error", "shadow", "deny", 0, "github.com/org/repo"),
+        ("check-off", "off", None, 0, "github.com/org/repo"),
+        ("check-not-applicable", "not_applicable", "allow", 0, "github.com/org/repo"),
     ],
 )
 def test_check_reproduces_the_golden(
-    fake_tools: Toolbox, name: str, spec: dict[str, Any], exit_code: int
+    fake_tools: Toolbox, name: str, state: str, decision: str | None, exit_code: int, repo: str
 ) -> None:
-    fg.install(fake_tools, fg.world({"review-post": spec}))
-    result = run_check()
+    want = golden(name)
+    fg.install(fake_tools, fg.world({"auto-merge": _golden_policy(want, state, decision)}))
+    result = run_check("auto-merge", repo=repo)
     assert result.returncode == exit_code, result.stdout + result.stderr
     got = json.loads(result.stdout)
     assert_valid(got, "gatectl", "cli/check")
-    want = golden(name)
-    # the fake's own fields (fingerprint, scope, hashes, id) are not the golden's; the shape and
-    # every semantic field are
-    got_scrubbed, want_scrubbed = _scrub(got), _scrub(want)
-    got_scrubbed.pop("warnings", None)
-    want_scrubbed.pop("warnings", None)
-    want_scrubbed["policy"] = "review-post"
-    want_scrubbed["checks"] = []
-    assert got_scrubbed == want_scrubbed
-    assert ("decision_id" in got) == ("decision_id" in want)
+    # the whole document, but the input hash (the golden's input is not known here)
+    assert {k: v for k, v in got.items() if k != "input_sha256"} == {
+        k: v for k, v in want.items() if k != "input_sha256"
+    }
+    assert ("input_sha256" in got) == ("input_sha256" in want)
 
 
 def test_a_shadow_failure_prints_an_error_and_no_id(fake_tools: Toolbox) -> None:

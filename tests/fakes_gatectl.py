@@ -5,18 +5,25 @@ A scenario is one JSON document (``world(...)``):
 - ``version``: what ``--version`` prints after ``gatectl ``.
 - ``policies``: ``{name: spec}``; spec keys ``state`` (``off``, ``shadow``, ``enforced``,
   ``not_applicable``; default ``enforced``), ``decision`` (``allow``, ``deny``, ``escalate``;
-  default ``allow``), ``reason``, ``warnings``, ``decision_id`` (a fixed id), ``scope``, ``no_id``
-  (record the decision but print no id) and ``error`` (a shadow failure: the answer carries an
-  ``error`` and no id). A policy that is not listed is ``config_invalid``.
+  default ``allow``), ``reason``, ``warnings``, ``decision_id`` (a fixed id), ``scope``,
+  ``fingerprint``, ``checks`` (the check entries printed), ``no_id`` (record the decision but
+  print no id) and ``error`` (the decision cannot be recorded: in ``shadow`` the answer carries
+  an ``error`` and no id and exits 0, in ``enforced`` the call exits 1 with the error envelope;
+  nothing is recorded, and it is a harness error under ``off`` and ``not_applicable``). A policy
+  that is not listed is a usage error (``details.kind: unknown_policy``, exit 2). An input that is
+  not a strict JSON object, or is over 1 MiB, is answered ``escalate`` / ``input_invalid``.
 - ``stats``: the records ``stats`` prints (filtered by ``--policy`` and ``--repo``).
 - ``faults``: ordered; the first whose ``when`` (``command``, ``policy``, ``repo``, ``nth``, the
   call's number among the calls that match the rest) matches wins. A fault does one of ``error``
   (an error envelope and its exit), ``raw`` (an off-contract answer), ``hang`` (block until
   signalled) or ``exit`` (end at once, no output), after an optional ``sleep``. ``lands: true``
-  records the decision first (a call whose answer was lost).
+  records the decision first (a call whose answer was lost; nothing is recorded under ``off``,
+  ``not_applicable`` or an unknown policy, as gatectl records nothing there).
 - ``max_hang_seconds``: how long a ``hang`` lasts when nothing signals the process.
 
-A scenario the fake cannot honor is a harness error: exit 99 and a line on stderr.
+A scenario the fake cannot honor is a harness error: exit 99 and a line on stderr. So is a flag it
+does not model (``check --dry-run``). The automatic drop to ``shadow`` after a ``disagree`` outcome
+is not modeled (see ``tests/fakebin/fake_gatectl.py``).
 Decisions are kept in the fake's own ``state.json``: ``outcome`` finds the ones ``check`` recorded.
 """
 
