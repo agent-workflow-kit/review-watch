@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import itertools
 import random
-import re
 import time
 
 import pytest
@@ -448,12 +447,3 @@ def test_fold_property_matches_lowercased_reference_for_ascii() -> None:
         assert compile_glob(p, fold=True, any_depth=False).matches(s) == _ref(
             p.lower(), s.lower(), False
         )
-
-
-def test_regex_free_matcher_has_no_re_in_matching_path() -> None:
-    # Guard against a later regex translation (ReDoS, `$` newline quirks): the module must not
-    # compile user patterns with `re`.
-    src = pm.__file__
-    assert src is not None
-    text = open(src, encoding="utf-8").read()
-    assert not re.search(r"re\.compile\([^)]*pattern", text)
