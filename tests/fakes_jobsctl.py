@@ -10,18 +10,26 @@ A scenario is one JSON document (``world(...)``):
 - ``overlay``: ``{job id or unique key: fields}`` merged over a job when it is read: how a test
   makes a job it added start, finish, fail or hold between calls (``FakeTool.set_scenario``).
   Build the fields with ``job_fields(status=..., ...)``.
-- ``outputs``: ``{job id: output object}`` for ``show``.
+- ``outputs``: ``{job id: output object}`` for ``show``; a job without an entry shows ``null``.
 - ``queues``: ``{name: {"cap": n | null}}`` configured queues; ``default_cap`` (default unbounded)
   is the cap of every other queue; ``global_cap``. ``capacity`` computes ``free`` and
   ``effective_free`` from these and the jobs, as jobsctl's Capacity rules say.
 - ``env_defined``: names ``--pass-env`` finds in the env file. Without an env file configured
   (the default here: an empty list) every ``--pass-env`` name raises the ``pass_env_undefined``
-  warning, as in jobsctl.
+  warning, as in jobsctl. ``env_file`` is ``none`` (no env file; the default when ``env_defined``
+  is empty), ``available`` (the default otherwise) or ``unavailable`` (a configured file that
+  cannot be read: nothing is defined, and a queued job with ``pass_env`` is ``blocked_by``
+  ``env_file_unavailable``); the warning's message says which.
+- ``rank`` and ``blocked_by`` of a queued job are computed (never taken from a seed): rank by
+  pinned, priority, position (``add --top`` goes first) and id; ``blocked_by`` is the first of
+  ``not_before``, ``env_file_unavailable``, a queue ``cap`` of 0 (``queue_paused``) and a
+  ``global_cap`` of 0 (``global_paused``).
 - ``faults``: ordered; the first whose ``when`` (``command``, ``job`` (the resolved job id),
   ``unique_key``, ``queue``, ``nth``, the call's number among calls that match the rest) matches
   wins. A fault does one of: ``error`` (an error envelope: ``{code, message, reason, candidates,
   details}``, with the exit its code maps to), ``raw`` (an off-contract answer, never
-  validated), ``hang`` (block until signalled), and may first ``sleep`` seconds.
+  validated), ``hang`` (block until signalled), and may first ``sleep`` seconds. A scenario or
+  fault key not named here is a harness error (``world`` raises ValueError for it as well).
 - ``max_hang_seconds``: how long a ``hang`` lasts when nothing signals the process (default 120).
 - ``record_env``: extra environment names to record in ``calls.jsonl`` (never credentials).
 
@@ -117,6 +125,7 @@ def world(
     default_cap: int | None = None,
     global_cap: int | None = None,
     env_defined: Iterable[str] = (),
+    env_file: str | None = None,
     version: str = VERSION,
     now: str | None = None,
 ) -> dict[str, Any]:
@@ -136,6 +145,9 @@ def world(
     }
     if now is not None:
         doc["now"] = now
+    if env_file is not None:
+        doc["env_file"] = env_file
+    _FAKE.validate_scenario(doc)  # unknown scenario or fault keys are a test bug, caught here
     return doc
 
 

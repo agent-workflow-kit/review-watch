@@ -130,10 +130,6 @@ def test_an_unmodeled_command_is_loud_and_not_a_review_run_exit_code(
     assert result.stdout == ""
 
 
-def test_help_is_unmodeled(tool: FakeTool) -> None:
-    assert raw("--help").returncode == 99
-
-
 # --- run --no-wait --------------------------------------------------------------------------
 
 
@@ -229,26 +225,26 @@ def test_the_launch_environment_is_recorded_and_printed(
     fake_tools: Toolbox, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     tool = fr.install(fake_tools, fr.world(print_env=True))
-    monkeypatch.setenv("REVIEW_WATCH_PASSED", "yes")
+    monkeypatch.setenv("REVIEW_WATCH_VISIBLE", "yes")
     monkeypatch.setenv("SECRET_THING", "hunter2")
     monkeypatch.setenv("NOT_PASSED", "no")
     result = gateway.review_run(
         ["review-run"],
         ["run", PR, "--json", "--no-wait"],
-        launch=gateway.Launch(cwd=tmp_path, pass_env=["REVIEW_WATCH_PASSED", "SECRET_THING"]),
+        launch=gateway.Launch(cwd=tmp_path, pass_env=["REVIEW_WATCH_VISIBLE", "SECRET_THING"]),
     )
     assert result.returncode == 0
     env = tool.calls[0].extra["env_all"]
-    assert env["REVIEW_WATCH_PASSED"] == "yes"
+    assert env["REVIEW_WATCH_VISIBLE"] == "yes"
     assert env["SECRET_THING"] == "<redacted>"  # the secret value is never written down
     assert "NOT_PASSED" not in env
     assert set(env) <= set(gateway.LAUNCH_ENV_NAMES) | {
-        "REVIEW_WATCH_PASSED",
+        "REVIEW_WATCH_VISIBLE",
         "SECRET_THING",
         "PWD",
     }  # PWD: the sh shim
     assert "hunter2" not in result.stderr
-    assert "env" in result.stderr and "REVIEW_WATCH_PASSED" in result.stderr
+    assert "env" in result.stderr and "REVIEW_WATCH_VISIBLE" in result.stderr
     assert tool.calls[0].cwd == str(tmp_path)
 
 

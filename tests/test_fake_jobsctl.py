@@ -322,9 +322,16 @@ def test_show_unique_key_prefers_a_live_job_then_the_newest(fake_tools: Toolbox)
 
 
 def test_show_attempt_and_no_output(fake_tools: Toolbox) -> None:
-    fj.install(fake_tools, fj.world([fj.job("jb-aaaaaa22", status="failed", attempt=2)]))
+    printed = {"tail": "hi\n", "bytes_seen": 3, "truncated": False,
+               "updated_at": "2026-03-10T09:00:00.000Z"}  # fmt: skip
+    fj.install(
+        fake_tools,
+        fj.world(
+            [fj.job("jb-aaaaaa22", status="failed", attempt=2)], outputs={"jb-aaaaaa22": printed}
+        ),  # fmt: skip
+    )
     out = doc(jc("show", "jb-aaaaaa22", "--json"))
-    assert len(out["attempts"]) == 2 and out["output"] is not None
+    assert len(out["attempts"]) == 2 and out["output"] == printed
     assert doc(jc("show", "jb-aaaaaa22", "--json", "--no-output"))["output"] is None
     assert jc("show", "jb-aaaaaa22", "--attempt", "2", "--json").returncode == 0
     assert jc("show", "jb-aaaaaa22", "--attempt", "3", "--json").returncode == 10
@@ -385,14 +392,11 @@ def test_cancel_force_is_human_only(fake_tools: Toolbox) -> None:
     result = jc("cancel", "jb-aaaaaa22", "--force", "--json", "--actor", "auto:review-watch")
     assert (result.returncode, doc(result)["error"]["code"]) == (13, "needs_human")
     assert problems(doc(result), "jobsctl", "cli/error") == []
+    # past the human gate the fake does not model the kill: loud, never a jobsctl outcome
     ok = jc("cancel", "jb-aaaaaa22", "--force", "--json", *HUMAN, "--wait-timeout", "5s")
-    assert ok.returncode == 0
-    out = doc(ok)
-    assert_valid(out, "jobsctl", "cli/cancel")
-    assert (out["jobs"][0]["reason"], out["jobs"][0]["force_requested_by"]) == (
-        "forced",
-        "human:jake",
-    )
+    assert (ok.returncode, ok.stdout) == (99, "")
+    assert "fake jobsctl: not modeled: cancel --force of a running job" in ok.stderr
+    assert doc(jc("show", "jb-aaaaaa22", "--json"))["status"] == "running"  # nothing changed
 
 
 def test_cancel_force_on_a_job_that_is_not_running_is_a_plain_cancel(fake_tools: Toolbox) -> None:
@@ -445,10 +449,7 @@ def test_resolve_of_a_job_that_is_not_held_is_refused_with_its_status(
     fj.install(fake_tools, world)
     result = jc("resolve", fj.JOB, "--json")
     assert (result.returncode, doc(result)["error"]["reason"]) == (20, "not_held")
-    assert doc(result)["error"]["details"] == {
-        "job_id": fj.JOB,
-        "status": world["jobs"][0]["status"],
-    }
+    assert doc(result)["error"]["details"] == {"status": world["jobs"][0]["status"]}
     assert problems(doc(result), "jobsctl", "cli/error") == []
 
 
@@ -604,7 +605,7 @@ def test_a_signal_ends_the_process_as_the_real_tool_does(fake_tools: Toolbox) ->
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
-    assert (proc.returncode, out) == (143, b"")
+    assert (proc.returncode, out) == (-signal.SIGTERM, b"")  # no handler: the default disposition
 
 
 def test_version_honors_a_fault(fake_tools: Toolbox) -> None:

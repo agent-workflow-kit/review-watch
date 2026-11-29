@@ -9,10 +9,29 @@ from typing import Any
 import pytest
 
 from review_watch import gateway
+from review_watch.gateway import Outcome
 from tests import fakes_jobsctl as fj
 from tests import fakes_review_run as fr
 from tests.faketools import Toolbox
 from tests.pinned_schemas import assert_valid
+
+PR = fr.PR
+
+
+def launch() -> gateway.Result:
+    return gateway.review_run(
+        ["review-run"],
+        ["run", PR, "--json", "--mode", "headless", "--no-wait", "--label", "rw-item=it-1",
+         "--label", "rw-round=1", "--actor", "auto:review-watch"],
+    )  # fmt: skip
+
+
+def listing() -> list[dict[str, Any]]:
+    got = gateway.review_run(
+        ["review-run"], ["list", "--label", "rw-item=it-1", "--label", "rw-round=1", "--json"]
+    )
+    assert got.returncode == 0
+    return json.loads(got.stdout)["runs"]  # type: ignore[no-any-return]
 
 
 def show(ref: str = fj.JOB) -> gateway.Result:
@@ -140,16 +159,51 @@ def table_rows() -> list[str]:
     return [ln for ln in lines[: next(i for i, x in enumerate(lines) if not x.startswith("|"))]]
 
 
+NEEDLES = (
+    "run exists", "queued", "exit 13", "exit 11", "launch blocked", "retryable: true",
+    "not retryable", "exit 20", "exit 2 or 10", "launch lost",
+)  # fmt: skip
+# the table row (its index in interface.md) each ROWS key stands for
+TABLE_ROW: dict[str, int] = {
+    "the round's run exists": 0,
+    "no run; job queued, starting or running": 1,
+    "no run; exit 13, envelope with hook": 2,
+    "no run; exit 13, job held with exit_13": 2,
+    "no run; exit 11, envelope": 3,
+    "no run; exit 11, job ended with exit 11": 3,
+    "launch blocked: tool_missing": 4,
+    "launch blocked: tool_too_old": 4,
+    "launch blocked: no_tmux": 4,
+    "launch blocked: schema_newer": 4,
+    "launch blocked: state_unsafe": 4,
+    "launch blocked: plugin_changed": 4,
+    "no run; exit 12 retryable": 5,
+    "no run; exit 12 not retryable": 6,
+    "no run; exit 20 envelope": 7,
+    "no run; exit 2 envelope": 8,
+    "no run; exit 10 envelope": 8,
+    "launch lost: job ended with another exit": 9,
+    "launch lost: job gone": 9,
+    "launch lost: inline call killed": 9,
+    "launch lost: inline call timed out": 9,
+    "jobsctl pass_env_undefined (the created job is canceled)": 4,
+}
+
+
 def test_the_table_in_the_interface_has_the_rows_this_module_covers() -> None:
     rows = table_rows()
     assert len(rows) == 10  # the ten observation rows of Run outcomes
     first_cells = [r.split("|")[1].strip() for r in rows]
-    needles = (
-        "run exists", "queued", "exit 13", "exit 11", "launch blocked", "retryable: true",
-        "not retryable", "exit 20", "exit 2 or 10", "launch lost",
-    )  # fmt: skip
-    for needle in needles:
+    for needle in NEEDLES:
         assert any(needle in cell for cell in first_cells), needle
+
+
+def test_every_table_row_is_mapped_to_a_rows_key_and_back() -> None:
+    assert set(TABLE_ROW) == set(ROWS)
+    assert set(TABLE_ROW.values()) == set(range(len(table_rows())))
+    first_cells = [r.split("|")[1].strip() for r in table_rows()]
+    for key, index in TABLE_ROW.items():
+        assert NEEDLES[index] in first_cells[index], key
 
 
 @pytest.mark.parametrize("row", sorted(ROWS))
@@ -157,6 +211,81 @@ def test_every_row_has_scenarios_that_exist(row: str) -> None:
     for tool, name in ROWS[row].items():
         scenario = (fr if tool == "review-run" else fj).scenario(name)
         assert isinstance(scenario, dict)
+
+
+# What each scenario of ROWS makes review-watch observe: for review-run the launch (exit code, then
+# the envelope's code and reason, or the run's state); for jobsctl a show (status, hold reason,
+# reason, the job's own exit code).
+RR_OBSERVED: dict[str, tuple[int, str | None, str | None]] = {
+    "run_exists_running": (0, "running", None),
+    "pre_run_escalated": (13, "escalated", None),
+    "pre_run_vetoed": (11, "vetoed", None),
+    "blocked_tool_missing": (12, "failed", "tool_missing"),
+    "blocked_tool_too_old": (12, "failed", "tool_too_old"),
+    "blocked_no_tmux": (12, "failed", "no_tmux"),
+    "blocked_schema_newer": (12, "failed", "schema_newer"),
+    "blocked_state_unsafe": (12, "failed", "state_unsafe"),
+    "blocked_plugin_changed": (12, "failed", "plugin_changed"),
+    "envelope_retryable": (12, "failed", "lower_failed"),
+    "envelope_not_retryable": (12, "failed", "lower_failed"),
+    "refused_not_open": (20, "refused", "not_open"),
+    "usage": (2, "usage", None),
+    "not_found": (10, "not_found", None),
+    "launch_killed": (143, None, None),
+}
+JC_OBSERVED: dict[str, tuple[str, str | None, str | None, int | None]] = {
+    "job_running": ("running", None, None, None),
+    "held_exit_13": ("held", "exit_13", None, 13),
+    "failed_exit_11": ("failed", None, "exit", 11),
+    "failed_exit_12": ("failed", None, "exit", 12),
+    "failed_exit_2": ("failed", None, "exit", 2),
+    "failed_signaled": ("failed", None, "signaled", None),
+}
+FLAT = [(row, tool, name) for row, pairs in sorted(ROWS.items()) for tool, name in pairs.items()]
+
+
+@pytest.mark.parametrize("row,tool,name", FLAT, ids=[f"{r[:30]}|{t}|{n}" for r, t, n in FLAT])
+def test_every_row_scenario_makes_its_observation(
+    fake_tools: Toolbox, row: str, tool: str, name: str
+) -> None:
+    if tool == "jobsctl":
+        fj.install(fake_tools, fj.scenario(name))
+        if name == "job_gone":
+            result = show()
+            assert (result.returncode, json.loads(result.stdout)["error"]["code"]) == (
+                10, "not_found",
+            )  # fmt: skip
+        elif name == "empty":
+            added = gateway.jobsctl(
+                ["jobsctl"], ["add", "--pass-env", "GH_TOKEN", "--json", "--", "x"]
+            )
+            assert json.loads(added.stdout)["warnings"][0]["code"] == "pass_env_undefined"
+        else:
+            out = shown()
+            status, hold, reason, code = JC_OBSERVED[name]
+            assert (out["status"], out["hold_reason"], out["reason"]) == (status, hold, reason)
+            assert (out["exit"] or {}).get("code") == code
+        return
+    fr.install(fake_tools, fr.scenario(name))
+    if name == "launch_hangs":
+        fr.install(fake_tools, {**fr.scenario(name), "max_hang_seconds": 30})
+        hung = gateway.run(["review-run", "run", PR, "--json", "--no-wait"], timeout=1)
+        assert hung.outcome is Outcome.TIMEOUT
+        return
+    if name == "run_exists_running":
+        (found,) = listing()
+        assert (found["state"], found["labels"]) == ("running", list(fr.ITEM_LABELS))
+        return
+    code, kind, reason = RR_OBSERVED[name]
+    result = launch()
+    assert result.returncode == code
+    if kind is None:
+        assert result.stdout == ""
+        return
+    error = json.loads(result.stdout)["error"]
+    assert (error["code"], error.get("reason")) == (kind, reason)
+    assert_valid({"error": error}, "review-run", "cli/error")
+    assert listing() == []
 
 
 def test_pass_env_undefined_is_reachable_from_the_default_add(fake_tools: Toolbox) -> None:

@@ -19,8 +19,12 @@ A scenario is one JSON document (``world(...)``):
   ``run`` and ``resume``: field overrides of the run the command creates or continues, printed
   as the run object with the exit code the real outcome mapping gives: a ``failed`` or
   ``escalated`` run, say), ``raw`` (an off-contract answer, for contract-mismatch tests; never
-  validated), ``hang`` (block until signalled), and may first ``sleep`` seconds. ``--version`` is
-  a command like the others (``command="--version"``).
+  validated), ``hang`` (block until signalled), ``cancel_pending`` (``cancel`` records its request
+  but the run stays ``running``, as when the runner outlives cancel's wait), ``refresh_error``
+  (an error code: ``show`` prints the stored run, exits 0 and writes ``review-run: not refreshed
+  (<code>)`` on stderr), and may first ``sleep`` seconds. ``--version`` is a command like the
+  others (``command="--version"``). A scenario or fault key not named here is a harness error
+  (``world`` raises ValueError for it as well).
 - ``print_env``: ``run`` and ``resume`` also print their environment on stderr (secret-looking
   values redacted); every ``run`` and ``resume`` call records it as ``extra["env_all"]`` anyway.
 - ``max_hang_seconds``: how long a ``hang`` lasts when nothing signals the process (default 120).
@@ -213,6 +217,7 @@ def world(
         doc["now"] = now
     if print_env:
         doc["print_env"] = True
+    _FAKE.validate_scenario(doc)  # unknown scenario or fault keys are a test bug, caught here
     return doc
 
 
@@ -229,11 +234,23 @@ def _launch_fault(**behavior: Any) -> dict[str, Any]:
     return world(faults=[fault(command="run", **behavior)])
 
 
+INSTALL_AGENT_SPAWN = _FAKE.INSTALL_FROM + "agent-spawn"
+
+
 def _blocked(code: str) -> Callable[[], dict[str, Any]]:
+    """The envelopes of preflight.py: the tool is a top-level field, not a detail."""
+
     def build() -> dict[str, Any]:
         fields: dict[str, Any] = {"reason": code}
-        if code in ("tool_missing", "tool_too_old"):
-            fields["details"] = {"tool": "agent-spawn", "install": "pipx install agent-spawn"}
+        if code == "tool_missing":
+            fields.update(tool="agent-spawn", details={"install": INSTALL_AGENT_SPAWN})
+        elif code == "tool_too_old":
+            fields.update(
+                tool="agent-spawn",
+                details={"found": "0.37.0", "minimum": "0.38.1", "install": INSTALL_AGENT_SPAWN},
+            )
+        elif code == "no_tmux":
+            fields.update(tool="termctl", lower_code="failed")
         return _launch_fault(error=error("failed", **fields))
 
     return build
@@ -312,6 +329,10 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "launch_hangs": lambda: _launch_fault(hang=True),
     # a fake that prints its environment
     "prints_environment": lambda: world(print_env=True),
+    # show could not refresh the run: it prints the stored row, exits 0 and says so on stderr
+    "refresh_failed": lambda: world(
+        [run(labels=ITEM_LABELS)], faults=[fault(command="show", refresh_error="failed")]
+    ),
 }
 
 

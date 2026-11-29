@@ -8,12 +8,14 @@ the ``--prompt-file`` it is given).
 Modeled: ``--version``, ``run``, ``resume``, ``list``, ``show`` (also ``--draft``), ``cancel``, the
 global flags, the argument grammar (PR shape, labels, actor, decision ids, durations, run id
 prefixes), the error envelope, exit codes, the run object, the outcome-to-exit mapping and signal
-behavior (``128 + N``, no output). ``run`` and ``resume`` without ``--no-wait`` would block until
-the review ends, so they block (a hang, bounded) unless a fault answers. ``wait``, ``reconcile``,
-``prune``, ``cron``, ``export`` and ``run --dry-run`` accept their real flags and exit 99 with a
-line on stderr (a test bug, never a review-run exit code). A harness error (a bad scenario, a bug
-in the fake) prints ``fake review-run: harness error: ...`` and exits 99. The scenario format is
-documented in ``tests/fakes_review_run.py``.
+behavior: ``run``, ``resume`` and ``wait`` end 130 (SIGINT, SIGHUP) or 143 (SIGTERM) with no
+output, and a blocked ``run`` or ``resume`` first leaves its run ``failed``/``canceled``; every
+other command dies with ``128 + N``. ``run`` and ``resume`` without ``--no-wait`` would block
+until the review ends, so they block (a hang, bounded) unless a fault answers. ``wait``,
+``reconcile``, ``prune``, ``cron``, ``export`` and ``run --dry-run`` accept their real flags and
+exit 99 with a line on stderr (a test bug, never a review-run exit code). ``--help`` prints a short
+help. A harness error (a bad scenario, a bug in the fake) prints ``fake review-run: harness
+error: ...`` and exits 99. The scenario format is documented in ``tests/fakes_review_run.py``.
 """
 
 from __future__ import annotations
@@ -21,9 +23,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import sys
 import time
-from datetime import datetime, timedelta
+import unicodedata
+from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -70,15 +74,26 @@ _DECISION_ID = re.compile(r"[A-Za-z0-9._:@/-]{1,128}", re.ASCII)
 _HOOK = re.compile(r"[A-Za-z0-9_-]+=.+", re.ASCII | re.DOTALL)
 _LABEL_KEY = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
 _LABEL_VALUE = re.compile(r"[A-Za-z0-9._:/#@+=,-]{0,256}", re.ASCII)
-_DURATION = re.compile(r"(0|[0-9]+(?:ms|s|m|h|d))", re.ASCII)
-_RFC3339 = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
-    r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})",
+_DURATION = re.compile(r"(0|[0-9]+)(ms|s|m|h|d)?", re.ASCII)
+_RFC3339 = re.compile(  # durations.py: an upper-case T and Z, one to nine fraction digits
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?"
+    r"(?:Z|[+-][0-9]{2}:[0-9]{2})",
     re.ASCII,
 )
+_SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", re.ASCII)  # defs.json skill
+_PR_CANONICAL = re.compile(  # defs.json pr
+    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
+    r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}",
+    re.ASCII,
+)
+MAX_DURATION_MS = 100 * 365 * 86_400_000
+MAX_DURATION_DIGITS = 15
+MAX_LIST_LABEL = 330
 _RUN_ID = re.compile(r"rr-[a-z2-7]{8}")
-_UNIT = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
-_SECRET_MARKS = ("TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL")
+_UNIT_MS = {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}
+INSTALL_FROM = "uv tool install git+https://github.com/agent-workflow-kit/"
+HELP_COMMANDS = ("run", "resume", "wait", "list", "show", "reconcile", "prune", "cancel", "cron",
+                 "export")  # fmt: skip
 
 
 class Fail(Exception):
@@ -414,7 +429,7 @@ def parse(argv: list[str]) -> Args:
             elif name in values:
                 if eq:
                     value = inline
-                elif i < len(argv) and not (argv[i].startswith("--") and len(argv[i]) > 2):
+                elif i < len(argv) and not fakecommon.option_like(argv[i]):
                     value = argv[i]
                     i += 1
                 else:
@@ -424,7 +439,7 @@ def parse(argv: list[str]) -> Args:
                     args.multi.setdefault(name, []).append(value)
             else:
                 raise usage(f"unrecognized arguments: {name}")
-        elif tok.startswith("-") and len(tok) > 1:
+        elif fakecommon.option_like(tok):
             raise usage("unrecognized arguments")
         elif args.command is None:
             if tok not in COMMANDS:
@@ -435,8 +450,11 @@ def parse(argv: list[str]) -> Args:
     if args.command is None:
         raise usage("a command is required")
     args.json = "--json" in args.flags
-    if args.command == "cron" and not args.positional:
-        raise usage("the following arguments are required: action")
+    if args.command == "cron":
+        if not args.positional:
+            raise usage("the following arguments are required: action")
+        if args.positional[0] not in ("install", "uninstall"):
+            raise usage("argument action: invalid choice (choose from install, uninstall)")
     needs_run = args.command in ("resume", "wait", "show", "cancel")
     if (needs_run or args.command == "run") and not args.positional:
         raise usage("the following arguments are required")
@@ -453,13 +471,15 @@ def check_values(args: Args) -> None:
     v = args.values
     if "--mode" in v and v["--mode"] not in ("headless", "interactive"):
         raise usage("argument --mode: invalid choice")
-    for name in ("--timeout",):
-        if name in v and (not _DURATION.fullmatch(v[name]) or v[name].startswith("0")):
-            raise usage(f"argument {name}: not a valid duration greater than 0")
-    if "--since" in v and not (
-        _DURATION.fullmatch(v["--since"]) or _RFC3339.fullmatch(v["--since"])
-    ):
+    if "--timeout" in v and not duration_ms(v["--timeout"], positive=True, quiet=True):
+        raise usage("argument --timeout: not a valid duration greater than 0")
+    if "--skill" in v and not _SKILL.fullmatch(v["--skill"]):
+        raise usage("argument --skill: not a valid skill name")
+    if "--since" in v and since_of(v["--since"], parse_ts(DEFAULT_NOW)) is None:
         raise usage("argument --since: not a valid duration or RFC 3339 timestamp")
+    for item in args.multi.get("--label", ()) if args.command == "list" else ():
+        if not item or len(item) > MAX_LIST_LABEL or "\x00" in item:
+            raise usage("argument --label: not a valid label filter")
     if "--actor" in v and not _ACTOR.fullmatch(v["--actor"]):
         raise usage("argument --actor: not a valid actor")
     for item in args.multi.get("--decision-id", ()):
@@ -475,6 +495,47 @@ def check_values(args: Args) -> None:
         raise usage("argument --limit: not a positive integer")
     if len(args.multi.get("--decision-id", ())) > MAX_DECISION_IDS:
         raise Fail("usage", "too many decision ids", details={"max": MAX_DECISION_IDS})
+
+
+def duration_ms(text: str, *, positive: bool = False, quiet: bool = False) -> int:
+    """durations.py: ``0`` or digits and a unit (``05s`` is fine), at most 15 significant digits
+    and 100 years; ``positive`` refuses zero. Returns the milliseconds, or 0 with ``quiet`` for
+    text that is not valid (a valid positive duration is never 0)."""
+    match = _DURATION.fullmatch(text)
+    if match is None or (match.group(2) is None and text != "0"):
+        return _bad_duration(quiet)
+    digits = match.group(1)
+    if len(digits.lstrip("0")) > MAX_DURATION_DIGITS:
+        return _bad_duration(quiet)
+    millis = int(digits) * _UNIT_MS[match.group(2) or "s"]
+    if millis > MAX_DURATION_MS or (positive and millis == 0):
+        return _bad_duration(quiet)
+    return millis
+
+
+def _bad_duration(quiet: bool) -> int:
+    if quiet:
+        return 0
+    raise usage("not a valid duration")
+
+
+def since_of(text: str, now: datetime) -> datetime | None:
+    """``--since`` as an instant: an RFC 3339 timestamp or an age back from ``now``; ``None`` for
+    anything else."""
+    if _RFC3339.fullmatch(text):
+        try:
+            return datetime.fromisoformat(text).astimezone(UTC)
+        except (ValueError, OverflowError):
+            return None
+    match = _DURATION.fullmatch(text)
+    if match is None or (match.group(2) is None and text != "0"):
+        return None
+    if len(match.group(1).lstrip("0")) > MAX_DURATION_DIGITS:
+        return None
+    millis = int(match.group(1)) * _UNIT_MS[match.group(2) or "s"]
+    if millis > MAX_DURATION_MS:
+        return None
+    return now - timedelta(milliseconds=millis)
 
 
 # --- the world: runs, drafts, ids ---------------------------------------------------------
@@ -546,13 +607,25 @@ class World:
 
 
 def canonical_pr(arg: str) -> str:
-    if not arg.startswith("https://"):
-        return arg
-    for pattern in (_GH_URL, _GL_URL):
-        m = pattern.fullmatch(arg)
-        if m:
-            return f"{m.group(1).lower()}/{m.group(2)}#{m.group(3)}"
-    return arg
+    """The PR as forgectl names it: ``host/project#N`` with the host in lower case (the pinned
+    ``pr`` pattern). An argument forgectl would refuse is ``usage`` with ``lower_code``."""
+    found = arg
+    if arg.startswith("https://"):
+        for pattern in (_GH_URL, _GL_URL):
+            m = pattern.fullmatch(arg)
+            if m:
+                found = f"{m.group(1)}/{m.group(2)}#{m.group(3)}"
+                break
+    host, sep, rest = found.partition("/")
+    found = f"{host.lower()}{sep}{rest}"
+    if not _PR_CANONICAL.fullmatch(found):
+        raise Fail(
+            "usage",
+            "forgectl rejected the pull request argument (invalid_pr)",
+            tool="forgectl",
+            lower_code="invalid_pr",
+        )
+    return found
 
 
 def check_pr_argument(arg: str) -> str:
@@ -646,7 +719,7 @@ def finish_run(
 ) -> tuple[str, int]:
     no_wait = "--no-wait" in args.flags
     if fault is None and not no_wait:
-        return "", BLOCKS  # the run exists; the command would wait for the review to end
+        return obj["run_id"], BLOCKS  # the run exists; the command would wait for it to end
     return render_run(obj, command=command, as_json=args.json, no_wait=no_wait)
 
 
@@ -676,24 +749,32 @@ def cmd_run(world: World, args: Args, fault: dict[str, Any] | None) -> tuple[str
     return finish_run(obj, args, "run", fault)
 
 
-def read_answer(args: Args, run: fakecommon.FakeRun) -> tuple[str, str | None]:
-    """The ``--prompt-file`` text and, for ``-``, the stdin it came from (recorded by the
-    caller). Unreadable, not a regular file, blank or above the cap is a usage error."""
+def read_answer(args: Args, run: fakecommon.FakeRun) -> str:
+    """The ``--prompt-file`` text (from stdin for ``-``, which the call record keeps even when the
+    answer is refused). Unreadable or not a regular file, empty (only whitespace, control and
+    format characters) or above the cap is a usage error. At most twice the cap is read."""
     path = args.values["--prompt-file"]
+    size = 2 * MAX_ANSWER_BYTES + 1
     try:
         if path == "-":
-            data = sys.stdin.buffer.read(MAX_ANSWER_BYTES + 1)
+            data = run.read_stdin(size)
         else:
             if not os.path.isfile(path):
                 raise OSError
             with open(path, "rb") as f:
-                data = f.read(MAX_ANSWER_BYTES + 1)
+                data = f.read(size)
     except OSError:
         raise Fail("usage", "the prompt file cannot be read") from None
     text = data.decode("utf-8", "replace")
-    if not text.strip() or len(data) > MAX_ANSWER_BYTES:
-        raise Fail("usage", "the prompt file is empty or too large")
-    return text, (text if path == "-" else None)
+    if all(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in text):
+        raise Fail("usage", "the answer is empty")
+    if len(data) > MAX_ANSWER_BYTES:
+        raise Fail(
+            "usage",
+            "the answer is above limits.max_answer_bytes",
+            details={"max": MAX_ANSWER_BYTES},
+        )
+    return text
 
 
 def cmd_resume(
@@ -748,13 +829,8 @@ def cmd_list(world: World, args: Args) -> str:
         raise Fail("usage", "more than 50 distinct --label filters")
     since = None
     if "--since" in args.values:
-        text = args.values["--since"]
-        if _RFC3339.fullmatch(text):
-            since = parse_ts(text)
-        else:
-            m = re.fullmatch(r"(0|[0-9]+)(ms|s|m|h|d)?", text)
-            assert m
-            since = world.now - timedelta(seconds=int(m.group(1)) * _UNIT.get(m.group(2), 1))
+        since = since_of(args.values["--since"], world.now)
+        assert since is not None  # checked with the other values
     limit = int(args.values.get("--limit", "100"))
     found = [r for r in world.runs().values() if matches_list(r, args, since)]
     found.sort(key=lambda r: r["run_id"])
@@ -781,42 +857,57 @@ def cmd_list(world: World, args: Args) -> str:
     return "\n".join(rows) + ("\n" if rows else "")
 
 
-def cmd_cancel(world: World, args: Args, target: dict[str, Any]) -> str:
+RUN_KEYS = ("run_id", "pr", "labels", "previous_run", "head_sha", "mode", "skill", "created_at")
+
+
+def canceled(world: World, target: dict[str, Any]) -> dict[str, Any]:
+    """The run as ``cancel`` leaves it: ``failed`` with reason ``canceled`` (exit 143)."""
+    return build_run(
+        **{k: target[k] for k in RUN_KEYS},
+        state="failed",
+        reason="canceled",
+        agent=target["agent_id"] is not None,
+        finished_at=timestamp(world.now),
+        cancel_requested_at=timestamp(world.now),
+    )
+
+
+def cancel_action(target: dict[str, Any]) -> str | None:
+    """cancel.py ``decide``: ``None`` when nothing is left to cancel (a terminal run, or one in
+    ``finalize``, which cancel only waits for). A parked (escalated) agent is torn down after the
+    run ends, so no action; a live agent is stopped; without an agent the runner is signaled, or
+    the launcher while the session is still being launched."""
+    if target["state"] in ("done", "failed") or target["phase"] == "finalize":
+        return None
+    if target["state"] == "escalated":
+        return "none"
+    if target["agent_id"]:
+        return "stop"
+    return "signal_launcher" if target["phase"] == "session" else "signal_runner"
+
+
+def cmd_cancel(
+    world: World, args: Args, target: dict[str, Any], fault: dict[str, Any] | None
+) -> str:
     dry = "--dry-run" in args.flags
-    changed, action = False, "none"
+    action = cancel_action(target)
+    changed = action is not None
     obj = target
-    if target["state"] in ("running", "escalated"):
-        action = "stop" if target["agent_id"] else "none"
-        changed = True
-        if not dry:
-            obj = build_run(
-                **{
-                    k: target[k]
-                    for k in (
-                        "run_id",
-                        "pr",
-                        "labels",
-                        "previous_run",
-                        "head_sha",
-                        "mode",
-                        "skill",
-                        "created_at",
-                    )
-                },  # fmt: skip
-                state="failed",
-                reason="canceled",
-                agent=target["agent_id"] is not None,
-                finished_at=timestamp(world.now),
-                cancel_requested_at=timestamp(world.now),
-            )
-            world.store(obj)
+    if action is not None and not dry:
+        if fault is not None and fault.get("cancel_pending"):
+            # the runner outlived cancel's wait: the request is recorded, the row stays running
+            obj = {**target, "cancel_requested_at": timestamp(world.now)}
+            changed = False
+        else:
+            obj = canceled(world, target)
+        world.store(obj)
     if args.json:
         return dumps(
             {
                 "schema_version": 1,
                 "run": obj,
                 "changed": changed and not dry,
-                "action": action,
+                "action": action or "none",
                 "dry_run": dry,
                 "warnings": list(obj["warnings"]),
             }
@@ -824,11 +915,16 @@ def cmd_cancel(world: World, args: Args, target: dict[str, Any]) -> str:
     head = "dry run: would " if dry else ""
     return (
         human_run(obj)
-        + f"{head}action: {action}\nchanged: {'yes' if changed and not dry else 'no'}\n"
+        + f"{head}action: {action or 'none'}\nchanged: {'yes' if changed and not dry else 'no'}\n"
     )
 
 
-def cmd_show(world: World, args: Args, target: dict[str, Any]) -> tuple[str, int]:
+def cmd_show(
+    world: World, args: Args, target: dict[str, Any], fault: dict[str, Any] | None = None
+) -> tuple[str, int]:
+    if fault is not None and "refresh_error" in fault and "--no-refresh" not in args.flags:
+        # the refresh failed: the stored row is shown as stored, with one closed line on stderr
+        fakecommon.write_text(sys.stderr, f"{PROG}: not refreshed ({fault['refresh_error']})\n")
     if "--draft" in args.flags:
         draft = world.scenario.get("drafts", {}).get(target["run_id"])
         if target["state"] != "done" or target["artifact"] is None or draft is None:
@@ -864,9 +960,18 @@ def wants_json(argv: list[str]) -> bool:
     return "--json" in head
 
 
+SCENARIO_KEYS = frozenset({"version", "now", "runs", "overlay", "drafts", "faults", "print_env",
+                           "max_hang_seconds", "record_env"})  # fmt: skip
+FAULT_KEYS = frozenset({"when", "sleep", "hang", "raw", "error", "run", "cancel_pending",
+                        "refresh_error"})  # fmt: skip
+
+
 def validate_scenario(scenario: dict[str, Any]) -> None:
     def number(value: Any) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    if unknown_keys := set(scenario) - SCENARIO_KEYS:
+        raise ValueError(f"unknown scenario keys {sorted(unknown_keys)}")
 
     for r in scenario.get("runs", []):
         if not isinstance(r, dict) or not _RUN_ID.fullmatch(str(r.get("run_id"))):
@@ -880,6 +985,8 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
     for n, fault in enumerate(faults):
         if not isinstance(fault, dict) or not isinstance(fault.get("when", {}), dict):
             raise ValueError(f"scenario fault {n} must be an object with an object `when`")
+        if unknown := set(fault) - FAULT_KEYS:
+            raise ValueError(f"scenario fault {n}: unknown keys {sorted(unknown)}")
         when = fault.get("when", {})
         if unknown := set(when) - {"command", "pr", "run", "nth"}:
             raise ValueError(f"scenario fault {n}: unknown `when` keys {sorted(unknown)}")
@@ -895,6 +1002,10 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
             raise ValueError(f"scenario fault {n}: raw must be an object")
         if "run" in fault and not isinstance(fault["run"], dict):
             raise ValueError(f"scenario fault {n}: run must be an object")
+        if "cancel_pending" in fault and fault["cancel_pending"] is not True:
+            raise ValueError(f"scenario fault {n}: cancel_pending must be true")
+        if "refresh_error" in fault and fault["refresh_error"] not in ERROR_EXIT:
+            raise ValueError(f"scenario fault {n}: refresh_error must be an error code")
         if "error" in fault:
             spec = fault["error"]
             if not isinstance(spec, dict) or spec.get("code") not in ERROR_EXIT:
@@ -906,20 +1017,57 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
 
 def env_snapshot() -> dict[str, str]:
     return {
-        n: ("<redacted>" if any(m in n.upper() for m in _SECRET_MARKS) else v)
+        n: ("<redacted>" if fakecommon.is_secret_name(n) else v)
         for n, v in sorted(os.environ.items())
     }
+
+
+HELP = {
+    None: f"usage: {PROG} [-h] [--version] [--json] [--config PATH] [--verbose] [--quiet] "
+    f"<command> ...\n\nRun a review skill on a pull request and store the resulting review "
+    f"draft.\n\ncommands: {', '.join(HELP_COMMANDS)}\n",
+}  # fmt: skip
+
+# What a signal does to the command in flight (signals.py): ``run``, ``resume`` and ``wait`` run
+# under a guard that exits 130 (SIGINT, SIGHUP) or 143 (SIGTERM) and prints nothing; every other
+# command dies of the signal (128 + N). A guarded command that is blocked on its run first
+# records the cancellation, which is what the next finalizer finds.
+_SIGNALED: dict[str, Any] = {"guarded": False, "blocked": None, "run": None, "scenario": {}}
+
+
+def _on_signal(signum: int) -> None:
+    if not _SIGNALED["guarded"]:
+        return  # the default: 128 + N
+    rid = _SIGNALED["blocked"]
+    if rid is not None:
+        _SIGNALED["blocked"] = None
+        try:
+            with _SIGNALED["run"].state() as st:
+                world = World(_SIGNALED["scenario"], st)
+                found = world.runs().get(rid)
+                if found is not None and found["state"] in ("running", "escalated"):
+                    world.store(canceled(world, found))
+        except Exception:  # noqa: BLE001 - the exit code must not depend on the bookkeeping
+            pass
+    os._exit(143 if signum == signal.SIGTERM else 130)
+
+
+def help_text(command: str | None) -> str:
+    if command is None:
+        return HELP[None]
+    return f"usage: {PROG} {command} [-h] [--json] [--config PATH] [--verbose] [--quiet] ...\n"
 
 
 def run_main(argv: list[str]) -> int:
     state_dir, rest = argv[0], argv[1:]
     run = fakecommon.FakeRun(PROG, state_dir, rest)
+    fakecommon.set_signal_hook(_on_signal)
     scenario = run.scenario
     validate_scenario(scenario)
+    _SIGNALED.update(run=run, scenario=scenario)
     json_mode = wants_json(rest)
     args: Args | None = None
     facts: dict[str, Any] = {}
-    stdin_text: str | None = None
     try:
         args = parse(rest)
         json_mode = args.json
@@ -934,37 +1082,43 @@ def run_main(argv: list[str]) -> int:
             return 0
         if args.help:
             run.record(command=args.command)
-            return not_modeled("--help (real review-run prints help and exits 0)")
+            fakecommon.write_text(sys.stdout, help_text(args.command))
+            return 0
         cmd = args.command
         assert cmd is not None
+        _SIGNALED["guarded"] = cmd in ("run", "resume", "wait")
         extra: dict[str, Any] = {}
+        config_checked = cmd in ("run", "list", "export")  # the others never fail on a bad one
+        if (
+            config_checked
+            and "--config" in args.values
+            and not os.path.exists(args.values["--config"])
+        ):
+            raise Fail(
+                "config_invalid", "the config file does not exist", details={"key": "config"}
+            )
         if cmd == "run":
             facts["pr"] = canonical_pr(check_pr_argument(args.positional[0]))
             check_override(args)
             check_labels(args.multi.get("--label", []))
             extra["labels"] = args.multi.get("--label", [])
+        target_id = None
+        if cmd in ("resume", "show", "cancel"):  # the run is resolved before anything else
+            with run.state() as st:
+                target_id = World(scenario, st).resolve(args.positional[0])["run_id"]
+            facts["run"] = target_id
         if cmd == "resume":
-            text, stdin_text = read_answer(args, run)
-            extra["prompt"] = text
+            extra["prompt"] = read_answer(args, run)
             extra["prompt_file"] = args.values["--prompt-file"]
         if cmd in ("run", "resume"):
             extra["env_all"] = env_snapshot()
-        if "--config" in args.values and not os.path.exists(args.values["--config"]):
-            raise Fail(
-                "config_invalid", "the config file does not exist", details={"key": "config"}
-            )
-        run.record(stdin=stdin_text, command=cmd, **facts, **extra)
+        run.record(command=cmd, **facts, **extra)
         if cmd not in MODELED or (cmd == "run" and "--dry-run" in args.flags):
             return not_modeled(f"command {cmd}" + (" --dry-run" if cmd == "run" else ""))
         if scenario.get("print_env") and cmd in ("run", "resume"):
             fakecommon.write_text(
                 sys.stderr, f"fake review-run: env {json.dumps(env_snapshot())}\n"
             )
-        target_id = None
-        if cmd in ("resume", "show", "cancel"):
-            with run.state() as st:
-                target_id = World(scenario, st).resolve(args.positional[0])["run_id"]
-            facts["run"] = target_id
         fault = run.matching_fault(command=cmd, **facts)
         if fault is not None and (code := apply_fault(run, fault)) is not None:
             return code
@@ -980,17 +1134,18 @@ def run_main(argv: list[str]) -> int:
                 text, code = cmd_list(world, args), 0
             elif cmd == "show":
                 assert target is not None
-                text, code = cmd_show(world, args, target)
+                text, code = cmd_show(world, args, target, fault)
             else:
                 assert target is not None
-                text, code = cmd_cancel(world, args, target), 0
+                text, code = cmd_cancel(world, args, target, fault), 0
         if code == BLOCKS:
+            _SIGNALED["blocked"] = text  # from here a signal records the cancellation first
             run.hang()
         fakecommon.write_text(sys.stdout, text)
         return code
     except Fail as err:
         if run.seq == 0:
-            run.record(stdin=stdin_text, command=None if args is None else args.command, **facts)
+            run.record(command=None if args is None else args.command, **facts)
         return report(err, json_mode)
 
 

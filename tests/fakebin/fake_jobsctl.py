@@ -7,9 +7,12 @@ it never runs a job, starts a pass, writes a crontab or touches anything outside
 
 Modeled: ``--version``, ``add`` (unique keys, labels, the ``--`` argv, warnings), ``show`` (by id
 prefix or ``--unique-key``), ``cancel <id>``, ``resolve``, ``capacity``, the global flags, the
-argument grammar, the error envelope, exit codes and signal behavior (``128 + N``, no output).
+argument grammar (argparse's: option values that look like options are refused, messages never
+quote the input), the error envelope, exit codes, ``rank`` and ``blocked_by``, and signal behavior
+(SIGINT: the ``interrupted`` error, exit 130; SIGTERM and SIGHUP: death by the signal).
 Every other command (``list``, ``wait``, ``hold``, ``release``, ``retry``, ``label``, ``queues``,
-``cancel`` with selectors, ``add --wait``, ...) accepts its real flags and exits 99 with a line
+``cancel`` with selectors, ``cancel --force`` of a running job (after its human gate), ``add
+--wait``, ...) accepts its real flags and exits 99 with a line
 on stderr (a test bug, never a jobsctl exit code). Not modeled inside the modeled commands: the
 secret refusals of ``add`` (no masking set exists in the fake), hooks and ``strict_queues``. A
 harness error (a bad scenario, a bug in the fake) prints ``fake jobsctl: harness error: ...`` and
@@ -22,6 +25,7 @@ import json
 import os
 import posixpath
 import re
+import signal
 import sys
 import time
 from datetime import datetime, timedelta
@@ -335,13 +339,8 @@ def attempts_for(job: dict[str, Any]) -> list[dict[str, Any]]:
 def job_detail(job: dict[str, Any], scenario: dict[str, Any], *, output: bool) -> dict[str, Any]:
     detail = dict(job)
     detail["attempts"] = job.get("attempts") or attempts_for(job)
-    if not output or job["attempt"] == 0:
-        detail["output"] = None
-    else:
-        detail["output"] = scenario.get("outputs", {}).get(job["id"]) or {
-            "tail": "", "bytes_seen": 0, "truncated": False,
-            "updated_at": job["status_changed_at"],
-        }  # fmt: skip
+    # the output is what the scenario says the job printed; without it there is none (null)
+    detail["output"] = scenario.get("outputs", {}).get(job["id"]) if output else None
     return detail
 
 
@@ -416,60 +415,127 @@ class Args:
         self.help = False
 
 
+ENV_NAME_MESSAGE = "use [A-Za-z_][A-Za-z0-9_]{0,127}"
+JOB_ID_MESSAGE = (
+    "invalid job id: a job id is jb- plus 8 characters of a-z2-7, or a prefix of at least 4 "
+    "characters"
+)
+DECLARED_OPTIONS = frozenset(
+    {"-h", "--help", "--version", "--triggered", *GLOBAL_FLAGS, *GLOBAL_VALUES,
+     *(o for group in (COMMAND_FLAGS, COMMAND_VALUES) for names in group.values() for o in names)}
+)  # fmt: skip
+MAX_POSITIONS = 8
+# the positionals each command requires, as argparse names them in its message
+REQUIRED_POSITIONALS: dict[str, tuple[str, ...]] = {
+    "wait": ("id",), "move": ("id",), "pin": ("id",), "unpin": ("id",), "hold": ("id",),
+    "release": ("id",), "resolve": ("id",), "retry": ("id",), "priority": ("id", "value"),
+    "label": ("id", "labels"), "cron": ("<install|uninstall>",),
+}  # fmt: skip
+ID_POSITIONALS = ("show", "cancel", "wait", "move", "pin", "unpin", "hold", "release", "resolve",
+                  "retry", "priority")  # fmt: skip
+
+
+def command_of(head: list[str]) -> str | None:
+    """cli.py ``_command_of``: the first non-flag token, skipping the value of ``--config``."""
+    skip = False
+    for token in head:
+        if skip:
+            skip = False
+        elif token == "--config":
+            skip = True
+        elif not token.startswith("-"):
+            return token
+    return None
+
+
+def unrecognized(token: str, tokens: list[str]) -> Fail:
+    """cli_surface.py ``Parser._unrecognized``: an option some command declares is named, any
+    other text is given by its position(s), never quoted."""
+    name = token.partition("=")[0]
+    if name in DECLARED_OPTIONS:
+        return usage("unrecognized argument: " + name)
+    found = [str(i) for i, t in enumerate(tokens, 1) if t == token]
+    if len(found) > MAX_POSITIONS:
+        where = f"{', '.join(found[:MAX_POSITIONS])}, or later ({len(found)} occurrences in total)"
+    else:
+        where = ", ".join(found[:-1]) + " or " + found[-1] if len(found) > 1 else found[0]
+    return usage(f"unrecognized argument at position {where}")
+
+
 def parse(argv: list[str]) -> Args:
     """argparse's surface: exact option names, no abbreviations, values as ``--opt v`` or
-    ``--opt=v``. ``add`` takes its job argv after ``--``. No message quotes the input."""
+    ``--opt=v``, a value that looks like an option refused (``fakecommon.option_like``), a bare
+    ``--`` ending the options of any command. ``add`` takes its job argv after ``--``. Values
+    are checked as they are consumed and no message quotes the input."""
     args = Args()
     words = list(argv)
     if "--" in words:
         cut = words.index("--")
-        head = words[:cut]
-        first = next((w for w in head if not w.startswith("-")), None)
-        if first == "add":
+        if command_of(words[:cut]) == "add":
             args.argv = words[cut + 1 :]
-            words = head
+            words = words[:cut]
+    tokens = list(words)
+    extras: list[str] = []
+    only_positionals = False
     i = 0
     while i < len(words):
         tok = words[i]
         i += 1
-        if tok in ("--help", "-h"):
+        if not only_positionals and tok == "--":
+            only_positionals = True
+            continue
+        if not only_positionals and tok in ("--help", "-h"):
             args.help = True
             return args
-        if tok.startswith("--") and len(tok) > 2:
+        if not only_positionals and fakecommon.option_like(tok):
             name, eq, inline = tok.partition("=")
             flags = GLOBAL_FLAGS + COMMAND_FLAGS.get(args.command or "", ())
             values = GLOBAL_VALUES + COMMAND_VALUES.get(args.command or "", ())
             if name == "--version" and args.command is None and not eq:
                 args.version = True
                 return args
-            if name in flags:
+            if not name.startswith("--"):
+                extras.append(tok)
+            elif name in flags:
                 if eq:
                     raise usage(f"argument {name}: takes no value")
                 args.flags.add(name)
             elif name in values:
                 if eq:
                     value = inline
-                elif i < len(words) and not (words[i].startswith("--") and len(words[i]) > 2):
+                elif i < len(words) and not fakecommon.option_like(words[i]):
                     value = words[i]
                     i += 1
                 else:
                     raise usage(f"argument {name}: expected one argument")
+                check_value(args.command, name, value)
                 args.values[name] = value
                 if name in REPEATABLE:
                     args.multi.setdefault(name, []).append(value)
             else:
-                raise usage(f"unrecognized argument: {name}")
-        elif tok.startswith("-") and len(tok) > 1:
-            raise usage(f"unrecognized argument at position {i}")
+                extras.append(tok)
         elif args.command is None:
             if tok not in COMMANDS:
                 raise usage("unknown command: choose from " + ", ".join(COMMANDS))
             args.command = tok
         else:
+            if args.command in ID_POSITIONALS and not args.positional:
+                check_job_id(tok, "id")
+            elif args.command == "priority" and len(args.positional) == 1:
+                number(tok, -1000, 1000, "N", "priority")
             args.positional.append(tok)
     if args.command is None:
+        if extras:
+            raise unrecognized(extras[0], tokens)
         raise usage("a command is required (see --help)")
     args.json = "--json" in args.flags
+    low, high = positional_limits(args.command)
+    missing = REQUIRED_POSITIONALS.get(args.command, ())[len(args.positional) :]
+    if len(args.positional) < low and missing:
+        raise usage("the following arguments are required: " + ", ".join(missing))
+    extras.extend(args.positional[high:])
+    if extras:
+        raise unrecognized(extras[0], tokens)
     if "--verbose" in args.flags and "--quiet" in args.flags:
         raise usage("--verbose and --quiet cannot be combined")
     check_command(args)
@@ -477,11 +543,12 @@ def parse(argv: list[str]) -> Args:
 
 
 def positional_limits(command: str) -> tuple[int, int]:
-    one = ("show", "cancel", "resolve", "hold", "release", "retry", "pin", "unpin", "wait")
     if command in ("show", "cancel"):
         return 0, 1
-    if command in one or command in ("priority", "move"):
-        return 1, 2 if command == "priority" else 1
+    if command == "priority":
+        return 2, 2
+    if command in ID_POSITIONALS:
+        return 1, 1
     if command == "label":
         return 3, 99
     if command == "cron":
@@ -489,29 +556,107 @@ def positional_limits(command: str) -> tuple[int, int]:
     return 0, 0
 
 
+def check_job_id(text: str, name: str) -> None:
+    body = text[3:] if text.startswith("jb-") else text
+    if not _JOB_BODY.fullmatch(body):
+        raise usage(f"argument {name}: {JOB_ID_MESSAGE}")
+
+
+def check_value(command: str | None, name: str, value: str) -> None:
+    """The ``type=`` callables of cli_values.py (their messages, as ``argument <name>: ...``)."""
+    if name == "--actor":
+        if not _ACTOR.fullmatch(value):
+            raise usage(
+                f"argument {name}: actor must look like human:<name> or auto:<name> "
+                "(name: 1 to 64 of A-Za-z0-9._@-)"
+            )
+        if value == "auto:jobsctl":
+            raise usage(
+                f"argument {name}: the actor auto:jobsctl is reserved for jobsctl's own transitions"
+            )
+    elif name == "--decision-id":
+        if not _DECISION_ID.fullmatch(value):
+            raise usage(
+                f"argument {name}: invalid decision id: 1 to 128 characters from [A-Za-z0-9._:@/-]"
+            )
+    elif name == "--queue":
+        if not _QUEUE.fullmatch(value):
+            raise usage(f"argument {name}: invalid queue name: use [a-z0-9][a-z0-9_-]{{0,63}}")
+    elif name == "--unique-key":
+        if not _UNIQUE_KEY.fullmatch(value):
+            raise usage(
+                f"argument {name}: invalid unique key: 1 to 256 characters from "
+                "[A-Za-z0-9._:/#@+=,-]"
+            )
+    elif name == "--status":
+        if value not in STATUSES:
+            choices = ", ".join(repr(x) for x in STATUSES)
+            raise usage(f"argument {name}: invalid choice (choose from {choices})")
+    elif name == "--as":
+        if value not in ("done", "failed", "canceled"):
+            raise usage(
+                f"argument {name}: invalid choice (choose from 'done', 'failed', 'canceled')"
+            )
+    elif name == "--attempt" or name == "--limit" or name == "--max-starts":
+        number(value, 1, None, name, "number")
+    elif name == "--after-seq":
+        number(value, 0, None, name, "number")
+    elif name == "--priority":
+        number(value, -1000, 1000, name, "priority")
+    elif name == "--max-retries":
+        number(value, 0, 100, name, "max retries")
+    elif name == "--cwd":
+        if "\x00" in value:
+            raise usage(f"argument {name}: --cwd contains a NUL byte")
+        if "\n" in value:
+            raise usage(f"argument {name}: --cwd contains a newline")
+        if not value.startswith("/"):
+            raise usage(f"argument {name}: --cwd must be an absolute path")
+    elif name == "--env":
+        check_env_assign(value)
+    elif name == "--pass-env":
+        check_env_name(value, name)
+    elif name == "--label":
+        if command in ("add", "list", "cancel"):
+            parse_label(value, name)
+    elif name in ("--kill-grace", "--interval", "--older-than"):
+        duration(value, name)
+    elif name == "--timeout":
+        if not (command in ("add", "retry") and value == "none"):
+            duration(value, name)
+    elif name == "--wait-timeout":
+        if not (command == "cancel" and value == "0"):
+            duration(value, name)
+    elif name in ("--before", "--after", "--focus"):
+        check_job_id(value, name)
+
+
+def check_env_name(text: str, name: str) -> None:
+    if name == "--pass-env" and "=" in text:
+        raise usage(
+            f"argument {name}: invalid variable name: --pass-env takes a name, not NAME=value"
+        )
+    if not _ENV_NAME.fullmatch(text):
+        raise usage(f"argument {name}: invalid variable name: {ENV_NAME_MESSAGE}")
+    if text.startswith("JOBSCTL_"):
+        raise usage(f"argument {name}: invalid variable name: JOBSCTL_ is reserved")
+
+
+def check_env_assign(text: str) -> None:
+    name, sep, value = text.partition("=")
+    if not sep:
+        raise usage("argument --env: invalid --env entry: expected NAME=value")
+    check_env_name(name, "--env")
+    if "\x00" in value:
+        raise usage("argument --env: an --env value contains a NUL byte")
+    if len(value.encode("utf-8", "surrogateescape")) > 128 * 1024:
+        raise usage("argument --env: an --env value is over 128 KiB")
+
+
 def check_command(args: Args) -> None:
-    low, high = positional_limits(args.command or "")
-    if not low <= len(args.positional) <= high:
-        raise usage("invalid command line")
     if args.command == "add":
         check_add_values(args)
-    for name in ("--actor",):
-        if name in args.values and not _ACTOR.fullmatch(args.values[name]):
-            raise usage(f"argument {name}: invalid actor")
-        if name in args.values and args.values[name].startswith("auto:jobsctl"):
-            raise usage("the actor auto:jobsctl is reserved")
-    for item in args.multi.get("--decision-id", ()):
-        if not _DECISION_ID.fullmatch(item):
-            raise usage("argument --decision-id: invalid decision id")
     v = args.values
-    if "--queue" in v and not _QUEUE.fullmatch(v["--queue"]):
-        raise usage("argument --queue: invalid queue name: use [a-z0-9][a-z0-9_-]{0,63}")
-    if "--unique-key" in v and not _UNIQUE_KEY.fullmatch(v["--unique-key"]):
-        raise usage("argument --unique-key: invalid unique key")
-    if "--as" in v and v["--as"] not in ("done", "failed", "canceled"):
-        raise usage("argument --as: invalid choice (choose from done, failed, canceled)")
-    if "--attempt" in v:
-        number(v["--attempt"], 1, None, "--attempt")
     if args.command == "show" and (len(args.positional) == 1) == ("--unique-key" in v):
         raise usage("show needs exactly one of <id> and --unique-key")
     if args.command == "cancel":
@@ -524,26 +669,30 @@ def check_command(args: Args) -> None:
             raise usage("--all needs a selector")
         if "--force" in args.flags and selectors and selectors != ["--unique-key"]:
             raise usage("--force cannot be combined with selectors other than --unique-key")
-        if "--wait-timeout" in v:
-            if "--force" not in args.flags:
-                raise usage("--wait-timeout needs --force")
-            if v["--wait-timeout"] != "0":
-                duration(v["--wait-timeout"], "--wait-timeout")
+        if "--wait-timeout" in v and "--force" not in args.flags:
+            raise usage("--wait-timeout needs --force")
 
 
-def number(text: str, low: int, high: int | None, name: str) -> int:
-    if not _INT.fullmatch(text) or len(text.lstrip("-").lstrip("0")) > 18:
-        raise usage(f"argument {name}: not an integer")
-    value = int(text)
-    if value < low or (high is not None and value > high):
-        raise usage(f"argument {name}: out of range")
+def number(text: str, low: int, high: int | None, name: str, what: str = "number") -> int:
+    if not _INT.fullmatch(text):
+        raise usage(f"argument {name}: invalid {what}: not an integer")
+    digits = text.lstrip("-").lstrip("0")
+    value = None if len(digits) > 18 else int(text)
+    if value is None or value < low or (high is not None and value > high):
+        bound = f"at least {low}" if high is None else f"{low} to {high}"
+        raise usage(f"argument {name}: invalid {what}: must be {bound}")
     return value
 
 
 def duration(text: str, name: str) -> int:
     m = _DURATION.fullmatch(text)
-    if not m or len(m.group(1)) > 12 or int(m.group(1)) * _UNIT[m.group(2)] > 100 * 365 * 86400:
-        raise usage(f"argument {name}: invalid duration")
+    if not m:
+        raise usage(
+            f"argument {name}: invalid duration: a duration is <integer><unit> with unit s, m, h "
+            "or d, the integer at least 1 without leading zeros (e.g. 30s, 10m)"
+        )
+    if len(m.group(1)) > 12 or int(m.group(1)) * _UNIT[m.group(2)] > 100 * 365 * 86400:
+        raise usage(f"argument {name}: invalid duration: a duration is at most 100 years")
     return int(m.group(1)) * _UNIT[m.group(2)]
 
 
@@ -552,39 +701,15 @@ def parse_label(text: str, name: str = "--label") -> tuple[str, str]:
     if not sep:
         raise usage(f"argument {name}: invalid label: expected key=value")
     if not _LABEL_KEY.fullmatch(key):
-        raise usage(f"argument {name}: invalid label key")
+        raise usage(f"argument {name}: invalid label key: use [a-z0-9][a-z0-9_.-]{{0,63}}")
     if not _LABEL_VALUE.fullmatch(value):
-        raise usage(f"argument {name}: invalid label value")
+        raise usage(
+            f"argument {name}: invalid label value: 0 to 256 characters from [A-Za-z0-9._:/#@+=,-]"
+        )
     return key, value
 
 
 def check_add_values(args: Args) -> None:
-    v = args.values
-    if "--priority" in v:
-        number(v["--priority"], -1000, 1000, "--priority")
-    if "--max-retries" in v:
-        number(v["--max-retries"], 0, 100, "--max-retries")
-    if "--cwd" in v and (
-        "\x00" in v["--cwd"] or "\n" in v["--cwd"] or not v["--cwd"].startswith("/")
-    ):
-        raise usage("argument --cwd: must be an absolute path")
-    for name in ("--kill-grace", "--wait-timeout"):
-        if name in v:
-            duration(v[name], name)
-    if "--timeout" in v and v["--timeout"] != "none":
-        duration(v["--timeout"], "--timeout")
-    for item in args.multi.get("--pass-env", ()):
-        if "=" in item or not _ENV_NAME.fullmatch(item):
-            raise usage("argument --pass-env: invalid variable name")
-    for item in args.multi.get("--env", ()):
-        name, sep, value = item.partition("=")
-        if not sep or not _ENV_NAME.fullmatch(name) or "\x00" in value:
-            raise usage("argument --env: invalid --env entry: expected NAME=value")
-        if len(value.encode("utf-8", "surrogateescape")) > 128 * 1024:
-            raise usage("argument --env: an --env value is over 128 KiB")
-    labels = {parse_label(x) for x in args.multi.get("--label", ())}
-    if len(labels) > MAX_LABELS:
-        raise usage(f"a job has at most {MAX_LABELS} labels", limit=MAX_LABELS)
     argv = args.argv
     if not argv:
         raise usage("add needs a command: put its argv after --")
@@ -594,20 +719,22 @@ def check_add_values(args: Args) -> None:
         raise usage("an argv element contains a NUL byte")
     if sum(len(a.encode("utf-8", "surrogateescape")) for a in argv) > MAX_ARGV_BYTES:
         raise usage("argv is larger than 1 MiB in total")
-    if (
-        len(args.multi.get("--env", ())) > MAX_ENTRIES
-        or len(args.multi.get("--pass-env", ())) > MAX_ENTRIES
-    ):
-        raise usage("more than 256 --env or --pass-env entries")
+    if len(args.multi.get("--env", ())) > MAX_ENTRIES:
+        raise usage("more than 256 --env entries")
+    if len(args.multi.get("--pass-env", ())) > MAX_ENTRIES:
+        raise usage("more than 256 --pass-env entries")
+    labels = {parse_label(x) for x in args.multi.get("--label", ())}
+    if len(labels) > MAX_LABELS:
+        raise usage(f"a job has at most {MAX_LABELS} labels", limit=MAX_LABELS)
+    if "--dry-run" in args.flags and "--wait" in args.flags:
+        raise usage("--dry-run cannot be combined with --wait")
+    if "--wait-timeout" in args.values and "--wait" not in args.flags:
+        raise usage("--wait-timeout needs --wait")
     names = [x.partition("=")[0] for x in args.multi.get("--env", ())]
     if len(set(names)) != len(names):
         raise usage("an --env name is given more than once")
     if set(names) & set(args.multi.get("--pass-env", ())):
         raise usage("a name is given with both --env and --pass-env")
-    if "--dry-run" in args.flags and "--wait" in args.flags:
-        raise usage("--dry-run cannot be combined with --wait")
-    if "--wait-timeout" in v and "--wait" not in args.flags:
-        raise usage("--wait-timeout needs --wait")
 
 
 # --- the world: jobs, queues, capacity ---------------------------------------------------
@@ -633,20 +760,58 @@ class World:
             for jid, j in list(found.items()):
                 if key in (jid, j.get("unique_key")):
                     found[jid] = {**j, **patch}
-        return found
+        return self.decorate(found)
+
+    def position(self, job_id: str) -> int:
+        """Where the job sits in its queue (lower is earlier); seeds all sit at 0."""
+        return int(self.state.get("positions", {}).get(job_id, 0))
+
+    def env_file_state(self) -> str:
+        """``none`` (no env_file configured), ``available`` or ``unavailable``."""
+        default = "available" if self.scenario.get("env_defined") else "none"
+        return str(self.scenario.get("env_file", default))
+
+    def decorate(self, found: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """``rank`` and ``blocked_by`` of every queued job, as order.py computes them: the rank is
+        the place among the queue's queued jobs by pinned first, priority (highest first),
+        position, id; ``blocked_by`` is the first of ``not_before``, ``env_file_unavailable``,
+        ``queue_paused``, ``global_paused`` that applies."""
+        queued = [j for j in found.values() if j["status"] == "queued"]
+
+        def order(j: dict[str, Any]) -> tuple[int, int, int, str]:
+            return (-int(bool(j["pinned"])), -int(j["priority"]), self.position(j["id"]), j["id"])
+
+        out: dict[str, dict[str, Any]] = {}
+        for jid, j in found.items():
+            if j["status"] != "queued":
+                out[jid] = j
+                continue
+            mine = [o for o in queued if o["queue"] == j["queue"]]
+            rank = 1 + sum(1 for o in mine if order(o) < order(j))
+            out[jid] = {**j, "rank": rank, "blocked_by": self.blocked_by(j)}
+        return out
+
+    def blocked_by(self, job: dict[str, Any]) -> str | None:
+        if job.get("not_before") and parse_ts(job["not_before"]) > self.now:
+            return "not_before"
+        if job.get("pass_env") and self.env_file_state() == "unavailable":
+            return "env_file_unavailable"
+        if self.queue_cap(job["queue"]) == 0:
+            return "queue_paused"
+        if self.scenario.get("global_cap") == 0:
+            return "global_paused"
+        return None
 
     def resolve(self, text: str) -> dict[str, Any]:
         body = text[3:] if text.startswith("jb-") else text
         if not _JOB_BODY.fullmatch(body):
-            raise usage(
-                "invalid job id: a job id is jb- plus 8 characters of a-z2-7, or a prefix of 4+"
-            )
+            raise usage(JOB_ID_MESSAGE)
         jobs = self.jobs()
         matches = sorted(j for j in jobs if j[3:].startswith(body))
         if not matches:
-            raise Fail("not_found", f"no job matches jb-{body}")
+            raise Fail("not_found", f"no job matches 'jb-{body}'")
         if len(matches) > 1:
-            raise Fail("ambiguous", f"jb-{body} matches several jobs", candidates=matches)
+            raise Fail("ambiguous", f"'jb-{body}' matches {len(matches)} jobs", candidates=matches)
         return jobs[matches[0]]
 
     def by_unique_key(self, key: str) -> dict[str, Any]:
@@ -748,6 +913,18 @@ def actor_of(args: Args) -> str:
     return args.values.get("--actor") or ("human:user" if stdin_is_tty() else "auto:unknown")
 
 
+def caller_cwd() -> str:
+    """add.py ``caller_cwd``: ``$PWD`` when it names the current directory (as a shell sets it),
+    else the resolved path."""
+    pwd = os.environ.get("PWD")
+    try:
+        if pwd and os.path.isabs(pwd) and os.path.samefile(pwd, "."):
+            return pwd
+    except OSError:
+        pass  # a stale or unreadable $PWD: fall back to the resolved directory
+    return os.getcwd()
+
+
 def cmd_add(world: World, args: Args) -> tuple[str, str]:
     v = args.values
     queue = v.get("--queue", "default")
@@ -771,14 +948,19 @@ def cmd_add(world: World, args: Args) -> tuple[str, str]:
         return render_add(args, False, False, dry, warnings, public(held))
     cwd = v.get("--cwd")
     if cwd is None:
-        pwd = os.environ.get("PWD")
-        cwd = pwd if pwd and os.path.isabs(pwd) else os.getcwd()
+        cwd = caller_cwd()
     cwd = "/" + posixpath.normpath(cwd).lstrip("/")
-    defined = set(world.scenario.get("env_defined", ()))
+    env_file = world.env_file_state()
+    defined = set(world.scenario.get("env_defined", ())) if env_file == "available" else set()
+    why = {
+        "unavailable": "env_file is unavailable",
+        "none": "no env_file is configured",
+        "available": "it is not defined in env_file",
+    }[env_file]
     for name in dict.fromkeys(args.multi.get("--pass-env", ())):
         if name not in defined:
             warnings.append({"code": "pass_env_undefined",
-                             "message": f"--pass-env {name}: no env_file is configured",
+                             "message": f"--pass-env {name}: {why}",
                              "variable": name})  # fmt: skip
     if dry:
         return render_add(args, False, False, True, warnings, None)
@@ -790,12 +972,15 @@ def cmd_add(world: World, args: Args) -> tuple[str, str]:
         overrides["max_retries"] = int(v["--max-retries"])
     if "--kill-grace" in v:
         overrides["kill_grace"] = duration(v["--kill-grace"], "")
-    queued_here = sum(
-        1 for j in world.jobs().values() if j["queue"] == queue and j["status"] == "queued"
-    )
     created_at = world.clock()
+    job_id = world.next_id()
+    positions = world.state.setdefault("positions", {})
+    if "--top" in args.flags:
+        positions[job_id] = min([0, *positions.values()]) - 1
+    else:
+        positions[job_id] = max([0, *positions.values()]) + 1
     job = build_job(
-        world.next_id(),
+        job_id,
         queue=queue,
         argv=args.argv,
         cwd=cwd,
@@ -807,12 +992,11 @@ def cmd_add(world: World, args: Args) -> tuple[str, str]:
         created_at=created_at,
         actor=actor_of(args),
         overrides=overrides,
-        rank=queued_here + 1,
         pinned="--pin" in args.flags,
         decision_ids=list(args.multi.get("--decision-id", ())),
     )
     world.state.setdefault("created", []).append(job)
-    return render_add(args, True, queue_created, False, warnings, public(job))
+    return render_add(args, True, queue_created, False, warnings, public(world.jobs()[job_id]))
 
 
 def render_add(
@@ -836,7 +1020,7 @@ def cmd_show(world: World, args: Args, target: dict[str, Any]) -> str:
     if "--attempt" in args.values:
         n = int(args.values["--attempt"])
         if n > target["attempt"]:
-            raise Fail("not_found", f"the job has no attempt {n}")
+            raise Fail("not_found", f"job {target['id']} has no attempt {n}")
     detail = job_detail(target, world.scenario, output="--no-output" not in args.flags)
     if args.json:
         return dumps(detail)
@@ -847,8 +1031,9 @@ def cmd_show(world: World, args: Args, target: dict[str, Any]) -> str:
 
 
 def human_only(args: Args) -> bool:
+    """actors.py ``require_human``: a TTY on stdin, or ``--actor human:<name>`` (either one)."""
     actor = args.values.get("--actor")
-    return actor.startswith("human:") if actor else stdin_is_tty()
+    return stdin_is_tty() or (actor is not None and actor.startswith("human:"))
 
 
 def end_job(
@@ -870,43 +1055,60 @@ def end_job(
     }
 
 
+class NotModeled(Exception):
+    """A behavior the fake does not model: exit 99 with a clear line on stderr, never a jobsctl
+    outcome."""
+
+
+def human_only_error(flag: str) -> Fail:
+    return Fail(
+        "needs_human",
+        f"{flag} needs a human: run it from a terminal or pass --actor human:<user>",
+    )
+
+
 def cmd_cancel(world: World, args: Args, target: dict[str, Any]) -> tuple[str, int]:
     dry = "--dry-run" in args.flags
-    force = "--force" in args.flags
     status = target["status"]
     changed = False
     job = target
     if status == "running":
-        if not force:
-            raise Fail("refused", "the job is running; cancel --force ends it", reason="live",
-                       details={"job_id": target["id"]})  # fmt: skip
+        if "--force" not in args.flags:
+            raise Fail("refused", f"{target['id']} is running; cancel --force stops it",
+                       reason="live")  # fmt: skip
         if not human_only(args):
-            raise Fail("needs_human", "cancel --force needs a human: use --actor human:<user>")
-        actor = args.values.get("--actor") or "human:user"
-        job = end_job(world, target, "canceled", "forced", force_requested_by=actor,
-                      exit={"kind": "unknown", "code": None, "signal": None, "core": False},
-                      leftovers=None)  # fmt: skip
-        changed = True
-    elif status in ("queued", "held", "starting"):
+            raise human_only_error("cancel --force")
+        raise NotModeled("cancel --force of a running job (the shim, the kill and the wait)")
+    if status in ("queued", "held", "starting"):
         keep = {} if target.get("exit") else {"exit": None}
         job = end_job(world, target, "canceled", "canceled", **keep)
         changed = True
-    if changed and not dry:
-        world.store(job)
+        if not dry:
+            world.store(job)
     doc = {"changed": changed, "dry_run": dry, "jobs": [public(job)], "refused": []}
     if args.json:
         return dumps(doc), 0
-    return f"{job['id']}: {job['status']}\n", 0
+    return human_change(args, job, changed, "canceled"), 0
 
 
-def read_note(args: Args, run: fakecommon.FakeRun) -> tuple[str | None, str | None]:
-    """The ``--note-file`` text and, for ``-``, the stdin it came from."""
+def human_change(args: Args, job: dict[str, Any], changed: bool, verb: str) -> str:
+    """The human line of cancel, resolve and the other change commands (``--quiet``: none)."""
+    if "--quiet" in args.flags:
+        return ""
+    prefix = "would " if "--dry-run" in args.flags else ""
+    state = verb if changed else "already " + job["status"]
+    return f"{prefix}{job['id']}: {state}\n"
+
+
+def read_note(args: Args, run: fakecommon.FakeRun) -> str | None:
+    """The ``--note-file`` text (stdin for ``-``, which the call record keeps even when the note
+    is refused). At most 4096 bytes of UTF-8."""
     path = args.values.get("--note-file")
     if path is None:
-        return None, None
+        return None
     try:
         if path == "-":
-            data = sys.stdin.buffer.read(MAX_NOTE_BYTES + 1)
+            data = run.read_stdin(MAX_NOTE_BYTES + 1)
         else:
             if not os.path.isfile(path):
                 raise OSError
@@ -917,7 +1119,7 @@ def read_note(args: Args, run: fakecommon.FakeRun) -> tuple[str | None, str | No
         raise usage("the note cannot be read as UTF-8 text") from None
     if len(data) > MAX_NOTE_BYTES:
         raise usage("the note is over 4096 bytes")
-    return text, (text if path == "-" else None)
+    return text
 
 
 def cmd_resolve(
@@ -928,27 +1130,33 @@ def cmd_resolve(
     if target["status"] == as_ and target["reason"] == "resolved":
         job, changed = target, False
     elif target["status"] != "held":
-        raise Fail("refused", f"the job is {target['status']}, not held", reason="not_held",
-                   details={"job_id": target["id"], "status": target["status"]})  # fmt: skip
+        raise Fail("refused", f"{target['id']} is {target['status']}, not held",
+                   reason="not_held", details={"status": target["status"]})  # fmt: skip
     else:
         job = end_job(world, target, as_, "resolved", resolved_by=actor_of(args), note=note)
-        if as_ != "done" and job.get("exit") and job["exit"]["code"] == 13:
-            pass
         changed = True
         if not dry:
             world.store(job)
     doc = {"changed": changed, "dry_run": dry, "job": public(job)}
-    return (dumps(doc) if args.json else f"{job['id']}: {job['status']}\n"), 0
+    return (dumps(doc) if args.json else human_change(args, job, changed, "resolved")), 0
 
 
 def cmd_capacity(world: World, args: Args) -> str:
     doc = capacity_doc(world, args.values.get("--queue"))
     if args.json:
         return dumps(doc)
-    return "".join(
-        f"{r['queue']}: running {r['running']} queued {r['queued']} free {r['free']}\n"
+    if "--quiet" in args.flags:
+        return ""
+    lines = [
+        f"{r['queue']}: cap={r['cap']} running={r['running']} queued={r['queued']} "
+        f"free={r['free']} effective_free={r['effective_free']}\n"
         for r in doc["queues"]
+    ]
+    g = doc["global"]
+    lines.append(
+        f"global: cap={g['cap']} running={g['running']} queued={g['queued']} free={g['free']}\n"
     )
+    return "".join(lines)
 
 
 # --- driver ------------------------------------------------------------------------------
@@ -997,10 +1205,18 @@ def wants_json(argv: list[str]) -> bool:
     return "--json" in head
 
 
+SCENARIO_KEYS = frozenset({"version", "now", "jobs", "overlay", "outputs", "queues", "default_cap",
+                           "global_cap", "env_defined", "env_file", "faults", "max_hang_seconds",
+                           "record_env"})  # fmt: skip
+FAULT_KEYS = frozenset({"when", "sleep", "hang", "raw", "error"})
+
+
 def validate_scenario(scenario: dict[str, Any]) -> None:
     def number_(value: Any) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool)
 
+    if unknown_keys := set(scenario) - SCENARIO_KEYS:
+        raise ValueError(f"unknown scenario keys {sorted(unknown_keys)}")
     for j in scenario.get("jobs", []):
         if not isinstance(j, dict) or not _JOB_ID.fullmatch(str(j.get("id"))):
             raise ValueError("scenario jobs must be job objects with an id")
@@ -1014,12 +1230,16 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
             raise ValueError(f"scenario {key} must be an integer or null")
     if not isinstance(scenario.get("env_defined", []), list):
         raise ValueError("scenario env_defined must be a list of names")
+    if scenario.get("env_file", "none") not in ("none", "available", "unavailable"):
+        raise ValueError("scenario env_file must be none, available or unavailable")
     faults = scenario.get("faults", [])
     if not isinstance(faults, list):
         raise ValueError("scenario faults must be a list")
     for n, fault in enumerate(faults):
         if not isinstance(fault, dict) or not isinstance(fault.get("when", {}), dict):
             raise ValueError(f"scenario fault {n} must be an object with an object `when`")
+        if unknown := set(fault) - FAULT_KEYS:
+            raise ValueError(f"scenario fault {n}: unknown keys {sorted(unknown)}")
         when = fault.get("when", {})
         if unknown := set(when) - {"command", "job", "unique_key", "queue", "nth"}:
             raise ValueError(f"scenario fault {n}: unknown `when` keys {sorted(unknown)}")
@@ -1041,19 +1261,38 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
         raise ValueError("scenario max_hang_seconds must be a number")
 
 
+# What a signal does (cli.py): SIGINT is a KeyboardInterrupt, which prints the ``interrupted``
+# error and exits 130; SIGTERM and SIGHUP have no handler and end the process by their default
+# disposition (no output, the caller sees the signal, not an exit code).
+_SIGNALED: dict[str, Any] = {"json": False}
+
+
+def _on_signal(signum: int) -> None:
+    if signum == signal.SIGINT:
+        err = Fail("interrupted", "interrupted")
+        if _SIGNALED["json"]:
+            fakecommon.write_text(sys.stdout, dumps(err.envelope()))
+        else:
+            fakecommon.write_text(sys.stderr, err.human())
+        os._exit(err.exit_code)
+    fakecommon.die_by_default_disposition(signum)
+
+
 def run_main(argv: list[str]) -> int:
     state_dir, rest = argv[0], argv[1:]
     run = fakecommon.FakeRun(PROG, state_dir, rest)
+    fakecommon.set_signal_hook(_on_signal)
     scenario = run.scenario
     validate_scenario(scenario)
     json_mode = wants_json(rest)
+    _SIGNALED["json"] = json_mode
     args: Args | None = None
     facts: dict[str, Any] = {}
-    stdin_text: str | None = None
     note: str | None = None
     try:
         args = parse(rest)
         json_mode = args.json
+        _SIGNALED["json"] = json_mode
         if args.version:
             run.record(command="--version")
             fault = run.matching_fault(command="--version")
@@ -1076,9 +1315,9 @@ def run_main(argv: list[str]) -> int:
         if cmd == "show" and "--unique-key" in args.values:
             facts["unique_key"] = args.values["--unique-key"]
         if cmd == "resolve":
-            note, stdin_text = read_note(args, run)
+            note = read_note(args, run)
             extra["note"] = note
-        run.record(stdin=stdin_text, command=cmd, **facts, **extra)
+        run.record(command=cmd, **facts, **extra)
         if "--config" in args.values and not os.path.exists(args.values["--config"]):
             raise Fail(
                 "config_invalid", f"the config file does not exist: {args.values['--config']}"
@@ -1125,9 +1364,11 @@ def run_main(argv: list[str]) -> int:
         fakecommon.write_text(sys.stdout, text)
         fakecommon.write_text(sys.stderr, err)
         return code
+    except NotModeled as exc:
+        return not_modeled(str(exc))
     except Fail as err:
         if run.seq == 0:
-            run.record(stdin=stdin_text, command=None if args is None else args.command, **facts)
+            run.record(command=None if args is None else args.command, **facts)
         return report(err, json_mode)
 
 

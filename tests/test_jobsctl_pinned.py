@@ -127,7 +127,8 @@ def test_the_job_builder_has_the_goldens_key_structure() -> None:
 def test_the_attempt_builder_has_the_goldens_key_structure() -> None:
     real = golden("show")
     built = fj.job("jb-aaaaaa22", queue="q", status="held", hold_reason="escalated", attempt=2)
-    detail = fj._FAKE.job_detail(built, {}, output=True)
+    scenario = {"outputs": {"jb-aaaaaa22": real["output"]}}
+    detail = fj._FAKE.job_detail(built, scenario, output=True)
     assert set(detail) == set(real)
     assert len(detail["attempts"]) == len(real["attempts"])
     for got, want in zip(detail["attempts"], real["attempts"], strict=True):
@@ -218,6 +219,6 @@ def test_every_named_scenario_prints_schema_valid_documents(fake_tools: Toolbox,
 
 def test_a_scenario_that_breaks_the_contract_is_caught_by_the_schema(fake_tools: Toolbox) -> None:
     """The fidelity check can fail: a job with a bad status is rejected by the pinned schema."""
-    bad = fj.job("jb-aaaaaa22", status="queued", rank=None)
+    bad = fj.job("jb-aaaaaa22", status="queued", pinned="yes")
     fj.install(fake_tools, fj.world([bad]))
     assert problems(json.loads(jc("show", "jb-aaaaaa22", "--json").stdout), "jobsctl", "cli/show")

@@ -163,7 +163,8 @@ def test_the_prints_environment_scenario_exposes_the_environment(fake_tools: Too
 
 def test_blocked_launches_name_the_install_for_missing_tools(fake_tools: Toolbox) -> None:
     fr.install(fake_tools, fr.scenario("blocked_tool_missing"))
-    assert json.loads(launch().stdout)["error"]["details"]["tool"] == "agent-spawn"
+    error = json.loads(launch().stdout)["error"]
+    assert error["tool"] == "agent-spawn" and error["details"]["install"].startswith("uv tool ")
 
 
 def test_every_named_scenario_is_documented_in_the_module_table() -> None:

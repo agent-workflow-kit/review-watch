@@ -41,7 +41,9 @@ FAKEBIN = Path(__file__).resolve().parent / "fakebin"
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 # Never shadowed by a fake: a shim named like a shell, env or an interpreter would be run by the
 # shims themselves, the gateway or the exec guard's wrapper handling.
-_DENIED_NAMES = frozenset({"sh", "bash", "zsh", "dash", "env"})
+_DENIED_NAMES = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "busybox", "env"}
+)
 
 
 @dataclass(frozen=True)
