@@ -340,7 +340,10 @@ def test_a_retry_wait_round_that_never_ran_is_a_counted_first_launch(
     for rid in ids[2:]:
         assert lim.admit(e.book.get(rid)) == "daily_limit"
         assert reason(e, rid) == "retry_wait"  # the hold never overwrites the retry wait
-    assert attentions(e) == []  # no round shows daily_limit, so no attention names one
+    (event,) = attentions(e)  # the held retry_wait backlog still queues the day's attention
+    assert event.payload["details"]["waiting"] == 3
+    assert lim.admit(e.book.get(ids[2])) == "daily_limit"
+    assert len(attentions(e)) == 1  # once per local day
 
 
 def test_a_resumed_pre_run_escalation_is_neither_counted_nor_held(
@@ -379,6 +382,11 @@ def test_a_malformed_event_row_is_skipped(tmp_path: Path, fake_tools: Toolbox) -
     e.db.conn.execute(
         "INSERT INTO events (ts, item_id, round_id, kind, level, data)"
         " VALUES (?, ?, ?, 'round_state', 'info', 'not json')",
+        (format_utc(datetime.now(UTC)), item, a),
+    )
+    e.db.conn.execute(
+        "INSERT INTO events (ts, item_id, round_id, kind, level, data)"
+        " VALUES (?, ?, ?, 'round_state', 'info', '{\"from\": \"escalated\", \"to\": ')",
         (format_utc(datetime.now(UTC)), item, a),
     )
     mark_running(e, a)

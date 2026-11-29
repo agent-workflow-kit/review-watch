@@ -114,9 +114,11 @@ WHERE e.hook IS NULL AND e.kind = 'round_state' AND e.round_id IS NOT NULL
                         = 'running')
   AND NOT EXISTS (SELECT 1 FROM events x
                   WHERE x.round_id = e.round_id AND x.id < e.id AND x.hook IS NULL
-                    AND x.kind = 'round_state' AND json_valid(x.data)
-                    AND json_extract(x.data, '$.from') = 'escalated'
-                    AND json_extract(x.data, '$.to') = 'queued')
+                    AND x.kind = 'round_state'
+                    AND CASE WHEN json_valid(x.data) THEN json_extract(x.data, '$.from') END
+                        = 'escalated'
+                    AND CASE WHEN json_valid(x.data) THEN json_extract(x.data, '$.to') END
+                        = 'queued')
   AND NOT EXISTS (SELECT 1 FROM rounds r WHERE r.id = e.round_id AND r.limit_exempt = 1)
 """
 _EVER_RAN: Final = """
@@ -227,7 +229,9 @@ class DailyLimit:
         if not self._at_limit():
             return None
         with self.store.transaction():
-            self._show(row.id)
+            self._show(
+                row.id
+            )  # a ``retry_wait`` round keeps its reason but still queues the day's attention
             self._attend()
         return DAILY_LIMIT
 
@@ -274,10 +278,22 @@ class DailyLimit:
             ).fetchone()[0]
         )
 
+    def _retry_waiting(self) -> list[str]:
+        """Queued ``retry_wait`` rounds: never switched, but held when they never ran."""
+        return [
+            r[0]
+            for r in self.store.conn.execute(
+                "SELECT id FROM rounds WHERE state = 'queued' AND queue_reason = 'retry_wait'"
+                " ORDER BY created_at, id"
+            )
+        ]
+
     def _would_wait(self) -> int:
         """Queued rounds waiting on a slot or the limit that the limit would hold (the backlog
-        at the moment the day's attention first fires, before a ``settle`` has switched them)."""
-        return sum(1 for round_id in self._switchable() if self._counts(self.rounds.get(round_id)))
+        at the moment the day's attention first fires, before a ``settle`` has switched them).
+        A never-ran ``retry_wait`` round counts; a ``held`` round does not."""
+        ids = self._switchable() + self._retry_waiting()
+        return sum(1 for round_id in ids if self._counts(self.rounds.get(round_id)))
 
     def _switch(self, row: RoundRow, reason: str) -> bool:
         try:
@@ -301,13 +317,17 @@ class DailyLimit:
         marker = get_json(conn, ATTENTION_META)
         if isinstance(marker, dict) and marker.get("day") == today:
             return None
-        first = conn.execute(
-            "SELECT item_id FROM rounds WHERE state = 'queued' AND queue_reason = 'daily_limit'"
-            " ORDER BY created_at, id LIMIT 1"
-        ).fetchone()
+        candidates = conn.execute(
+            "SELECT id, item_id, queue_reason FROM rounds WHERE state = 'queued'"
+            " AND queue_reason IN ('daily_limit', 'retry_wait') ORDER BY created_at, id"
+        ).fetchall()
+        first = next(
+            (c for c in candidates if c[2] == DAILY_LIMIT or self._counts(self.rounds.get(c[0]))),
+            None,
+        )
         if first is None:
             return None
         details: dict[str, Any] = {"waiting": self._would_wait()}
-        event = enqueue_attention(self.store, Attention(DAILY_LIMIT, "item", first[0], details))
+        event = enqueue_attention(self.store, Attention(DAILY_LIMIT, "item", first[1], details))
         put_json(conn, ATTENTION_META, {"day": today}, self.store.now())
         return event
