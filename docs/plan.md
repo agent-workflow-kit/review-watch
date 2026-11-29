@@ -24,8 +24,10 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `errors`, `command`, `render` | 0 | exit codes and the error envelope, the handler contract (`Context`, `CommandResult`), the one place that prints (sanitized, EPIPE-safe, NO_COLOR) |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
 | `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
+| `snapshots` | 1 | snapshot selection, the per-host budget, the deadline and the snapshot calls (on `discover`) |
 | `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
-| `tiers` | 2 | deterministic tiers, fact binding and the hard rules (paths via `pathmatch`) |
+| `tiers` | 2 | deterministic tiers and the tier facts (paths via `pathmatch`) |
+| `hardrules` | 2 | the hard rules and their rule codes: pure facts in, failing codes out (builds on `tiers`; fact binding, which reads forgectl and feeds it, belongs to the run flow, #33, and the automatic post and approve flow to #34) |
 | `rounds` | 3 | the state machine, caps, the daily limit, retries, staleness |
 | `launch` | 3 | jobsctl submission, inline `review-run run --no-wait` starts, capacity |
 | `finalize` | 3 | reading review-run, the run-outcomes table, copying drafts, resolving held jobs, cancel |
