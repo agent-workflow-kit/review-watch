@@ -3,19 +3,19 @@
 verify: lint fmt-check typecheck test mdlint
 
 test:
-	uv run pytest
+	uv run --locked pytest
 
 lint:
-	uv run ruff check .
+	uv run --locked ruff check .
 
 fmt:
-	uv run ruff format .
+	uv run --locked ruff format .
 
 fmt-check:
-	uv run ruff format --check .
+	uv run --locked ruff format --check .
 
 typecheck:
-	uv run pyright
+	uv run --locked pyright
 
 mdlint:
-	uv run pymarkdown --config .pymarkdown.json scan -r --respect-gitignore .
+	uv run --locked pymarkdown --config .pymarkdown.json scan -r --respect-gitignore .

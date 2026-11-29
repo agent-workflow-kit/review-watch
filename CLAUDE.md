@@ -21,6 +21,7 @@ It must work fully standalone at a terminal: it never depends on the harness (`a
 - Interface first: write `docs/interface.md` and `schemas/` before implementation.
 - Semver. A breaking interface change is, before 1.0, a `feat` commit whose title names the break (never `!` before 1.0), and from 1.0 on a `!` commit; the title becomes the changelog line (details go in the PR body). Either way, update `awkit-docs/interface-registry.md`. Never hand-edit CHANGELOG.md or the version.
 - Run `make verify` before every commit; it must pass.
+- Tests marked `live` are skipped unless `REVIEW_WATCH_LIVE=1` is set, even when `-m live` or `PYTEST_ADDOPTS` selects them; CI never sets it.
 - All subprocess and HTTP calls go through `src/review_watch/gateway.py` so tests can substitute fakes.
 - Never run destructive git commands (reset, checkout of files, clean, restore, forced push). Never kill processes by name or pattern; only exact PIDs the tool started, or process groups it created for hooks.
 - Untrusted or agent-generated text travels only in files or on stdin, never in argv or env.

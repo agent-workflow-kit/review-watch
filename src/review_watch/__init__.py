@@ -1,3 +1,5 @@
 """review-watch: Run reviews on incoming review requests unattended, as drafts you accept."""
 
-__version__ = "0.0.0"
+from importlib.metadata import version
+
+__version__ = version("review-watch")
