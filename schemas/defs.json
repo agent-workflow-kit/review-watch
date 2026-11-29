@@ -336,7 +336,10 @@
         "too_large",
         "unknown_host",
         "live",
-        "lower_refused"
+        "lower_refused",
+        "lease_held",
+        "lease_lost",
+        "cas_lost"
       ]
     },
     "error_reason": {
@@ -367,6 +370,9 @@
         "unknown_host",
         "live",
         "lower_refused",
+        "lease_held",
+        "lease_lost",
+        "cas_lost",
         "approve_conflicts_event",
         "invalid_draft",
         "usage",
@@ -392,9 +398,16 @@
         "not_a_directory",
         "not_a_file",
         "newer_schema",
-        "inaccessible"
+        "inaccessible",
+        "lease_row_invalid",
+        "hardlinked",
+        "log_busy",
+        "log_io",
+        "log_disk_full",
+        "invalid_record",
+        "record_too_large"
       ],
-      "description": "Exit 20 refusal reasons plus the reasons of exit 2, 10, 12 and 13 (the store reasons are in the interface's Store error reasons table)."
+      "description": "Exit 20 refusal reasons plus the reasons of exit 2, 10, 12 and 13 (the store reasons are in the interface's Store error reasons table, the log and audit reasons in its Log and audit error reasons table)."
     },
     "failure_code": {
       "type": "string",
