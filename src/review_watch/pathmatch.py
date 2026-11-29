@@ -164,6 +164,7 @@ class Glob:
     segments: tuple[str, ...]
     fold: bool
     any_depth: bool
+    strict_double: bool = False  # allowlist: every `**` segment matches one or more segments
 
     def __post_init__(self) -> None:
         validate_glob(self.pattern)
@@ -184,8 +185,11 @@ class Glob:
         text = path.translate(_FOLD) if self.fold else path
         segs = self.segments
         n = len(segs)
+        strict = self.strict_double
 
         def close(states: set[int]) -> set[int]:
+            if strict:
+                return states  # no zero-segment `**`
             for i in range(n):  # states only move forward, one pass is a full closure
                 if i in states and segs[i] == _DOUBLE:
                     states.add(i + 1)
@@ -199,6 +203,8 @@ class Glob:
                     continue
                 if segs[i] == _DOUBLE:
                     nxt.add(i)
+                    if strict:
+                        nxt.add(i + 1)
                 elif _segment_match(segs[i], part):
                     nxt.add(i + 1)
             if not nxt:
@@ -208,7 +214,12 @@ class Glob:
 
 
 def compile_glob(
-    pattern: str, *, fold: bool, any_depth: bool = True, require_slash: bool = False
+    pattern: str,
+    *,
+    fold: bool,
+    any_depth: bool = True,
+    require_slash: bool = False,
+    strict_double: bool = False,
 ) -> Glob:
     """General compiler behind the three fixed constructors; callers use those instead.
 
@@ -216,7 +227,9 @@ def compile_glob(
 
     ``fold`` is ASCII case folding (vetoes and repo ids: True; ``auto_approve.paths``: False).
     ``any_depth`` is the rule that a pattern without ``/`` matches the last segment anywhere
-    (path globs: True; repo-id globs: False). ``require_slash`` is the allowlist rule.
+    (path globs: True; repo-id globs: False). ``require_slash`` is the allowlist rule, and
+    ``strict_double`` makes each ``**`` match at least one segment (allowlist: ``docs/**`` does
+    not cover a file named ``docs``, ``x/**/y`` does not cover ``x/y``).
     """
     if require_slash:
         validate_allowlist_glob(pattern)
@@ -226,7 +239,7 @@ def compile_glob(
     segments = tuple(text.split("/"))
     if any_depth and "/" not in pattern:
         segments = (_DOUBLE, *segments)
-    return Glob(pattern, segments, fold, any_depth)
+    return Glob(pattern, segments, fold, any_depth, strict_double)
 
 
 def compile_veto(pattern: str) -> Glob:
@@ -235,8 +248,11 @@ def compile_veto(pattern: str) -> Glob:
 
 
 def compile_allowlist(pattern: str) -> Glob:
-    """``auto_approve.paths``: exact (no folding), anchored, the entry must contain ``/``."""
-    return compile_glob(pattern, fold=False, any_depth=False, require_slash=True)
+    """``auto_approve.paths``: exact (no folding), anchored, the entry must contain ``/``, and
+    every ``**`` matches one or more segments."""
+    return compile_glob(
+        pattern, fold=False, any_depth=False, require_slash=True, strict_double=True
+    )
 
 
 def compile_repo_id(pattern: str) -> Glob:

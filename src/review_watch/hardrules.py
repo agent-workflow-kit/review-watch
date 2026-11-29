@@ -27,8 +27,9 @@ the hard rules' own. Only the allowlist walk for approve lives here.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal
 
 from review_watch.pathmatch import Glob, InvalidPath, all_match, compile_allowlist
@@ -76,7 +77,11 @@ GATE_CODES: Final[tuple[str, ...]] = ("gate_warning", "gate_error")
 HARD_RULE_CODES: Final[tuple[str, ...]] = tuple(c for c in RULE_ORDER if c not in GATE_CODES)
 
 _ASCII_FOLD: Final = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
-_SAFE_ID: Final = re.compile(r"[^\s:\x00-\x1f\x7f][^\s\x00-\x1f\x7f]*:[^\s\x00-\x1f\x7f]+")
+_SHA: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_RISKS: Final = ("low", "medium", "high")
+_UNSAFE_CATEGORIES: Final = frozenset({"Cc", "Cf", "Cs"})
+# An automatic action is never allowed at tier 3, whatever the configured limit says.
+_MAX_AUTO_TIER: Final = 2
 _CODE_RUN_OK: Final = frozenset({"ok", "failed", "not_configured"})  # `skipped` fails
 _ABSENT: Final = object()
 
@@ -94,6 +99,24 @@ def _tier_limit(name: str, v: object) -> int:
     if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 3:
         raise ValueError(f"{name} must be an integer from 0 to 3: {v!r}")
     return v
+
+
+def _safe_token(v: object) -> bool:
+    """A plain ``str`` that is non-empty and has no whitespace, control, format (Cf) or
+    surrogate character (no real id, login, ref, repo or sha has one)."""
+    return (
+        type(v) is str
+        and v != ""
+        and not any(c.isspace() or unicodedata.category(c) in _UNSAFE_CATEGORIES for c in v)
+    )
+
+
+def _trusted_pair(entry: str) -> tuple[str, str] | None:
+    """``<host>:<account id>`` split at the first colon; ``None`` when malformed."""
+    host, sep, aid = entry.partition(":")
+    if not sep or not _safe_token(host) or not _safe_token(aid):
+        return None
+    return host, aid
 
 
 def _str_list(name: str, v: object) -> list[str]:
@@ -122,6 +145,23 @@ class HardRuleConfig:
     approve_paths: tuple[Glob, ...]
     trusted_author_ids: frozenset[str]
 
+    def __post_init__(self) -> None:
+        """Validate a directly built config too (``replace`` and the constructor)."""
+        if not isinstance(self.tiers, TierConfig):
+            raise ValueError(f"tiers must be a TierConfig: {self.tiers!r}")
+        _tier_limit("max_post_tier", self.max_post_tier)
+        _tier_limit("max_approve_tier", self.max_approve_tier)
+        if type(self.trusted_author_ids) is not frozenset:
+            raise ValueError("trusted_author_ids must be a frozenset of strings")
+        for i in self.trusted_author_ids:
+            if type(i) is not str or _trusted_pair(i) is None:
+                raise ValueError(f"trusted_author_ids entries must be <host>:<account id>: {i!r}")
+        if type(self.approve_paths) is not tuple:
+            raise ValueError("approve_paths must be a tuple of allowlist globs")
+        for g in self.approve_paths:
+            if not isinstance(g, Glob) or g != compile_allowlist(g.pattern):
+                raise ValueError(f"approve_paths entries must come from compile_allowlist: {g!r}")
+
     @classmethod
     def from_strings(
         cls,
@@ -140,7 +180,7 @@ class HardRuleConfig:
         """Validate and compile; ``ValueError`` on any bad value (a bare string is refused)."""
         ids = _str_list("trusted_author_ids", trusted_author_ids)
         for i in ids:
-            if _SAFE_ID.fullmatch(i) is None:
+            if _trusted_pair(i) is None:
                 raise ValueError(f"trusted_author_ids entries must be <host>:<account id>: {i!r}")
         globs = _str_list("approve_paths", approve_paths)
         return cls(
@@ -237,7 +277,7 @@ def check_hard_rules(
 
     ``ValueError`` only for an ``action`` other than ``post`` or ``approve`` (a caller bug).
     """
-    if action not in ("post", "approve"):
+    if type(action) is not str or action not in ("post", "approve"):
         raise ValueError(f"action must be post or approve: {action!r}")
     try:
         return _check(facts, config, action)
@@ -246,8 +286,13 @@ def check_hard_rules(
 
 
 def _ok_str(v: object) -> bool:
-    """A non-empty string without control characters (no real sha, ref, id or login has one)."""
-    return isinstance(v, str) and v != "" and not any(c < " " or c == "\x7f" for c in v)
+    """A safe token (see ``_safe_token``): ids, logins, refs, repos."""
+    return _safe_token(v)
+
+
+def _ok_sha(v: object) -> bool:
+    """A full lowercase hex object id (40 or 64 digits)."""
+    return type(v) is str and _SHA.fullmatch(v) is not None
 
 
 def _fold(s: str) -> str:
@@ -272,9 +317,11 @@ def _meta_signal(meta: object) -> bool:
     if not isinstance(meta, Mapping):
         return True
     tools = _walk(meta, "session", "tools_unexpected")
+    code_run = _walk(meta, "code_run", "status")
     return not (
         _walk(meta, "coverage", "status") == "full"
-        and _walk(meta, "code_run", "status") in _CODE_RUN_OK
+        and isinstance(code_run, str)
+        and code_run in _CODE_RUN_OK
         and _walk(meta, "head_moved") is False
         and _walk(meta, "session", "sandbox") == "required"
         and _walk(meta, "session", "tools_checked") is True
@@ -323,6 +370,8 @@ def _own_pr(f: HardRuleFacts, r: set[str]) -> None:
         if _ok_str(a_id) and _ok_str(m_id):
             if a_id == m_id:
                 r.add("own_pr")
+            elif ":" in a_id or ":" in m_id:
+                r.add("facts_unbound")  # plain and host-qualified ids cannot be compared
         else:
             r.add("facts_unbound")
         return
@@ -335,6 +384,40 @@ def _own_pr(f: HardRuleFacts, r: set[str]) -> None:
         r.add("facts_unbound")
 
 
+def _with_meta_risk(t: TierFacts, meta: object, r: set[str]) -> TierFacts:
+    """``t`` with ``model_risk`` the higher of the supplied value and ``meta.risk``.
+
+    A missing or unknown ``meta.risk`` is ``facts_unbound``. A supplied value that is not
+    ``low``, ``medium`` or ``high`` is kept so that the tier reports it (``input_missing``);
+    ``None`` (a lost stored value) never loosens what ``meta`` says.
+    """
+    meta_risk = _walk(meta, "risk")
+    if not isinstance(meta_risk, str) or meta_risk not in _RISKS:
+        r.add("facts_unbound")
+        return t
+    supplied = t.model_risk
+    if supplied is None:
+        return replace(t, model_risk=meta_risk)
+    if isinstance(supplied, str) and supplied in _RISKS:
+        higher = max(supplied, meta_risk, key=_RISKS.index)
+        return replace(t, model_risk=higher)
+    return t
+
+
+def _author_trusted(f: HardRuleFacts, config: HardRuleConfig, r: set[str]) -> bool:
+    """The author's ``(host, account id)`` pair is trusted. A colon in either part is ambiguous
+    against ``<host>:<account id>``: not trusted and ``facts_unbound``."""
+    host, aid = f.host, f.author_account_id
+    if not (_ok_str(host) and _ok_str(aid)):
+        return False
+    assert isinstance(host, str) and isinstance(aid, str)
+    if ":" in host or ":" in aid:
+        r.add("facts_unbound")
+        return False
+    pairs = {_trusted_pair(e) for e in config.trusted_author_ids}
+    return (host, aid) in pairs
+
+
 def _check(f: HardRuleFacts, config: HardRuleConfig, action: Action) -> HardRuleResult:
     r: set[str] = set()
 
@@ -342,6 +425,9 @@ def _check(f: HardRuleFacts, config: HardRuleConfig, action: Action) -> HardRule
     tier_facts = f.tier if isinstance(f.tier, TierFacts) else TierFacts()
     if tier_facts is not f.tier:
         r.add("facts_unbound")
+    tier_facts = _with_meta_risk(tier_facts, f.meta, r)
+    if tier_facts.author_login != f.author_login:
+        r.add("facts_unbound")  # the same fact read twice must agree
     tier = compute_tier(tier_facts, config.tiers)
     reasons = set(tier.reasons)
     if "off_limits" in reasons:
@@ -352,7 +438,7 @@ def _check(f: HardRuleFacts, config: HardRuleConfig, action: Action) -> HardRule
         r.add("facts_unbound")
     if "files_incomplete" in reasons:
         r.add("off_limits")  # an incomplete or oversized list cannot show the veto is clear
-    limit = config.max_post_tier
+    limit = min(config.max_post_tier, _MAX_AUTO_TIER)
     if action == "approve":
         limit = min(limit, config.max_approve_tier)
     if tier.tier > limit:
@@ -365,19 +451,19 @@ def _check(f: HardRuleFacts, config: HardRuleConfig, action: Action) -> HardRule
 
     # --- binding to the draft's head and base ---
     anchor = f.anchor_head_sha
-    if not _ok_str(anchor):
+    if not _ok_sha(anchor):
         r.add("facts_unbound")
-    if not _ok_str(f.head_sha):
+    if not _ok_sha(f.head_sha):
         r.add("facts_unbound")
     elif f.head_sha != anchor:
-        r.add("head_moved_since_draft")
+        r.update(("head_moved_since_draft", "facts_unbound"))
     for read_head in (f.ci_head_sha, f.files_head_sha):
-        if not _ok_str(read_head) or read_head != anchor:
+        if not _ok_sha(read_head) or read_head != anchor:
             r.add("facts_unbound")
     if not (_ok_str(f.anchor_base_ref) and _ok_str(f.base_ref)):
         r.add("facts_unbound")
     elif f.base_ref != f.anchor_base_ref:
-        r.add("head_moved_since_draft")
+        r.update(("head_moved_since_draft", "facts_unbound"))
     if f.show_complete is not True or f.snapshot_complete is not True:
         r.add("facts_unbound")
 
@@ -399,12 +485,7 @@ def _check(f: HardRuleFacts, config: HardRuleConfig, action: Action) -> HardRule
             r.add("findings_block_approve")
         if _paths_not_allowed(tier_facts, config):
             r.add("approve_path_not_allowed")
-        trusted = (
-            _ok_str(f.host)
-            and _ok_str(f.author_account_id)
-            and f"{f.host}:{f.author_account_id}" in config.trusted_author_ids
-        )
-        if not trusted:
+        if not _author_trusted(f, config, r):
             r.add("approve_author_not_trusted")
 
     return HardRuleResult(canonical_codes(r), tier)

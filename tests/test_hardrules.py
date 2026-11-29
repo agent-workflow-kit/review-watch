@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from review_watch import hardrules as h
+from review_watch import pathmatch as pm
 from review_watch.config import DEFAULT_OFF_LIMITS
 from review_watch.hardrules import HardRuleConfig, HardRuleFacts, check_hard_rules
 from review_watch.tiers import MISSING, FileFact, TierFacts
@@ -252,6 +253,31 @@ def test_tier_too_high_post_and_approve() -> None:
     assert "tier_too_high" in codes(facts(tier=big), a="approve")  # max_approve_tier 0
 
 
+@pytest.mark.parametrize("action", ["post", "approve"])
+@pytest.mark.parametrize(
+    "tier",
+    [
+        tier_facts(author_association="NONE"),  # author_untrusted
+        tier_facts(base_is_default=False),  # base_not_default
+        tier_facts(model_risk="high"),  # model_risk_high
+        tier_facts(head_is_fork=True),  # fork_not_allowed (with allow_forks false)
+    ],
+)
+def test_tier_three_is_never_allowed_even_with_limit_three(tier: TierFacts, action: str) -> None:
+    c = cfg(max_post_tier=3, max_approve_tier=3, allow_forks=False)
+    assert "tier_too_high" in codes(facts(tier=tier, meta=meta_with(risk="high")), c, action)
+    f = facts(tier=tier)
+    r = check_hard_rules(f, c, action)  # type: ignore[arg-type]
+    assert r.tier.tier == 3 and "tier_too_high" in r.codes
+
+
+def test_tier_two_allowed_with_limit_three() -> None:
+    sens = tier_facts(files=[ff("src/a.py"), ff("src/b.py")])
+    c = cfg(max_post_tier=3, max_approve_tier=3, sensitive_globs=["src/**"])
+    r = check_hard_rules(facts(tier=sens), c, "post")
+    assert r.tier.tier == 2 and "tier_too_high" not in r.codes
+
+
 def test_tier_too_high_approve_superset_of_post_limit() -> None:
     big = tier_facts(
         additions=100, deletions=0, changed_files=1, files=[ff(additions=100, deletions=0)]
@@ -333,9 +359,14 @@ def test_facts_unbound_files_head_differs() -> None:
     assert "facts_unbound" in codes(facts(files_head_sha=OTHER))
 
 
-def test_facts_unbound_show_head_differs_is_also_head_moved() -> None:
+def test_show_head_differs_is_head_moved_and_facts_unbound() -> None:
     c = codes(facts(head_sha=OTHER))
-    assert "head_moved_since_draft" in c
+    assert "head_moved_since_draft" in c and "facts_unbound" in c
+
+
+def test_show_base_differs_is_head_moved_and_facts_unbound() -> None:
+    c = codes(facts(base_ref="other"))
+    assert "head_moved_since_draft" in c and "facts_unbound" in c
 
 
 @pytest.mark.parametrize(
@@ -706,6 +737,164 @@ def test_allowlist_never_folds_and_veto_always_folds() -> None:
     assert all(g.fold for g in c.tiers.off_limits)
 
 
+# --- review-round fixes ------------------------------------------------------------------------
+
+
+def test_meta_risk_high_with_no_supplied_model_risk_raises_tier() -> None:
+    f = facts(tier=tier_facts(model_risk=None), meta=meta_with(risk="high"))
+    r = check_hard_rules(f, cfg(), "post")
+    assert r.tier.tier == 3 and "tier_too_high" in r.codes
+
+
+def test_meta_risk_high_beats_supplied_low() -> None:
+    f = facts(tier=tier_facts(model_risk="low"), meta=meta_with(risk="high"))
+    assert "tier_too_high" in codes(f)
+
+
+def test_supplied_high_beats_meta_low() -> None:
+    f = facts(tier=tier_facts(model_risk="high"), meta=meta_with(risk="low"))
+    assert "tier_too_high" in codes(f)
+
+
+def test_meta_risk_medium_raises_tier_two() -> None:
+    f = facts(tier=tier_facts(model_risk=None), meta=meta_with(risk="medium"))
+    assert check_hard_rules(f, cfg(), "post").tier.tier == 2
+
+
+@pytest.mark.parametrize("risk", [MISSING, None, "", "HIGH", "unknown", 3, [], {}])
+def test_meta_without_valid_risk_is_facts_unbound(risk: Any) -> None:
+    assert "facts_unbound" in codes(facts(meta=meta_with(risk=risk)))
+
+
+def test_supplied_none_with_valid_meta_risk_is_clean() -> None:
+    f = facts(tier=tier_facts(model_risk=None))
+    assert codes(f) == ()
+
+
+@pytest.mark.parametrize("action", [True, 1, None, b"post", ["post"]])
+def test_action_must_be_str(action: Any) -> None:
+    with pytest.raises(ValueError):
+        check_hard_rules(facts(), cfg(), action)
+
+
+def test_action_str_subclass_is_refused() -> None:
+    class Flip(str):
+        n = 0
+
+        def __eq__(self, other: object) -> bool:
+            Flip.n += 1
+            return Flip.n <= 1 and str.__eq__(self, other)
+
+        __hash__ = str.__hash__
+
+    with pytest.raises(ValueError):
+        check_hard_rules(facts(), cfg(), Flip("approve"))  # type: ignore[arg-type]
+
+
+def test_trusted_id_with_colons_is_ambiguous() -> None:
+    c = cfg(trusted_author_ids=["a:b:c"])
+    for host, aid in (("a:b", "c"), ("a", "b:c")):
+        r = check_hard_rules(facts(host=host, author_account_id=aid), c, "approve")
+        assert "approve_author_not_trusted" in r.codes and "facts_unbound" in r.codes
+    ok = cfg(trusted_author_ids=["a:b"])
+    assert "approve_author_not_trusted" not in codes(
+        facts(host="a", author_account_id="b"), ok, "approve"
+    )
+
+
+def test_trusted_pair_not_matched_by_concatenation() -> None:
+    c = cfg(trusted_author_ids=["github.com:12345"])
+    assert "approve_author_not_trusted" in codes(
+        facts(host="github", author_account_id="com:12345"), c, "approve"
+    )
+
+
+def test_tier_author_login_must_match_facts_author_login() -> None:
+    assert "facts_unbound" in codes(facts(author_login="mallory"))
+    assert "facts_unbound" in codes(facts(author_login=None))
+    f = facts(tier=tier_facts(author_login=None))
+    assert "facts_unbound" in codes(f)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [" ", " x", "x ", "a b", "a\tb", "a\u200bb", "\u200b", "a\u00a0b", "a\u2028b", "\ufeffx"],
+)
+def test_ids_and_refs_with_whitespace_or_format_chars_are_not_ok(bad: str) -> None:
+    assert "facts_unbound" in codes(facts(author_account_id=bad, me_account_id="1"))
+    assert "facts_unbound" in codes(facts(base_ref=bad))
+    assert "repo_changed" in codes(facts(repo=bad, round_repo=bad))
+    assert "approve_author_not_trusted" in codes(facts(host=bad), a="approve")
+
+
+@pytest.mark.parametrize(
+    "sha",
+    ["a" * 39, "a" * 41, "A" * 40, "g" * 40, "a" * 40 + "\n", " " + "a" * 39, "a" * 63, "a" * 65],
+)
+@pytest.mark.parametrize("field", ["anchor_head_sha", "head_sha", "ci_head_sha", "files_head_sha"])
+def test_malformed_head_sha_is_facts_unbound(field: str, sha: str) -> None:
+    kw: dict[str, Any] = {field: sha}
+    if field != "anchor_head_sha":
+        assert "facts_unbound" in codes(facts(**kw))
+    else:
+        all_four = facts(anchor_head_sha=sha, head_sha=sha, ci_head_sha=sha, files_head_sha=sha)
+        assert "facts_unbound" in codes(all_four)
+
+
+def test_sha256_heads_are_accepted() -> None:
+    h64 = "c" * 64
+    f = facts(anchor_head_sha=h64, head_sha=h64, ci_head_sha=h64, files_head_sha=h64)
+    assert codes(f) == ()
+
+
+def test_own_pr_plain_vs_host_qualified_ids_are_unbound() -> None:
+    f = facts(author_account_id="github.com:999", me_account_id="999")
+    c = codes(f)
+    assert "facts_unbound" in c and "own_pr" not in c
+    f = facts(author_account_id="999", me_account_id="github.com:1")
+    assert "facts_unbound" in codes(f)
+    same = facts(author_account_id="github.com:999", me_account_id="github.com:999")
+    assert "own_pr" in codes(same)
+
+
+@pytest.mark.parametrize("junk", [[], {}, ["full"], {"a": 1}, [[]], {"x": []}])
+def test_unhashable_meta_values_give_only_meta_signal(junk: Any) -> None:
+    for path in ("code_run__status", "coverage__status", "session__sandbox"):
+        r = codes(facts(meta=meta_with(**{path: junk})))
+        assert r == ("meta_signal",), (path, junk)
+    assert codes(facts(meta=meta_with(risk=junk))) == ("facts_unbound",)
+    assert codes(facts(meta=meta_with(verdict=junk)), a="approve") == ("findings_block_approve",)
+
+
+# --- config built directly ---------------------------------------------------------------------
+
+
+def test_direct_config_validation() -> None:
+    c = cfg()
+    for bad in (
+        {"max_post_tier": 99},
+        {"max_post_tier": True},
+        {"max_approve_tier": -1},
+        {"max_approve_tier": "0"},
+        {"trusted_author_ids": "github.com:1"},
+        {"trusted_author_ids": ["github.com:1"]},  # a list, not a frozenset
+        {"trusted_author_ids": frozenset({"noprefix"})},
+        {"trusted_author_ids": frozenset({5})},
+        {"trusted_author_ids": frozenset({"a b:c"})},
+        {"approve_paths": c.tiers.off_limits},  # veto globs are not an allowlist
+        {"approve_paths": list(c.approve_paths)},
+        {"approve_paths": "src/**"},
+        {"approve_paths": (pm.compile_veto("src/**"),)},
+        {"approve_paths": (pm.compile_glob("src/**", fold=False, any_depth=False),)},
+        {"approve_paths": ("src/**",)},
+        {"tiers": None},
+    ):
+        with pytest.raises(ValueError):
+            dataclasses.replace(c, **bad)
+    ok = dataclasses.replace(c, max_post_tier=0, approve_paths=(pm.compile_allowlist("a/**"),))
+    assert ok.max_post_tier == 0
+
+
 # --- precedence, determinism, order independence -----------------------------------------------
 
 
@@ -896,3 +1085,165 @@ def test_approve_blocks_whenever_post_blocks() -> None:
         p = check_hard_rules(f, c, "post")
         a = check_hard_rules(f, c, "approve")
         assert set(p.codes) <= set(a.codes)
+
+
+# --- exception injection ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("exc", [MemoryError, RecursionError, RuntimeError, ZeroDivisionError])
+def test_internal_exception_gives_every_hard_rule_code(
+    monkeypatch: pytest.MonkeyPatch, exc: type[Exception]
+) -> None:
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise exc("injected")
+
+    monkeypatch.setattr(h, "compute_tier", boom)
+    for a in ("post", "approve"):
+        r = check_hard_rules(facts(), cfg(), a)  # type: ignore[arg-type]
+        assert r.codes == h.HARD_RULE_CODES and r.blocked
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+def test_base_exceptions_propagate(
+    monkeypatch: pytest.MonkeyPatch, exc: type[BaseException]
+) -> None:
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise exc()
+
+    monkeypatch.setattr(h, "compute_tier", boom)
+    with pytest.raises(exc):
+        check_hard_rules(facts(), cfg(), "post")
+
+
+# --- baseline clean, and each rule code by one minimal mutation ---------------------------------
+
+
+def _lines_100() -> TierFacts:
+    return tier_facts(
+        additions=100, deletions=0, changed_files=1, files=[ff(additions=100, deletions=0)]
+    )
+
+
+# code -> (facts, config, the actions in which the mutation must raise it)
+_MINIMAL: dict[str, tuple[HardRuleFacts, HardRuleConfig, tuple[str, ...]]] = {
+    "own_pr": (facts(author_account_id="999"), cfg(), ("post", "approve")),
+    "bot_author": (facts(author_is_bot=True), cfg(), ("post", "approve")),
+    "ci_not_passing": (facts(tier=tier_facts(ci_state="failing")), cfg(), ("post", "approve")),
+    "off_limits": (
+        facts(tier=tier_facts(files=[ff("Makefile")], changed_files=1)),
+        cfg(),
+        ("post", "approve"),
+    ),
+    "tier_too_high": (facts(tier=_lines_100()), cfg(max_post_tier=0), ("post", "approve")),
+    "meta_signal": (facts(meta=meta_with(head_moved=True)), cfg(), ("post", "approve")),
+    "head_moved_since_draft": (facts(head_sha=OTHER), cfg(), ("post", "approve")),
+    "reanchored": (facts(reanchored=True), cfg(), ("post", "approve")),
+    "edited": (facts(edited=True), cfg(), ("post", "approve")),
+    "facts_unbound": (facts(show_complete=False), cfg(), ("post", "approve")),
+    "repo_changed": (facts(round_repo="github.com/o/other"), cfg(), ("post", "approve")),
+    "findings_block_approve": (
+        facts(meta=meta_with(verdict="comment")),
+        cfg(),
+        ("approve",),
+    ),
+    "automatic_request_changes": (facts(event="request_changes"), cfg(), ("post", "approve")),
+    "approve_path_not_allowed": (
+        facts(tier=tier_facts(files=[ff("docs/a.md")], changed_files=1)),
+        cfg(),
+        ("approve",),
+    ),
+    "approve_author_not_trusted": (facts(author_account_id="777"), cfg(), ("approve",)),
+}
+
+
+def test_minimal_mutation_table_covers_every_hard_rule_code() -> None:
+    assert set(_MINIMAL) == set(h.HARD_RULE_CODES)
+
+
+@pytest.mark.parametrize("code", h.HARD_RULE_CODES)
+def test_baseline_is_clean_and_one_mutation_raises_each_code(code: str) -> None:
+    for a in ("post", "approve"):
+        assert check_hard_rules(facts(), cfg(), a).codes == ()  # type: ignore[arg-type]
+    f, c, actions = _MINIMAL[code]
+    for a in ("post", "approve"):
+        got = check_hard_rules(f, c, a).codes  # type: ignore[arg-type]
+        assert (code in got) == (a in actions), (code, a, got)
+
+
+# --- seeded randomized monotonicity -------------------------------------------------------------
+
+
+def _meta_set(f: HardRuleFacts, key: str, value: Any) -> HardRuleFacts:
+    """Set one top-level meta key on a copy (so meta mutations compose instead of replacing)."""
+    return dataclasses.replace(f, meta={**f.meta, key: value})  # type: ignore[dict-item]
+
+
+_ADD_RISK: list[Any] = [
+    *(m for m in _WORSEN if m not in _WORSEN[13:14]),  # the whole-meta replacement
+    lambda f: _meta_set(f, "head_moved", True),
+    lambda f: _meta_set(f, "risk", "high"),
+    lambda f: dataclasses.replace(f, tier=dataclasses.replace(f.tier, model_risk="medium")),
+    lambda f: dataclasses.replace(f, show_complete=False),
+    lambda f: dataclasses.replace(f, author_login="mallory"),
+    lambda f: dataclasses.replace(f, host="gitlab.example"),
+    lambda f: dataclasses.replace(f, tier=dataclasses.replace(f.tier, additions=400)),
+    lambda f: dataclasses.replace(f, author_is_bot=None),
+    lambda f: _meta_set(f, "verdict", "comment"),
+    lambda f: dataclasses.replace(f, tier=dataclasses.replace(f.tier, files_complete=False)),
+]
+
+
+def test_seeded_adding_risk_never_removes_a_code_and_approve_is_superset() -> None:
+    rnd = random.Random(20261128)
+    for c in (cfg(), cfg(max_post_tier=3, max_approve_tier=3), cfg(max_post_tier=0)):
+        for _ in range(300):
+            f1 = facts()
+            for m in rnd.sample(_ADD_RISK, rnd.randint(0, 5)):
+                f1 = m(f1)
+            f2 = rnd.choice(_ADD_RISK)(f1)
+            for a in ("post", "approve"):
+                r1 = set(check_hard_rules(f1, c, a).codes)  # type: ignore[arg-type]
+                r2 = set(check_hard_rules(f2, c, a).codes)  # type: ignore[arg-type]
+                assert r1 <= r2, (a, r1 - r2)
+            p = set(check_hard_rules(f2, c, "post").codes)
+            ap = set(check_hard_rules(f2, c, "approve").codes)
+            assert p <= ap
+
+
+# --- LoadedConfig.for_repo -> from_settings -----------------------------------------------------
+
+
+def test_from_settings_on_loaded_config_for_repo(tmp_path: Any) -> None:
+    from review_watch.config import load_config
+
+    d = tmp_path / "conf"
+    d.mkdir(mode=0o700)
+    d.chmod(0o700)
+    path = d / "config.yaml"
+    path.write_text(
+        "hosts: [git.example.com]\n"
+        "off_limits: [internal/**]\n"
+        "auto_approve: {trusted_author_ids: ['git.example.com:123']}\n"
+        "repos:\n"
+        "  git.example.com/o/r:\n"
+        "    max_post_tier: 0\n"
+        "    auto_post: {enabled: true, policy: p}\n"
+        "    auto_approve: {enabled: true, policy: p, paths: ['pkg/**']}\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    loaded = load_config(path, env={})
+    s = loaded.for_repo("git.example.com/o/r")
+    c = HardRuleConfig.from_settings(s, [], ["git.example.com:123"])
+    assert c.max_post_tier == 0 and c.max_approve_tier == 0
+    assert [g.pattern for g in c.approve_paths] == ["pkg/**"]
+    assert "internal/**" in [g.pattern for g in c.tiers.off_limits]
+    f = facts(
+        tier=tier_facts(files=[ff("pkg/x.py")], changed_files=1),
+        host="git.example.com",
+        author_account_id="123",
+    )
+    assert "approve_path_not_allowed" not in codes(f, c, "approve")
+    assert "approve_author_not_trusted" not in codes(f, c, "approve")
+    other = HardRuleConfig.from_settings(loaded.for_repo("git.example.com/o/x"), [], [])
+    assert other.max_post_tier == 1 and other.approve_paths == ()
