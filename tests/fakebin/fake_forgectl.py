@@ -457,10 +457,12 @@ def cmd_prs(world: World, args: Args) -> dict[str, Any]:
         hosts = sorted(h for h, e in world.hosts.items() if e.get("in_scope", True))
     for host in hosts:
         world.check_host(host)
-    if repo is not None or host_flag is not None:  # no repo or host: the union grammar stands
+    # every host in scope binds the logins under its backend's grammar (fanout.py
+    # _check_logins); one mismatch is a usage error before any host is asked
+    for host in hosts:
         for login in (author, requested):
             if login is not None:
-                bind_login(login, world.hosts[hosts[0]]["backend"])
+                bind_login(login, world.hosts[host]["backend"])
 
     queried = list(hosts)
     failures: list[tuple[str, dict[str, Any]]] = []

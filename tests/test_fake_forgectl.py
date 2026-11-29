@@ -783,7 +783,30 @@ def test_a_login_valid_for_the_hosts_backend_or_me_is_accepted(two_hosts: FakeTo
     assert run("--json", "prs", "--host", GH, "--author", "me").returncode == 0
 
 
-def test_without_a_repo_or_host_the_union_grammar_stands(two_hosts: FakeTool) -> None:
+def test_without_a_repo_or_host_every_candidate_host_checks_the_login(
+    fake_tools: Toolbox, two_hosts: FakeTool
+) -> None:
+    # real fanout.run_prs checks each declared candidate host: a login valid on only one
+    # backend is a usage error before any call, even though the other host would take it
+    for bad in ("a.b", "a[bot]"):
+        result = run("--json", "prs", "--author", bad)
+        assert result.returncode == 2
+        assert doc(result)["error"]["code"] == "usage"
+    assert run("--json", "prs", "--author", "alice").returncode == 0
+    assert run("--json", "prs", "--review-requested-from", "me").returncode == 0
+
+
+def test_a_github_only_world_checks_the_login_without_a_host_flag(fake_tools: Toolbox) -> None:
+    ff.install(fake_tools, ff.world({GH: ff.host("github")}))
+    result = run("--json", "prs", "--author", "a.b")
+    assert result.returncode == 2
+    assert doc(result)["error"]["code"] == "usage"
+    assert "not a valid github login" in doc(result)["error"]["message"]
+
+
+def test_an_out_of_scope_host_does_not_check_the_login(fake_tools: Toolbox) -> None:
+    hosts = {GH: ff.host("github", in_scope=False), GL: ff.host("gitlab")}
+    ff.install(fake_tools, ff.world(hosts))
     assert run("--json", "prs", "--author", "a.b").returncode == 0
 
 
