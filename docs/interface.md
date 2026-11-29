@@ -639,6 +639,19 @@ One table lists every `post-attention` reason with its dedupe key and reset:
 
 Location and precedence follow design guide section 5 (`~/.config/review-watch/config.yaml`, drop-ins in `config.d/`, flags > `repos.<id>` > environment > global > defaults). Schema: `schemas/config.json`; every key with its default is in `config.example.yaml`. Invalid config fails fast with the key and the problem (exit 2 `config_invalid`, `details.key`), for every command.
 
+How the loader reads files and layers (the contract the tests pin):
+
+- **Files.** A config file or drop-in must be a regular file, owned by the current user and not writable by others; a world-writable file, a file owned by someone else, a FIFO or a device is refused. Group-writable is allowed: a umask of 002 (the Debian and Ubuntu default for a user-private group) makes it the default for files in a home directory, and refusing it would break normal setups. Symlinks are followed and the target is checked (its owner and mode, and its real parent directory, which must not be world-writable unless sticky). The directory checks (owner, not world-writable) apply only to the default location (`~/.config/review-watch` and `config.d`). A file is at most 1 MiB of UTF-8.
+- **Drop-ins and `--config`.** Drop-ins are the visible `*.yaml` files in `config.d/` (symlinks followed), read in lexical order after `config.yaml`, at most 256. `--config <file>` reads only that file and skips `config.d/`; an empty path is refused. Problems with a file or directory carry `details.path`; problems with a config key carry `details.key`. A message names the key or path and the problem, never the value.
+- **YAML.** Aliases, merge keys (`<<`), duplicate keys, non-string keys, several documents and very deep nesting are refused; a syntax error reports the problem with its line and column, not the source text. Values that cannot be built (an invalid date, an oversized integer) are refused the same way.
+- **Merging.** Global lists replace the default or an earlier file's list; `hooks.<name>` lists append across files (an error blames the file that holds the entry); a per-repo `off_limits` and `tiers.sensitive_globs` add to the global list. A per-repo `null` means inherit, except `review.skill: null`, which overrides the global skill with none.
+- **Environment layer.** Only `REVIEW_WATCH_<top-level key>` names are read (nesting with `__`); an unknown top-level suffix is ignored by design, so `REVIEW_WATCH_HOOK`, `_ID` and `_OBJECT_TYPE` never collide. A known key that cannot be set from the environment, or an unknown nested key, is `config_invalid`. Names match case-insensitively. An empty string means `null` for the keys that allow `null` (`review.skill`, `cron.env_file`); booleans are `true` or `false`; `jobs.use_jobsctl` also takes `auto`. An environment variable cannot replace a section that the file set to something other than a mapping (that is `config_invalid`).
+- **Flags.** Flags are the top layer, above `repos.<id>`: a flag value is validated like a file value and replaces the repo's own value; a flag on a global-only key (`tiers.trusted_authors`, `auto_approve.trusted_author_ids`) or on a whole section is refused. A flag on `off_limits` or `tiers.sensitive_globs` sets the global base and a repo's additions still add. Flags that leave `auto_approve.enabled` on without `auto_post.enabled` for any repo are refused, naming the flag.
+- **`config_sha256`** is the SHA-256 of the merged global settings after the environment and flags, with the default `me.name` filled in, together with the fields each `repos.<id>` sets (so an explicit `review.skill: null` differs from inheriting); it is not a hash of the file bytes.
+- **`me.name`.** When unset, the OS username is used; if that is not a valid actor name every command fails with `config_invalid` naming `me.name`.
+- **Hook timeouts.** More than 0 and at most 600 seconds: an integer 1 to 600 is seconds, a string is a duration; a zero must be the string `"0"` and is refused. `gate.timeout` is `Ns` (1 to 600, no leading zero) or `Nm` (1 to 10); `poll.deadline` is 5 m to 2 h in `m`, `h` or `s` form (no `ms`).
+- **Time zone.** `limits.timezone` needs the system tz database (`tzdata`); an unknown zone is `config_invalid`.
+
 | Key | Default | Notes |
 |---|---|---|
 | `hosts` | none (required) | a list of host names; a missing or empty value exits 2 |
@@ -693,7 +706,7 @@ Cross-field checks the config loader makes beyond the schema (ranges are the sch
 
 ## Environment variables
 
-Scalar config keys read `REVIEW_WATCH_<KEY>` (dashes and nesting joined with `__`, for example `REVIEW_WATCH_LIMITS__ROUNDS_PER_DAY`), except the safety keys listed in Config validation. Lists, `hooks`, `repos` and the tool commands cannot be set from the environment. Hook variables: `REVIEW_WATCH_HOOK`, `REVIEW_WATCH_ID`, `REVIEW_WATCH_OBJECT_TYPE`.
+Scalar config keys read `REVIEW_WATCH_<KEY>` (dashes and nesting joined with `__`, for example `REVIEW_WATCH_POLL__MAX_SNAPSHOTS`), except the safety keys listed in Config validation. Lists, `hooks`, `repos` and the tool commands cannot be set from the environment. Hook variables: `REVIEW_WATCH_HOOK`, `REVIEW_WATCH_ID`, `REVIEW_WATCH_OBJECT_TYPE`.
 
 ## Audit and log
 
