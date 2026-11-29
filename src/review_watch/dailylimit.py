@@ -17,6 +17,9 @@ Failing closed: a clock that steps back (or forward and back) can only *raise* t
 event stamps never move back (the writer takes the later of the clock and the item's newest
 stamp); an unusable zone or day computation holds the round rather than admitting it.
 
+The count reads the event log: todo(#35): refuse or clamp ``retention.log`` and ``prune
+--older-than`` below 2 days, the daily limit counts from events.
+
 Seams: :meth:`DailyLimit.admit` is the ``admit`` callable of
 :class:`~review_watch.launch.Launcher` (called under the ``launch-slot`` lease, so two launches
 never read the same count); :meth:`DailyLimit.settle` is for the poll cycle (#28), which calls it
@@ -97,19 +100,28 @@ def day_start(epoch: float, timezone: str | None, *, strict: bool = False) -> st
 
 # --- the count --------------------------------------------------------------------------------
 
+# ``CASE WHEN json_valid`` keeps one malformed ``events.data`` row from aborting a pass. The
+# candidates are cut by ``ts`` first; the per-candidate checks then look only at that round.
 _FIRST_RUNNING: Final = """
 SELECT e.round_id FROM events e
 WHERE e.hook IS NULL AND e.kind = 'round_state' AND e.round_id IS NOT NULL
-  AND json_extract(e.data, '$.to') = 'running'
-  AND e.id = (SELECT min(x.id) FROM events x
-              WHERE x.round_id = e.round_id AND x.hook IS NULL AND x.kind = 'round_state'
-                AND json_extract(x.data, '$.to') = 'running')
   AND e.ts >= ?
+  AND CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.to') END = 'running'
+  AND NOT EXISTS (SELECT 1 FROM events x
+                  WHERE x.round_id = e.round_id AND x.id < e.id AND x.hook IS NULL
+                    AND x.kind = 'round_state'
+                    AND CASE WHEN json_valid(x.data) THEN json_extract(x.data, '$.to') END
+                        = 'running')
+  AND NOT EXISTS (SELECT 1 FROM events x
+                  WHERE x.round_id = e.round_id AND x.id < e.id AND x.hook IS NULL
+                    AND x.kind = 'round_state' AND json_valid(x.data)
+                    AND json_extract(x.data, '$.from') = 'escalated'
+                    AND json_extract(x.data, '$.to') = 'queued')
   AND NOT EXISTS (SELECT 1 FROM rounds r WHERE r.id = e.round_id AND r.limit_exempt = 1)
 """
 _EVER_RAN: Final = """
 SELECT 1 FROM events WHERE hook IS NULL AND kind = 'round_state' AND round_id = ?
-  AND json_extract(data, '$.to') = 'running' LIMIT 1
+  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.to') END = 'running' LIMIT 1
 """
 
 
@@ -180,8 +192,17 @@ class DailyLimit:
         return rounds_started_today(self.store.conn, since)
 
     def _counts(self, row: RoundRow) -> bool:
-        """True when launching ``row`` would be a counted first launch."""
-        if row.limit_exempt or row.attempt > 0:
+        """True when launching ``row`` would be a counted first launch.
+
+        Decided by events, not ``attempt``: a retry of a launch that never reached ``running``
+        is still the round's first counted launch. A resumed ``pre_run`` escalation carries a
+        ``launch_override`` and is a resume, not a first launch."""
+        if row.limit_exempt:
+            return False
+        override = self.store.conn.execute(
+            "SELECT launch_override IS NOT NULL FROM rounds WHERE id = ?", (row.id,)
+        ).fetchone()
+        if override is not None and override[0]:
             return False
         return self.store.conn.execute(_EVER_RAN, (row.id,)).fetchone() is None
 
@@ -253,6 +274,11 @@ class DailyLimit:
             ).fetchone()[0]
         )
 
+    def _would_wait(self) -> int:
+        """Queued rounds waiting on a slot or the limit that the limit would hold (the backlog
+        at the moment the day's attention first fires, before a ``settle`` has switched them)."""
+        return sum(1 for round_id in self._switchable() if self._counts(self.rounds.get(round_id)))
+
     def _switch(self, row: RoundRow, reason: str) -> bool:
         try:
             return self.rounds.set_queue_reason(row.id, reason, expect_rev=row.rev) is not None
@@ -281,7 +307,7 @@ class DailyLimit:
         ).fetchone()
         if first is None:
             return None
-        details: dict[str, Any] = {"waiting": self._waiting()}
+        details: dict[str, Any] = {"waiting": self._would_wait()}
         event = enqueue_attention(self.store, Attention(DAILY_LIMIT, "item", first[0], details))
         put_json(conn, ATTENTION_META, {"day": today}, self.store.now())
         return event

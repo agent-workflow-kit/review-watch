@@ -279,7 +279,8 @@ def test_the_launcher_hold_queues_the_attention_once(tmp_path: Path, fake_tools:
         e.new_round(n)
     e.launcher.launch_queued()
     e.launcher.launch_queued()
-    assert len(attentions(e)) == 1
+    (event,) = attentions(e)
+    assert event.payload["details"]["waiting"] == 2  # both waiting rounds, not just the first
 
 
 def test_a_crash_rolls_back_the_marker_with_the_event(
@@ -313,3 +314,87 @@ def test_views_counter_is_the_limits_counter(tmp_path: Path, fake_tools: Toolbox
     mark_running(e, a)
     since = views.day_start(datetime.now(UTC).timestamp(), None)
     assert views.rounds_started_today(e.db.conn, since) == limit_of(e).started_today() == 1
+
+
+# --- round 1 review: events decide, a resume is exempt, bad rows are skipped ---------------------
+
+
+def fail_first_launch(e: Env, rid: str) -> None:
+    """A first launch that failed before any ``running`` event (retryable failure)."""
+    e.db.conn.execute(
+        "UPDATE rounds SET attempt = 1, queue_reason = 'retry_wait' WHERE id = ?", (rid,)
+    )
+
+
+def test_a_retry_wait_round_that_never_ran_is_a_counted_first_launch(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = mk(tmp_path, fake_tools, per_day=2)
+    ids = [e.new_round(n)[1] for n in range(1, 6)]
+    for rid in ids:
+        fail_first_launch(e, rid)
+    lim = limit_of(e)
+    assert lim.admit(e.book.get(ids[0])) is None
+    mark_running(e, ids[0])
+    mark_running(e, ids[1])
+    for rid in ids[2:]:
+        assert lim.admit(e.book.get(rid)) == "daily_limit"
+        assert reason(e, rid) == "retry_wait"  # the hold never overwrites the retry wait
+    assert attentions(e) == []  # no round shows daily_limit, so no attention names one
+
+
+def test_a_resumed_pre_run_escalation_is_neither_counted_nor_held(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    from review_watch import views
+
+    e = mk(tmp_path, fake_tools, per_day=1)
+    _, a = e.new_round(1)
+    _, b = e.new_round(2)
+    mark_running(e, a)
+    row = e.book.get(b)
+    e.book.transition(
+        b, "escalated", "pre_run_escalated", expect_state="queued", expect_rev=row.rev,
+        updates={"escalation_kind": "pre_run"},
+    )  # fmt: skip
+    row = e.book.get(b)
+    e.book.transition(
+        b, "queued", "resumed_pre_run", expect_state="escalated", expect_rev=row.rev,
+        updates={"queue_reason": "waiting_slot"},
+    )  # fmt: skip
+    e.db.conn.execute('UPDATE rounds SET launch_override = \'{"actor": "h"}\' WHERE id = ?', (b,))
+    lim = limit_of(e)
+    assert lim.admit(e.book.get(b)) is None  # at the limit, yet the resume passes
+    mark_running(e, b)
+    e.db.conn.execute("UPDATE rounds SET launch_override = NULL WHERE id = ?", (b,))
+    assert lim.started_today() == 1  # the resumed first run is not counted
+    since = views.day_start(datetime.now(UTC).timestamp(), None)
+    assert views.rounds_started_today(e.db.conn, since) == 1
+
+
+def test_a_malformed_event_row_is_skipped(tmp_path: Path, fake_tools: Toolbox) -> None:
+    e = mk(tmp_path, fake_tools, per_day=1)
+    item, a = e.new_round(1)
+    _, b = e.new_round(2)
+    e.db.conn.execute(
+        "INSERT INTO events (ts, item_id, round_id, kind, level, data)"
+        " VALUES (?, ?, ?, 'round_state', 'info', 'not json')",
+        (format_utc(datetime.now(UTC)), item, a),
+    )
+    mark_running(e, a)
+    lim = limit_of(e)
+    assert lim.started_today() == 1
+    assert lim.admit(e.book.get(b)) == "daily_limit"
+
+
+def test_a_held_round_at_the_limit_is_not_switched_or_announced(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = mk(tmp_path, fake_tools, per_day=1)
+    _, a = e.new_round(1)
+    _, held = e.new_round(2)
+    mark_running(e, a)
+    e.db.conn.execute("UPDATE rounds SET queue_reason = 'held' WHERE id = ?", (held,))
+    assert limit_of(e).admit(e.book.get(held)) == "daily_limit"
+    assert reason(e, held) == "held"
+    assert attentions(e) == []
