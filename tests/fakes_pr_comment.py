@@ -108,7 +108,7 @@ def draft(
     findings: Sequence[Mapping[str, Any]] | None = None,
     **overrides: Any,
 ) -> dict[str, Any]:
-    """A review draft that passes ``pr-comment draft check`` (and the pinned review-draft schema)."""
+    """A review draft that passes ``pr-comment draft check`` and the pinned review-draft schema."""
     doc: dict[str, Any] = {
         "schema_version": 1,
         "draft_id": draft_id,
@@ -170,7 +170,7 @@ def fault(
     **behavior: Any,
 ) -> dict[str, Any]:
     """A fault (``behavior``: ``error``, ``raw``, ``hang``, ``sleep``, ``lands``, ``stage``) for the
-    calls ``when`` names. A selector that is given must be meaningful (non-empty; ``nth`` from 1)."""
+    calls ``when`` names. A given selector must be meaningful (non-empty, ``nth`` from 1)."""
     for name, value in (("command", command), ("host", host), ("pr", pr), ("mode", mode)):
         if value is not None and (not isinstance(value, str) or not value):
             raise ValueError(f"fault {name} must be a non-empty string, not {value!r}")
@@ -344,7 +344,7 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
             details={
                 "invalid": [
                     {"index": 0, "path": "a.py", "line": 1, "side": "right", "start_line": None}
-                ]  # fmt: skip
+                ]
             },
         )
     ),
@@ -406,7 +406,9 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "gitlab_partial_approve": lambda: _gitlab(state_step_fails=True),
     "github_event_changed": _event_changed,
     "gitlab_review_body_thread_unresolved": lambda: _gitlab(body_thread_fails=True),
-    "hang_on_write": lambda: _github(fault(command="review", mode="write", nth=1, hang=True, lands=True)),
+    "hang_on_write": lambda: _github(
+        fault(command="review", mode="write", nth=1, hang=True, lands=True)
+    ),
     "hang_on_dry_run": lambda: _github(fault(command="review", mode="dry_run", nth=1, hang=True)),
 }
 

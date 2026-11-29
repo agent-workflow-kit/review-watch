@@ -64,47 +64,113 @@ MAX_REPORTED_ERRORS = 100
 MAX_PR_CHARS = 2048
 OMITTED = "further errors omitted"
 MARKER = "<!-- pr-comment:v1 -->"
+MOVED_NOTE = "Suggestion shown as code: this finding could not be posted inline."
+DEGRADED_NOTE = "Suggestion shown as code: it cannot be posted as an applicable suggestion safely."
 
 # src/pr_comment/errors.py CODE_EXIT at the pinned tag; the fidelity test checks the code set
 # against the pinned defs.json and the exits against the pinned goldens' file names.
 EXIT_BY_CODE: dict[str, int] = {
-    "internal": 1, "usage": 2, "config_invalid": 2, "invalid_pr": 2, "invalid_draft": 2,
-    "invalid_text": 2, "unsupported_draft_version": 2, "draft_pr_mismatch": 2,
-    "approve_conflicts_event": 2, "body_too_large": 2, "not_found": 10, "vetoed": 11,
-    "tool_missing": 12, "lower_contract_mismatch": 12, "audit_unavailable": 12,
-    "audit_failed": 12, "state_unsafe": 12, "invalid_position": 12, "outcome_unknown": 12,
-    "outcome_partial": 12, "quick_action_ran": 12, "approved_stale_head": 12,
-    "auth_required": 12, "permission_denied": 12, "rate_limited": 12, "upstream_error": 12,
-    "network_error": 12, "host_rejected": 12, "unsupported_host_version": 12,
-    "wrong_host_response": 12, "confirmation_required": 13, "escalated": 13, "refused": 20,
-}  # fmt: skip
+    "internal": 1,
+    "usage": 2,
+    "config_invalid": 2,
+    "invalid_pr": 2,
+    "invalid_draft": 2,
+    "invalid_text": 2,
+    "unsupported_draft_version": 2,
+    "draft_pr_mismatch": 2,
+    "approve_conflicts_event": 2,
+    "body_too_large": 2,
+    "not_found": 10,
+    "vetoed": 11,
+    "tool_missing": 12,
+    "lower_contract_mismatch": 12,
+    "audit_unavailable": 12,
+    "audit_failed": 12,
+    "state_unsafe": 12,
+    "invalid_position": 12,
+    "outcome_unknown": 12,
+    "outcome_partial": 12,
+    "quick_action_ran": 12,
+    "approved_stale_head": 12,
+    "auth_required": 12,
+    "permission_denied": 12,
+    "rate_limited": 12,
+    "upstream_error": 12,
+    "network_error": 12,
+    "host_rejected": 12,
+    "unsupported_host_version": 12,
+    "wrong_host_response": 12,
+    "confirmation_required": 13,
+    "escalated": 13,
+    "refused": 20,
+}
 REFUSAL_REASONS = frozenset(
-    {"stale_head", "stale_base", "auto_approve_disabled", "auto_approve_reanchored", "not_open",
-     "plan_changed", "self_approval", "drafts_present", "pending_review_exists", "not_resolvable",
-     "too_large", "unknown_host"}
-)  # fmt: skip
+    {
+        "stale_head",
+        "stale_base",
+        "auto_approve_disabled",
+        "auto_approve_reanchored",
+        "not_open",
+        "plan_changed",
+        "self_approval",
+        "drafts_present",
+        "pending_review_exists",
+        "not_resolvable",
+        "too_large",
+        "unknown_host",
+    }
+)
 FIXED_LANDED_RETRY: dict[str, tuple[bool | None, str]] = {
     **dict.fromkeys(
-        ("tool_missing", "audit_unavailable", "state_unsafe", "invalid_position", "auth_required",
-         "permission_denied", "rate_limited", "upstream_error", "network_error",
-         "unsupported_host_version", "wrong_host_response"),
+        (
+            "tool_missing",
+            "audit_unavailable",
+            "state_unsafe",
+            "invalid_position",
+            "auth_required",
+            "permission_denied",
+            "rate_limited",
+            "upstream_error",
+            "network_error",
+            "unsupported_host_version",
+            "wrong_host_response",
+        ),
         (False, "same_command"),
     ),
     "outcome_unknown": (None, "same_command"),
     "quick_action_ran": (True, "none"),
     "approved_stale_head": (True, "none"),
-}  # fmt: skip
+}
 WRITE_PAIRS = {(True, "none"), (False, "same_command"), (False, "new_key"), (None, "same_command")}
 # Codes that come from forgectl: a fault's error carries forgectl's object in ``lower_error``.
 LOWER_CODES = frozenset(
-    {"not_found", "outcome_unknown", "outcome_partial", "quick_action_ran", "approved_stale_head",
-     "auth_required", "permission_denied", "rate_limited", "upstream_error", "network_error",
-     "host_rejected", "unsupported_host_version", "wrong_host_response", "invalid_position"}
-)  # fmt: skip
+    {
+        "not_found",
+        "outcome_unknown",
+        "outcome_partial",
+        "quick_action_ran",
+        "approved_stale_head",
+        "auth_required",
+        "permission_denied",
+        "rate_limited",
+        "upstream_error",
+        "network_error",
+        "host_rejected",
+        "unsupported_host_version",
+        "wrong_host_response",
+        "invalid_position",
+    }
+)
 LANDED_AUDIT = frozenset({"posted", "approved", "resolved", "unresolved", "quick_action_ran"})
 BACKENDS = ("github", "gitlab")
-MOVED_REASONS = ("changed", "file_removed", "diff_unavailable", "base_changed",
-                 "invalid_position", "files_incomplete")  # fmt: skip
+MOVED_REASONS = (
+    "changed",
+    "file_removed",
+    "diff_unavailable",
+    "base_changed",
+    "invalid_position",
+    "files_incomplete",
+)
 MOVED_TEXT = {
     "changed": "the commented line changed after this review was drafted",
     "file_removed": "the file was deleted or renamed after this review was drafted",
@@ -146,8 +212,10 @@ FORBIDDEN_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 FENCE_RE = re.compile(r"(?:`{3,}|~{3,})([^`~\n]*)")
 INVISIBLE_POINTS = (
     {0x034F, 0x17B4, 0x17B5, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}
-    | set(range(0x180B, 0x1810)) | set(range(0xFE00, 0xFE10)) | set(range(0xE0100, 0xE01F0))
-)  # fmt: skip
+    | set(range(0x180B, 0x1810))
+    | set(range(0xFE00, 0xFE10))
+    | set(range(0xE0100, 0xE01F0))
+)
 MARKED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
@@ -219,8 +287,13 @@ def check_mention_name(value: str) -> str:
 
 def check_hook(value: str) -> str:
     name, sep, cmd = value.partition("=")
-    if not sep or name not in ("pre-post", "post-post") or not cmd or "\x00" in cmd \
-            or SURROGATE_RE.search(cmd):  # fmt: skip
+    if (
+        not sep
+        or name not in ("pre-post", "post-post")
+        or not cmd
+        or "\x00" in cmd
+        or SURROGATE_RE.search(cmd)
+    ):
         raise GrammarError("invalid hook (expected <name>=<cmd> with name pre-post or post-post)")
     return value
 
@@ -239,9 +312,11 @@ def check_since(value: str) -> str:
     if not (
         re.fullmatch(
             r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
-            r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})", value)
+            r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})",
+            value,
+        )
         or re.fullmatch(r"[0-9]{1,12}[smhd]", value)
-    ):  # fmt: skip
+    ):
         raise GrammarError("invalid --since (RFC 3339 with an offset or Z, or a duration)")
     return value
 
@@ -339,15 +414,22 @@ class Fail(Exception):
             raise ValueError(f"write {write!r} is not a pair a write can report")
         self.code, self.message, self.reason = code, message, reason
         self.fields = {
-            "details": details, "retry_after": retry_after, "lower_error": lower_error,
-            "hook": hook, "hook_stderr": (hook_stderr or "")[:4096] if hook else None,
-            "escalated_by": escalated_by, "escalated_hooks": escalated_hooks,
+            "details": details,
+            "retry_after": retry_after,
+            "lower_error": lower_error,
+            "hook": hook,
+            "hook_stderr": (hook_stderr or "")[:4096] if hook else None,
+            "escalated_by": escalated_by,
+            "escalated_hooks": escalated_hooks,
             "decision_ids": list(decision_ids or []),
-        }  # fmt: skip
+        }
         self.landed, self.retry = landed_retry(
-            code, details=details, backend=backend, from_forgectl=from_forgectl,
+            code,
+            details=details,
+            backend=backend,
+            from_forgectl=from_forgectl,
             write=None if write is None else (write[0], write[1]),
-        )  # fmt: skip
+        )
         self.document = document
 
     @property
@@ -355,8 +437,16 @@ class Fail(Exception):
         return EXIT_BY_CODE[self.code]
 
     def envelope(self) -> dict[str, Any]:
-        return {"error": {"code": self.code, "message": self.message, "reason": self.reason,
-                          "landed": self.landed, "retry": self.retry, **self.fields}}  # fmt: skip
+        return {
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "reason": self.reason,
+                "landed": self.landed,
+                "retry": self.retry,
+                **self.fields,
+            }
+        }
 
 
 def usage(message: str, code: str = "usage") -> Fail:
@@ -367,8 +457,13 @@ def refused(
     reason: str, message: str, details: dict[str, Any] | None = None, lower: bool = False
 ) -> Fail:
     lower_error = {"would_refuse": {"reason": reason, "message": message, "details": details}}
-    return Fail("refused", message, reason=reason, details=details,
-                lower_error=lower_error if lower else None)  # fmt: skip
+    return Fail(
+        "refused",
+        message,
+        reason=reason,
+        details=details,
+        lower_error=lower_error if lower else None,
+    )
 
 
 def dumps(data: Any) -> str:
@@ -394,23 +489,32 @@ _COMMON: dict[str, tuple[str, Callable[[str], str]]] = {
 }
 # command path -> (positional names, bool flags, value flags, required value flags)
 COMMANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, Any], tuple[str, ...]]] = {
-    "review": (("pr",), ("--approve",),
-               {"--draft-file": ("once", check_any), "--reanchor-to": ("once", check_sha),
-                **_COMMON}, ("--draft-file",)),
+    "review": (
+        ("pr",),
+        ("--approve",),
+        {"--draft-file": ("once", check_any), "--reanchor-to": ("once", check_sha), **_COMMON},
+        ("--draft-file",),
+    ),
     "comment": (("pr",), (), {"--body-file": ("once", check_any), **_COMMON}, ("--body-file",)),
-    "reply": (("pr",), (), {"--to": ("once", check_reply_target),
-                            "--body-file": ("once", check_any), **_COMMON},
-              ("--to", "--body-file")),
-    "approve": (("pr",), (), {"--body-file": ("once", check_any),
-                              "--expected-base": ("once", check_branch), **_COMMON}, ()),
+    "reply": (
+        ("pr",),
+        (),
+        {"--to": ("once", check_reply_target), "--body-file": ("once", check_any), **_COMMON},
+        ("--to", "--body-file"),
+    ),
+    "approve": (
+        ("pr",),
+        (),
+        {"--body-file": ("once", check_any), "--expected-base": ("once", check_branch), **_COMMON},
+        (),
+    ),
     "resolve": (("pr",), (), {"--thread": ("list", check_thread)}, ("--thread",)),
     "unresolve": (("pr",), (), {"--thread": ("list", check_thread)}, ("--thread",)),
     "draft check": ((), (), {}, ()),
-    "draft new": (("pr",), (), {"--event": ("once", check_any), "--from": ("once", check_any)},
-                  ()),
+    "draft new": (("pr",), (), {"--event": ("once", check_any), "--from": ("once", check_any)}, ()),
     "export": ((), ("--log",), {"--since": ("once", check_since)}, ()),
     "validate": ((), (), {}, ()),
-}  # fmt: skip
+}
 POSTING = ("review", "comment", "reply", "approve")
 NEG_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
 
@@ -542,11 +646,19 @@ def has_flag(argv: list[str], flag: str) -> bool:
     return flag in head
 
 
-VALUE_FLAGS = set(GLOBAL_VALUE) | {
-    f for spec in COMMANDS.values() for f in spec[2]
-}  # fmt: skip
-VALUELESS_FLAGS = {"--approve", "--dry-run", "--help", "--json", "--log", "--quiet", "--verbose",
-                   "--version", "--yes", "-h"}  # fmt: skip
+VALUE_FLAGS = set(GLOBAL_VALUE) | {f for spec in COMMANDS.values() for f in spec[2]}
+VALUELESS_FLAGS = {
+    "--approve",
+    "--dry-run",
+    "--help",
+    "--json",
+    "--log",
+    "--quiet",
+    "--verbose",
+    "--version",
+    "--yes",
+    "-h",
+}
 COMMANDS_WITH_PR = {"review", "comment", "reply", "approve", "resolve", "unresolve"}
 
 
@@ -626,12 +738,20 @@ def stream_is_tty(stream: Any) -> bool:
 class RunContext:
     def __init__(self, actor: str, source: str, stdin_tty: bool, interactive: bool) -> None:
         self.actor, self.source, self.stdin_tty, self.interactive = (
-            actor, source, stdin_tty, interactive,
-        )  # fmt: skip
+            actor,
+            source,
+            stdin_tty,
+            interactive,
+        )
 
 
-INPUT_ATTR = {"review": "--draft-file", "comment": "--body-file", "reply": "--body-file",
-              "approve": "--body-file", "draft new": "--from"}  # fmt: skip
+INPUT_ATTR = {
+    "review": "--draft-file",
+    "comment": "--body-file",
+    "reply": "--body-file",
+    "approve": "--body-file",
+    "draft new": "--from",
+}
 
 
 def reads_stdin(args: Args) -> bool:
@@ -651,8 +771,10 @@ def resolve_run(args: Args, me_name: str) -> RunContext:
     if flag is not None:
         actor, source = flag, "flag"
     elif stdin_tty:
-        actor, source = (f"human:{me_name}" if NAME_RE.fullmatch(me_name) else "human:unknown",
-                         "tty")  # fmt: skip
+        actor, source = (
+            f"human:{me_name}" if NAME_RE.fullmatch(me_name) else "human:unknown",
+            "tty",
+        )
     else:
         actor, source = "auto:unknown", "default"
     human = actor.startswith("human:")
@@ -730,9 +852,12 @@ def parse_document(raw: bytes) -> Any:
     failure: str
     try:
         return json.loads(
-            raw.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_constant,
-            parse_float=_float, parse_int=_int,
-        )  # fmt: skip
+            raw.decode("utf-8"),
+            object_pairs_hook=_pairs,
+            parse_constant=_constant,
+            parse_float=_float,
+            parse_int=_int,
+        )
     except UnicodeDecodeError:
         failure = "draft is not valid UTF-8"
     except Refused as exc:
@@ -792,8 +917,10 @@ def is_blank_text(text: str) -> bool:
 def suggestion_fence(normalized: str) -> bool:
     def info(segment: str) -> bool:
         decoded = html.unescape(segment).replace("\\", "").lstrip()
-        return decoded[:10].translate({ord(c): ord(c) + 32 for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}) \
-            == "suggestion"  # fmt: skip
+        return (
+            decoded[:10].translate({ord(c): ord(c) + 32 for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"})
+            == "suggestion"
+        )
 
     return any(info(m.group(1)) for m in FENCE_RE.finditer(normalized))
 
@@ -827,8 +954,17 @@ def check_object(value: Any, pointer: str, issues: Issues, allowed: Any, require
     return value
 
 
-def check_text(value: Any, pointer: str, issues: Issues, *, max_bytes: int, non_empty: bool = False,
-               blank_ok: bool = True, visible: bool = False, one_line: bool = False) -> None:  # fmt: skip
+def check_text(
+    value: Any,
+    pointer: str,
+    issues: Issues,
+    *,
+    max_bytes: int,
+    non_empty: bool = False,
+    blank_ok: bool = True,
+    visible: bool = False,
+    one_line: bool = False,
+) -> None:
     if type(value) is not str:
         issues.add(pointer, "must be a string")
     elif non_empty and (not value or (not blank_ok and not value.strip())):
@@ -862,8 +998,15 @@ def check_finding(value: Any, pointer: str, issues: Issues, seen: set[str]) -> N
         else:
             seen.add(ident)
     if "path" in finding:
-        check_text(finding["path"], f"{pointer}/path", issues, max_bytes=MAX_PATH_BYTES,
-                   non_empty=True, blank_ok=False, one_line=True)  # fmt: skip
+        check_text(
+            finding["path"],
+            f"{pointer}/path",
+            issues,
+            max_bytes=MAX_PATH_BYTES,
+            non_empty=True,
+            blank_ok=False,
+            one_line=True,
+        )
     line = finding.get("line")
     file_level = "line" in finding and line is None
     is_int = type(line) is int
@@ -901,8 +1044,14 @@ def check_finding(value: Any, pointer: str, issues: Issues, seen: set[str]) -> N
         elif not ONE_LINE_RE.fullmatch(title):
             issues.add(f"{pointer}/title", "must be one line")
     if "body" in finding:
-        check_text(finding["body"], f"{pointer}/body", issues, max_bytes=MAX_TEXT_BYTES,
-                   non_empty=True, visible=True)  # fmt: skip
+        check_text(
+            finding["body"],
+            f"{pointer}/body",
+            issues,
+            max_bytes=MAX_TEXT_BYTES,
+            non_empty=True,
+            visible=True,
+        )
     if "suggestion" in finding and not file_level:
         if side_ok and finding.get("side") == "left":
             issues.add(f"{pointer}/suggestion", "is not allowed on side left")
@@ -949,10 +1098,24 @@ def check_unanchored(value: Any, pointer: str, issues: Issues, seen: set[str]) -
 
 def validate_document(document: Any) -> list[dict[str, str]]:
     issues = Issues()
-    top = {"schema_version", "draft_id", "pr", "anchor", "event", "body", "findings",
-           "unanchored", "meta"}  # fmt: skip
-    root = check_object(document, "", issues, top,
-                        ("schema_version", "draft_id", "pr", "anchor", "event", "body", "findings"))  # fmt: skip
+    top = {
+        "schema_version",
+        "draft_id",
+        "pr",
+        "anchor",
+        "event",
+        "body",
+        "findings",
+        "unanchored",
+        "meta",
+    }
+    root = check_object(
+        document,
+        "",
+        issues,
+        top,
+        ("schema_version", "draft_id", "pr", "anchor", "event", "body", "findings"),
+    )
     if root is None:
         return issues.items
     if "schema_version" in root:
@@ -961,8 +1124,9 @@ def validate_document(document: Any) -> list[dict[str, str]]:
             issues.add("/schema_version", "must be an integer")
         elif version != 1:
             issues.add("/schema_version", "is not a supported version")
-    if "draft_id" in root and not (type(root["draft_id"]) is str
-                                   and DRAFT_ID_RE.fullmatch(root["draft_id"])):  # fmt: skip
+    if "draft_id" in root and not (
+        type(root["draft_id"]) is str and DRAFT_ID_RE.fullmatch(root["draft_id"])
+    ):
         issues.add("/draft_id", "is not in the required form")
     if "pr" in root:
         pr = root["pr"]
@@ -1052,25 +1216,35 @@ def text_issues(document: Any) -> list[dict[str, str]]:
     return controls + fences
 
 
-TEXT_KIND_MESSAGES = {"control_character": "control character or lone surrogate",
-                      "suggestion_fence": "suggestion fence"}  # fmt: skip
+TEXT_KIND_MESSAGES = {
+    "control_character": "control character or lone surrogate",
+    "suggestion_fence": "suggestion fence",
+}
 
 
 def parse_draft(raw: bytes) -> dict[str, Any]:
     document = parse_document(raw)
-    if isinstance(document, dict) and type(document.get("schema_version")) is int \
-            and document["schema_version"] != 1:  # fmt: skip
-        raise Fail("unsupported_draft_version",
-                   "unsupported draft schema_version (supported: 1)", details={"supported": [1]})  # fmt: skip
+    if (
+        isinstance(document, dict)
+        and type(document.get("schema_version")) is int
+        and document["schema_version"] != 1
+    ):
+        raise Fail(
+            "unsupported_draft_version",
+            "unsupported draft schema_version (supported: 1)",
+            details={"supported": [1]},
+        )
     errors = validate_document(document)
     if errors:
         raise invalid_draft(errors)
     issues = text_issues(document)
     if issues:
         first = issues[0]
-        raise Fail("invalid_text",
-                   f"invalid draft text: {TEXT_KIND_MESSAGES[first['kind']]} (at {first['pointer']})",
-                   details=dict(first))  # fmt: skip
+        raise Fail(
+            "invalid_text",
+            f"invalid draft text: {TEXT_KIND_MESSAGES[first['kind']]} (at {first['pointer']})",
+            details=dict(first),
+        )
     return document  # type: ignore[no-any-return]
 
 
@@ -1095,8 +1269,13 @@ def check_result(raw: bytes) -> dict[str, Any]:
         omitted = True
     cap_at = len(entries)
     for issue in text_issues(document):
-        entries.append({"pointer": issue["pointer"],
-                        "message": TEXT_KIND_MESSAGES[issue["kind"]], "kind": issue["kind"]})  # fmt: skip
+        entries.append(
+            {
+                "pointer": issue["pointer"],
+                "message": TEXT_KIND_MESSAGES[issue["kind"]],
+                "kind": issue["kind"],
+            }
+        )
     room = MAX_REPORTED_ERRORS
     over = inline_count(document) > MAX_INLINE_COMMENTS
     if over:
@@ -1105,11 +1284,15 @@ def check_result(raw: bytes) -> dict[str, Any]:
         entries = entries[:room]
         omitted = True
     if over:
-        entries.insert(min(cap_at, len(entries)), {
-            "pointer": "/findings", "kind": None,
-            "message": f"has more than {MAX_INLINE_COMMENTS} findings with a line; forgectl "
-                       f"accepts at most {MAX_INLINE_COMMENTS} inline comments in one review",
-        })  # fmt: skip
+        entries.insert(
+            min(cap_at, len(entries)),
+            {
+                "pointer": "/findings",
+                "kind": None,
+                "message": f"has more than {MAX_INLINE_COMMENTS} findings with a line; forgectl "
+                f"accepts at most {MAX_INLINE_COMMENTS} inline comments in one review",
+            },
+        )
     if omitted:
         entries.append({"pointer": "", "message": OMITTED, "kind": None})
     return result_doc(document, entries)
@@ -1124,8 +1307,13 @@ def result_doc(document: Any, entries: list[dict[str, Any]]) -> dict[str, Any]:
         draft_id = d if type(d) is str and DRAFT_ID_RE.fullmatch(d) else None
         f = document.get("findings")
         findings = len(f) if isinstance(f, list) else None
-    return {"valid": not entries, "schema_version": version, "draft_id": draft_id,
-            "findings": findings, "errors": entries}  # fmt: skip
+    return {
+        "valid": not entries,
+        "schema_version": version,
+        "draft_id": draft_id,
+        "findings": findings,
+        "errors": entries,
+    }
 
 
 # --- rendering (a small stand-in for assemble/render/neutralize/mentions) ----------------------
@@ -1181,8 +1369,14 @@ def code_span(text: str) -> str:
     return f"{ticks} {text} {ticks}"
 
 
-def finding_text(f: dict[str, Any], neut: Neutralizer, backend: str, *, applicable: bool,
-                 degraded_note: str | None = None) -> str:  # fmt: skip
+def finding_text(
+    f: dict[str, Any],
+    neut: Neutralizer,
+    backend: str,
+    *,
+    applicable: bool,
+    degraded_note: str | None = None,
+) -> str:
     parts = [p for p in (f.get("severity"), (f.get("title") or "").strip() or None) if p]
     prefix = ""
     if parts:
@@ -1246,7 +1440,7 @@ def plan_sha256(plan: dict[str, Any]) -> str:
 
 
 def canonical_pr(text: str) -> str:
-    """The ``host/path#N`` form of a PR argument; ``invalid_pr`` when forgectl could not parse it."""
+    """The ``host/path#N`` form of a PR argument (``invalid_pr`` when forgectl could not)."""
     m = re.fullmatch(r"https://([^/]+)/(.+?)/pull/([1-9][0-9]*)(?:/.*)?", text)
     if m:
         return f"{m.group(1).lower()}/{m.group(2)}#{m.group(3)}"
@@ -1273,8 +1467,12 @@ class World:
         found = self.lookup(text)
         if found is None:
             pr = canonical_pr(text)
-            raise Fail("not_found", "no such PR", details={"what": "pr", "id": pr},
-                       lower_error={"code": "not_found", "message": "no such PR"})  # fmt: skip
+            raise Fail(
+                "not_found",
+                "no such PR",
+                details={"what": "pr", "id": pr},
+                lower_error={"code": "not_found", "message": "no such PR"},
+            )
         return found
 
 
@@ -1319,8 +1517,15 @@ def thread_id(n: int, i: int) -> str:
 class Review:
     """One ``review`` run: the order of docs/interface.md, Review order."""
 
-    def __init__(self, run: fakecommon.FakeRun, args: Args, ctx: RunContext, world: World,
-                 data: dict[str, Any], fault: dict[str, Any] | None) -> None:  # fmt: skip
+    def __init__(
+        self,
+        run: fakecommon.FakeRun,
+        args: Args,
+        ctx: RunContext,
+        world: World,
+        data: dict[str, Any],
+        fault: dict[str, Any] | None,
+    ) -> None:
         self.run, self.args, self.ctx, self.world, self.data = run, args, ctx, world, data
         self.fault = fault
         self.dry_run = "--dry-run" in args.flags
@@ -1340,8 +1545,11 @@ class Review:
         if data["pr"].lower() != pr["pr"].lower():
             other = self.world.lookup(data["pr"]) if DRAFT_PR_RE.fullmatch(data["pr"]) else None
             if other is None or other.get("pr_id") != pr.get("pr_id"):
-                raise Fail("draft_pr_mismatch", "the draft is for another pull request",
-                           details={"draft_pr": data["pr"][:1024], "pr": pr["pr"]})  # fmt: skip
+                raise Fail(
+                    "draft_pr_mismatch",
+                    "the draft is for another pull request",
+                    details={"draft_pr": data["pr"][:1024], "pr": pr["pr"]},
+                )
         if pr["state"] != "open":
             raise refused("not_open", "the pull request is not open", {"state": pr["state"]})
         anchor = data["anchor"]
@@ -1350,11 +1558,17 @@ class Review:
         self.head_b = self.reanchor_to or self.head_a
         if pr["head_sha"] != self.head_b:
             hint = "" if self.reanchor_to else "; rerun with --reanchor-to <head>"
-            raise refused("stale_head", "the head moved after this review was drafted" + hint,
-                          {"head_sha": pr["head_sha"]})  # fmt: skip
+            raise refused(
+                "stale_head",
+                "the head moved after this review was drafted" + hint,
+                {"head_sha": pr["head_sha"]},
+            )
         if pr["base_ref"] != anchor["base_ref"]:
-            raise refused("stale_base", "the base branch was retargeted; this review needs a new draft",
-                          {"base_ref": pr["base_ref"]})  # fmt: skip
+            raise refused(
+                "stale_base",
+                "the base branch was retargeted; this review needs a new draft",
+                {"base_ref": pr["base_ref"]},
+            )
         expected = self.args.get("--expected-head")
         if expected is not None and expected != self.head_b:
             raise refused(
@@ -1367,16 +1581,23 @@ class Review:
         if not (self.actor.startswith("auto:") and self.approving):
             return
         if not self.world.config.get("allow_auto_approve", False):
-            raise refused("auto_approve_disabled",
-                          "automatic approval is not enabled for this repository (allow_auto_approve)")  # fmt: skip
+            raise refused(
+                "auto_approve_disabled",
+                "automatic approval is not enabled for this repository (allow_auto_approve)",
+            )
         if not self.decision_ids:
-            raise refused("auto_approve_disabled",
-                          "an automatic approval needs a --decision-id from the caller")  # fmt: skip
+            raise refused(
+                "auto_approve_disabled",
+                "an automatic approval needs a --decision-id from the caller",
+            )
         if expected is None:
             raise usage("--expected-head is required to approve as an automatic actor")
         if self.head_a != self.head_b:
-            raise refused("auto_approve_reanchored",
-                          "an automatic approval cannot approve a re-anchored draft: the gate saw the old head")  # fmt: skip
+            raise refused(
+                "auto_approve_reanchored",
+                "an automatic approval cannot approve a re-anchored draft: "
+                "the gate saw the old head",
+            )
 
     # step 3: re-anchoring and the left-side check --------------------------------------------
     def reanchor(self) -> None:
@@ -1430,23 +1651,26 @@ class Review:
         findings = data["findings"]
         inline = [f for f in findings if f["line"] is not None and f["id"] not in self.moves]
         if len(inline) > MAX_INLINE_COMMENTS:
-            raise Fail("usage", "the review would post more than 200 inline comments, the most "
-                       "forgectl accepts in one review",
-                       details={"limit": MAX_INLINE_COMMENTS, "inline_comments": len(inline)})  # fmt: skip
+            raise Fail(
+                "usage",
+                "the review would post more than 200 inline comments, the most "
+                "forgectl accepts in one review",
+                details={"limit": MAX_INLINE_COMMENTS, "inline_comments": len(inline)},
+            )
         self.inline = inline
         self.file_level = [f for f in findings if f["line"] is None]
         moved = [f for f in findings if f["id"] in self.moves]
         self.moved = [{"id": f["id"], "reason": self.moves[f["id"]]} for f in moved]
         # attribution line, then the parts, then the marker
         sha12 = head[:12]
-        me = self.run.scenario.get("me_name", "reviewer")
         if self.actor.startswith("human:"):
-            attribution = (f"Drafted with AI assistance · posted by `{self.actor[6:]}` "
-                           f"after review · {sha12}")  # fmt: skip
+            attribution = (
+                f"Drafted with AI assistance · posted by `{self.actor[6:]}` after review · {sha12}"
+            )
         else:
-            attribution = (f"Posted automatically under policy `{self.actor[5:]}` · "
-                           f"no human review · {sha12}")  # fmt: skip
-        del me
+            attribution = (
+                f"Posted automatically under policy `{self.actor[5:]}` · no human review · {sha12}"
+            )
         attribution = neut.mentions(attribution)
         parts: list[str] = []
         if data["body"].strip():
@@ -1454,22 +1678,46 @@ class Review:
         if self.file_level:
             entries = ["### File-level findings"]
             for f in self.file_level:
-                entries.append(code_span(neut.untrusted(f["path"])) + "\n\n"
-                               + finding_text(f, neut, self.backend, applicable=False).rstrip("\n"))  # fmt: skip
+                entries.append(
+                    code_span(neut.untrusted(f["path"]))
+                    + "\n\n"
+                    + finding_text(f, neut, self.backend, applicable=False).rstrip("\n")
+                )
             parts.append("\n\n".join(entries))
         tail = []
         for f in moved:
-            where = f"{f['path']}:{f['line']}" + (f"-{f['line']}" if False else "")
-            tail.append(code_span(neut.untrusted(where)) + f" (at {self.head_a[:12]}) — "
-                        + MOVED_TEXT[self.moves[f["id"]]] + "\n\n"
-                        + finding_text(f, neut, self.backend, applicable=False,
-                                       degraded_note="Suggestion shown as code: this finding could not be posted inline.").rstrip("\n"))  # fmt: skip
+            where = f"{f['path']}:" + (
+                f"{f['start_line']}-{f['line']}" if f.get("start_line") else str(f["line"])
+            )
+            tail.append(
+                code_span(neut.untrusted(where))
+                + (" (left)" if f.get("side") == "left" else "")
+                + f" (at {self.head_a[:12]}) — "
+                + MOVED_TEXT[self.moves[f["id"]]]
+                + "\n\n"
+                + finding_text(
+                    f,
+                    neut,
+                    self.backend,
+                    applicable=False,
+                    degraded_note=MOVED_NOTE,
+                ).rstrip("\n")
+            )
         for entry in data.get("unanchored", []):
             f = entry["finding"]
-            tail.append(code_span(neut.untrusted(f["path"])) + f" (at {entry['head_sha'][:12]}) — "
-                        + MOVED_TEXT[entry["reason"]] + "\n\n"
-                        + finding_text(f, neut, self.backend, applicable=False,
-                                       degraded_note="Suggestion shown as code: this finding could not be posted inline.").rstrip("\n"))  # fmt: skip
+            tail.append(
+                code_span(neut.untrusted(f["path"]))
+                + f" (at {entry['head_sha'][:12]}) — "
+                + MOVED_TEXT[entry["reason"]]
+                + "\n\n"
+                + finding_text(
+                    f,
+                    neut,
+                    self.backend,
+                    applicable=False,
+                    degraded_note=MOVED_NOTE,
+                ).rstrip("\n")
+            )
         if tail:
             parts.append("\n\n".join(["### Findings that could not be anchored", *tail]))
         body = attribution + "\n\n" + ("---\n\n" + "\n\n".join(parts) + "\n\n" if parts else "")
@@ -1481,12 +1729,24 @@ class Review:
             reason = degrade_reason(f) if f.get("suggestion") is not None else None
             if reason:
                 self.degraded.append({"id": f["id"], "reason": reason})
-            text = finding_text(f, neut, self.backend, applicable=reason is None,
-                                degraded_note="Suggestion shown as code: it cannot be posted as an applicable suggestion safely.")  # fmt: skip
+            text = finding_text(
+                f,
+                neut,
+                self.backend,
+                applicable=reason is None,
+                degraded_note=DEGRADED_NOTE,
+            )
             bodies.append((f"inline:{f['id']}", text.rstrip("\n") + "\n\n" + MARKER))
-            inline_comments.append({"finding_id": f["id"], "path": f["path"], "line": f["line"],
-                                    "start_line": f.get("start_line"),
-                                    "side": f.get("side", "right"), "role": f"inline:{f['id']}"})  # fmt: skip
+            inline_comments.append(
+                {
+                    "finding_id": f["id"],
+                    "path": f["path"],
+                    "line": f["line"],
+                    "start_line": f.get("start_line"),
+                    "side": f.get("side", "right"),
+                    "role": f"inline:{f['id']}",
+                }
+            )
         self.neutralized_lines = self.markers_removed = 0
         final = []
         for role, text in bodies:
@@ -1498,12 +1758,22 @@ class Review:
         self.inline_comments = inline_comments
         self.mentions_neutralized = neut.names[:100]
         self.follow_ups = self.follow_up_plan()
-        self.plan_hash = plan_sha256({
-            "pr": pr["pr"], "action": "review", "event": self.event, "head_sha": head,
-            "base_ref": data["anchor"]["base_ref"], "dedupe_key": key, "to": None,
-            "actor": self.actor, "decision_id": self.decision_ids, "bodies": final,
-            "inline_comments": inline_comments, "follow_ups": self.follow_ups,
-        })  # fmt: skip
+        self.plan_hash = plan_sha256(
+            {
+                "pr": pr["pr"],
+                "action": "review",
+                "event": self.event,
+                "head_sha": head,
+                "base_ref": data["anchor"]["base_ref"],
+                "dedupe_key": key,
+                "to": None,
+                "actor": self.actor,
+                "decision_id": self.decision_ids,
+                "bodies": final,
+                "inline_comments": inline_comments,
+                "follow_ups": self.follow_ups,
+            }
+        )
 
     def follow_up_plan(self) -> list[dict[str, Any]]:
         setting = self.world.config.get("gitlab_resolve_body_thread", "non_blocking")
@@ -1514,10 +1784,20 @@ class Review:
         return [{"action": "resolve", "thread_id": None}]
 
     def command(self) -> list[str]:
-        out = ["forgectl", "review", self.pr["pr"], "--file", "-", f"--expected-head={self.head_b}",
-               f"--expected-base={self.data['anchor']['base_ref']}", f"--dedupe-key={self.key}",
-               "--json", "--yes", f"--actor={self.actor}",
-               *(f"--decision-id={d}" for d in self.decision_ids)]  # fmt: skip
+        out = [
+            "forgectl",
+            "review",
+            self.pr["pr"],
+            "--file",
+            "-",
+            f"--expected-head={self.head_b}",
+            f"--expected-base={self.data['anchor']['base_ref']}",
+            f"--dedupe-key={self.key}",
+            "--json",
+            "--yes",
+            f"--actor={self.actor}",
+            *(f"--decision-id={d}" for d in self.decision_ids),
+        ]
         if "forgectl" in self.override:
             out.append("--override-escalation")
         return out
@@ -1526,21 +1806,36 @@ class Review:
     def precheck(self, entry: dict[str, Any] | None) -> None:
         pr = self.pr
         if self.backend == "gitlab" and pr.get("drafts"):
-            raise refused("drafts_present", "the account has unpublished draft notes on the MR",
-                          {"count": pr["drafts"]}, lower=True)  # fmt: skip
+            raise refused(
+                "drafts_present",
+                "the account has unpublished draft notes on the MR",
+                {"count": pr["drafts"]},
+                lower=True,
+            )
         if self.event == "approve" and pr.get("author_is_me"):
-            raise refused("self_approval", "the PR's author is the authenticated user",
-                          {"basis": "authenticated"}, lower=True)  # fmt: skip
+            raise refused(
+                "self_approval",
+                "the PR's author is the authenticated user",
+                {"basis": "authenticated"},
+                lower=True,
+            )
         if entry is not None and self.backend == "github" and entry["event"] != self.event:
             raise self.partial(entry, self.event)
 
     def partial(self, entry: dict[str, Any], failed: str) -> Fail:
         landed = {"ids": entry["ids"], "thread_ids": entry["thread_ids"]}
         details = {"landed": landed, "failed": failed}
-        return Fail("outcome_partial", "the requested state did not land", details=details,
-                    backend=self.backend,
-                    lower_error={"code": "outcome_partial", "message": "the requested state did not land",
-                                 "details": details})  # fmt: skip
+        return Fail(
+            "outcome_partial",
+            "the requested state did not land",
+            details=details,
+            backend=self.backend,
+            lower_error={
+                "code": "outcome_partial",
+                "message": "the requested state did not land",
+                "details": details,
+            },
+        )
 
     # step 9: the write -------------------------------------------------------------------------
     def write(self, state: dict[str, Any], *, tolerate: bool = False) -> dict[str, Any]:
@@ -1568,10 +1863,14 @@ class Review:
                 ids = [f"gh:rc:RC_{n}_{i}" for i in range(count)]
                 threads = []
                 review_id = f"gh:r:R_{n}"
-            entry = {"event": event, "review_id": override.get("review_id", review_id),
-                     "ids": override.get("ids", ids),
-                     "thread_ids": override.get("thread_ids", threads),
-                     "state_done": not stateful, "body_thread_resolved": None}  # fmt: skip
+            entry = {
+                "event": event,
+                "review_id": override.get("review_id", review_id),
+                "ids": override.get("ids", ids),
+                "thread_ids": override.get("thread_ids", threads),
+                "state_done": not stateful,
+                "body_thread_resolved": None,
+            }
             keys[key] = entry
             self.persist(state)
             if stateful and pr.get("state_step_fails"):
@@ -1611,7 +1910,6 @@ class Review:
         if self.reanchor_to is None:
             return None
         data = copy.deepcopy(self.data)
-        anchored = {f["id"] for f in self.data["findings"]}
         by_reanchor = {i: r for i, r in self.moves.items() if r != "invalid_position"}
         unanchored = list(data.get("unanchored", []))
         for f in self.data["findings"]:
@@ -1621,30 +1919,47 @@ class Review:
                 )
         data["findings"] = [f for f in data["findings"] if f["id"] not in by_reanchor]
         data["unanchored"] = unanchored
-        del anchored
         if not unanchored:
             data.pop("unanchored", None)
-        data["anchor"] = {"head_sha": self.head_b, "base_ref": self.pr["base_ref"],
-                          "base_sha": self.pr.get("base_sha"),
-                          "merge_base_sha": self.pr.get("merge_base_sha") if self.left_check else None}  # fmt: skip
+        data["anchor"] = {
+            "head_sha": self.head_b,
+            "base_ref": self.pr["base_ref"],
+            "base_sha": self.pr.get("base_sha"),
+            "merge_base_sha": self.pr.get("merge_base_sha") if self.left_check else None,
+        }
         return data
 
     def result(self, wrote: dict[str, Any] | None, hint: bool | None, dry: bool) -> dict[str, Any]:
-        dry_extra = {"ids": [], "thread_ids": [], "review_id": None, "follow_up_done": None,
-                     "head_verified": None, "body_thread_resolved": None, "body_thread_id": None,
-                     "already_posted": True if hint else None}  # fmt: skip
+        dry_extra = {
+            "ids": [],
+            "thread_ids": [],
+            "review_id": None,
+            "follow_up_done": None,
+            "head_verified": None,
+            "body_thread_resolved": None,
+            "body_thread_id": None,
+            "already_posted": True if hint else None,
+        }
         doc: dict[str, Any] = {
-            "pr": self.pr["pr"], "action": "review", "dry_run": dry, "event": self.event,
-            "draft_id": self.data["draft_id"], "dedupe_key": self.key, "head_sha": self.head_b,
-            "base_ref": self.data["anchor"]["base_ref"], "plan_sha256": self.plan_hash,
+            "pr": self.pr["pr"],
+            "action": "review",
+            "dry_run": dry,
+            "event": self.event,
+            "draft_id": self.data["draft_id"],
+            "dedupe_key": self.key,
+            "head_sha": self.head_b,
+            "base_ref": self.data["anchor"]["base_ref"],
+            "plan_sha256": self.plan_hash,
             "posted_inline": [f["id"] for f in self.inline],
             "moved": self.moved,
             "file_level": [f["id"] for f in self.file_level],
             "suggestions_degraded": self.degraded,
             "mentions_neutralized": self.mentions_neutralized,
-            "neutralized_lines": self.neutralized_lines, "markers_removed": self.markers_removed,
-            "warnings": [], "reanchored_draft": self.reanchored_draft(),
-        }  # fmt: skip
+            "neutralized_lines": self.neutralized_lines,
+            "markers_removed": self.markers_removed,
+            "warnings": [],
+            "reanchored_draft": self.reanchored_draft(),
+        }
         if dry:
             doc.update(dry_extra)
             doc["plan"] = {
@@ -1653,16 +1968,22 @@ class Review:
                 "inline_comments": self.inline_comments,
                 "commands": [self.command()],
                 "follow_ups": self.follow_ups,
-            }  # fmt: skip
+            }
             return doc
         assert wrote is not None
         resolved, thread = wrote.get("body_thread", (None, None))
         doc.update(
-            ids=wrote["ids"], thread_ids=wrote["thread_ids"], review_id=wrote["review_id"],
-            already_posted=wrote["already_posted"], follow_up_done=wrote["follow_up_done"],
-            head_verified=wrote["head_verified"], warnings=wrote["warnings"],
-            body_thread_resolved=resolved, body_thread_id=thread, plan=None,
-        )  # fmt: skip
+            ids=wrote["ids"],
+            thread_ids=wrote["thread_ids"],
+            review_id=wrote["review_id"],
+            already_posted=wrote["already_posted"],
+            follow_up_done=wrote["follow_up_done"],
+            head_verified=wrote["head_verified"],
+            warnings=wrote["warnings"],
+            body_thread_resolved=resolved,
+            body_thread_id=thread,
+            plan=None,
+        )
         return doc
 
 
@@ -1681,8 +2002,21 @@ def lands_by_default(spec: dict[str, Any], backend: str | None) -> bool:
 def fail_from(
     spec: dict[str, Any], backend: str | None, outcome: Callable[[], dict[str, Any]] | None = None
 ) -> Fail:
-    known = {"code", "message", "reason", "details", "retry_after", "lower_error", "write", "hook",
-             "hook_stderr", "escalated_by", "escalated_hooks", "decision_ids", "own"}  # fmt: skip
+    known = {
+        "code",
+        "message",
+        "reason",
+        "details",
+        "retry_after",
+        "lower_error",
+        "write",
+        "hook",
+        "hook_stderr",
+        "escalated_by",
+        "escalated_hooks",
+        "decision_ids",
+        "own",
+    }
     if unknown := set(spec) - known:
         raise ValueError(f"unknown error fields {sorted(unknown)}")
     code, message = spec["code"], spec.get("message", spec["code"])
@@ -1709,11 +2043,21 @@ def fail_from(
         kwargs["write"] = tuple(spec["write"])
     if lower is absent:
         lower = None
-    return Fail(code, message, reason=spec.get("reason"), details=details,
-                retry_after=spec.get("retry_after"), backend=backend, lower_error=lower,
-                hook=spec.get("hook"), hook_stderr=spec.get("hook_stderr"),
-                escalated_by=spec.get("escalated_by"), escalated_hooks=spec.get("escalated_hooks"),
-                decision_ids=spec.get("decision_ids"), **kwargs)  # fmt: skip
+    return Fail(
+        code,
+        message,
+        reason=spec.get("reason"),
+        details=details,
+        retry_after=spec.get("retry_after"),
+        backend=backend,
+        lower_error=lower,
+        hook=spec.get("hook"),
+        hook_stderr=spec.get("hook_stderr"),
+        escalated_by=spec.get("escalated_by"),
+        escalated_hooks=spec.get("escalated_hooks"),
+        decision_ids=spec.get("decision_ids"),
+        **kwargs,
+    )
 
 
 def validate_scenario(scenario: dict[str, Any]) -> None:
@@ -1784,8 +2128,14 @@ def apply_pre(run: fakecommon.FakeRun, fault: dict[str, Any]) -> None:
         time.sleep(min(float(fault["sleep"]), 60.0))
 
 
-def run_check(run: fakecommon.FakeRun, args: Args, json_mode: bool, quiet: bool,
-              stdin_bytes: bytes | None, fault: dict[str, Any] | None) -> int:  # fmt: skip
+def run_check(
+    run: fakecommon.FakeRun,
+    args: Args,
+    json_mode: bool,
+    quiet: bool,
+    stdin_bytes: bytes | None,
+    fault: dict[str, Any] | None,
+) -> int:
     if fault is not None:
         apply_pre(run, fault)
         if fault.get("hang"):
@@ -1808,27 +2158,31 @@ def run_check(run: fakecommon.FakeRun, args: Args, json_mode: bool, quiet: bool,
         if not quiet:
             fakecommon.write_text(sys.stderr, f"draft is valid ({doc['findings']} findings)\n")
         return 0
-    if not quiet or True:
+    if not quiet:
         lines = ["draft is invalid"] + [
             f"{e['pointer'] or '(document)'}: {e['message']}" for e in doc["errors"]
         ]
-        if not quiet:
-            fakecommon.write_text(sys.stderr, "".join(line + "\n" for line in lines))
+        fakecommon.write_text(sys.stderr, "".join(line + "\n" for line in lines))
     return 2
 
 
-def run_review(run: fakecommon.FakeRun, args: Args, ctx: RunContext, scenario: dict[str, Any],
-               raw_draft: bytes, fault: dict[str, Any] | None, json_mode: bool) -> int:  # fmt: skip
+def run_review(
+    run: fakecommon.FakeRun,
+    args: Args,
+    ctx: RunContext,
+    scenario: dict[str, Any],
+    raw_draft: bytes,
+    fault: dict[str, Any] | None,
+    json_mode: bool,
+) -> int:
     data = parse_draft(raw_draft)
     review = Review(run, args, ctx, World(scenario), data, fault)
     if review.approving and data["event"] == "request_changes":
         raise Fail("approve_conflicts_event", "--approve conflicts with a request_changes draft")
     if review.approving and ctx.actor.startswith("auto:") and args.get("--expected-head") is None:
         raise usage("--expected-head is required to approve as an automatic actor")
-    backend = None
-    found = review.world.lookup(args.positional[0]) if True else None
-    if found is not None:
-        backend = found["backend"]
+    found = review.world.lookup(args.positional[0])
+    backend = None if found is None else found["backend"]
     # a stage "read" fault replaces everything from the first forgectl read on
     if fault is not None and fault.get("stage", "call") == "read":
         apply_fault(run, fault, backend, json_mode, landing=None)
@@ -1845,24 +2199,31 @@ def run_review(run: fakecommon.FakeRun, args: Args, ctx: RunContext, scenario: d
                 apply_fault(run, call_fault, backend, json_mode, landing=None)
             expect = args.get("--expect-plan")
             if expect is not None and expect != review.plan_hash:
-                raise refused("plan_changed", "the plan changed since it was previewed",
-                              {"plan_sha256": review.plan_hash})  # fmt: skip
+                raise refused(
+                    "plan_changed",
+                    "the plan changed since it was previewed",
+                    {"plan_sha256": review.plan_hash},
+                )
             doc = review.result(None, hint, True)
             fakecommon.write_text(sys.stdout, dumps(doc) + "\n") if json_mode else None
             return 0
         expect = args.get("--expect-plan")
         if expect is not None and expect != review.plan_hash:
-            raise refused("plan_changed", "the plan changed since it was previewed",
-                          {"plan_sha256": review.plan_hash})  # fmt: skip
+            raise refused(
+                "plan_changed",
+                "the plan changed since it was previewed",
+                {"plan_sha256": review.plan_hash},
+            )
         if "--yes" not in args.flags:
             if ctx.interactive:
                 raise RuntimeError("the interactive confirmation dialog is not modeled")
-            raise Fail("confirmation_required",
-                       "confirmation required: run on a terminal to answer, or pass --yes")  # fmt: skip
+            raise Fail(
+                "confirmation_required",
+                "confirmation required: run on a terminal to answer, or pass --yes",
+            )
         install_write_signals(json_mode)
         review.persist = lambda st: save_state(run.state_dir, st)
         if call_fault is not None:
-
             box: dict[str, Any] = {}
 
             def land() -> None:
@@ -1886,8 +2247,10 @@ def install_write_signals(json_mode: bool) -> None:
     """A signal during the write: forgectl is signalled, its result is unknown (exit 12)."""
 
     def handler(signum: int, _frame: object) -> None:
-        err = Fail("outcome_unknown",
-                   f"interrupted by signal {signum} during the write; whether it posted is unknown")  # fmt: skip
+        err = Fail(
+            "outcome_unknown",
+            f"interrupted by signal {signum} during the write; whether it posted is unknown",
+        )
         if json_mode:
             fakecommon.write_text(sys.stdout, dumps(err.envelope()) + "\n")
         fakecommon.write_text(sys.stderr, f"{PROG}: {err.message}\n")
@@ -1897,15 +2260,20 @@ def install_write_signals(json_mode: bool) -> None:
         signal.signal(sig, handler)
 
 
-def apply_fault(run: fakecommon.FakeRun, fault: dict[str, Any], backend: str | None,
-                json_mode: bool, landing: Callable[[], None] | None,
-                outcome: Callable[[], dict[str, Any]] | None = None) -> None:  # fmt: skip
+def apply_fault(
+    run: fakecommon.FakeRun,
+    fault: dict[str, Any],
+    backend: str | None,
+    json_mode: bool,
+    landing: Callable[[], None] | None,
+    outcome: Callable[[], dict[str, Any]] | None = None,
+) -> None:
     """Do what the fault says: sleep, land, then hang, answer raw or raise its error."""
     apply_pre(run, fault)
     lands = fault.get("lands")
     if "error" in fault and lands is None:
         lands = lands_by_default(fault["error"], backend)
-    if landing is not None and (lands or (lands is None and fault.get("hang") and False)):
+    if landing is not None and lands:
         landing()
     if fault.get("hang"):
         run.hang()
@@ -1978,10 +2346,10 @@ def main(argv: list[str]) -> int:
                 host_text = pr_text.partition("/")[0]
             except Fail:
                 pr_text = args.positional[0]
-        mode = {"review": "dry_run" if "--dry-run" in args.flags else "write",
-                "draft check": "check"}.get(args.command, "write")  # fmt: skip
-        if args.command == "review" and False:
-            pass
+        mode = {
+            "review": "dry_run" if "--dry-run" in args.flags else "write",
+            "draft check": "check",
+        }.get(args.command, "write")
         record(stdin=stdin_text, command=args.command, pr=pr_text, host=host_text, mode=mode)
         if args.command not in ("review", "draft check"):
             fakecommon.write_text(

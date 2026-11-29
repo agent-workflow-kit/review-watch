@@ -46,9 +46,13 @@ def golden(name: str) -> Any:
 
 def sp(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["pr-comment", *args], capture_output=True, text=True, input=stdin, check=False,
+        ["pr-comment", *args],
+        capture_output=True,
+        text=True,
+        input=stdin,
+        check=False,
         stdin=None if stdin is not None else subprocess.DEVNULL,
-    )  # fmt: skip
+    )
 
 
 # --- the pin ----------------------------------------------------------------------------
@@ -73,7 +77,10 @@ def test_every_pinned_file_is_listed_and_unmodified() -> None:
 
 def _sibling() -> Path | None:
     candidates = [os.environ.get("PR_COMMENT_REPO")]
-    candidates += [str(REPO_ROOT.parent / "pr-comment"), str(REPO_ROOT.parent.parent / "pr-comment")]
+    candidates += [
+        str(REPO_ROOT.parent / "pr-comment"),
+        str(REPO_ROOT.parent.parent / "pr-comment"),
+    ]
     for text in candidates:
         if text and (Path(text) / ".git").exists():
             return Path(text)
@@ -137,9 +144,9 @@ def test_the_fakes_moved_reasons_and_text_kinds_equal_the_pinned_ones() -> None:
     assert set(fake_module().MOVED_REASONS) == set(defs["moved_reason"]["enum"])
     assert set(fake_module().TEXT_KIND_MESSAGES) == set(defs["text_kind"]["enum"])
     assert set(fake_module().SEVERITIES) == set(
-        load("pr-comment", "review-draft")["properties"]["findings"]["items"]["properties"]["severity"][
-            "enum"
-        ]
+        load("pr-comment", "review-draft")["properties"]["findings"]["items"]["properties"][
+            "severity"
+        ]["enum"]
     )
 
 
@@ -205,7 +212,9 @@ def test_the_review_result_and_its_dry_run_reproduce_the_goldens(
 
 
 def test_the_approving_dry_run_reproduces_the_golden(fake_tools: Toolbox, tmp_path: Path) -> None:
-    fp.install(fake_tools, fp.world([fp.pr_state(head_sha=A40)], config={"allow_auto_approve": True}))
+    fp.install(
+        fake_tools, fp.world([fp.pr_state(head_sha=A40)], config={"allow_auto_approve": True})
+    )
     path = fp.write_draft(
         tmp_path / "d.json", fp.draft(head_sha=A40, findings=[fp.finding("f1", "a.py", 3)])
     )
@@ -344,3 +353,27 @@ def test_a_document_that_breaks_the_contract_is_caught_by_the_schema() -> None:
 def test_every_named_scenario_builds_and_installs(fake_tools: Toolbox) -> None:
     for name in sorted(fp.SCENARIOS):
         fp.install(fake_tools, fp.scenario(name))
+
+
+def test_the_fakes_flag_surface_equals_the_siblings_at_the_pinned_tag() -> None:
+    """Every ``--flag`` the real parser defines is known to the fake and the fake knows no other
+    (drift; skipped offline)."""
+    sibling = _sibling()
+    if sibling is None:
+        pytest.skip("no pr-comment checkout reachable (set PR_COMMENT_REPO)")
+    shown = gateway.run(
+        ["git", "-C", str(sibling), "show", f"{PIN['tag']}:src/pr_comment/cli.py"],
+        timeout=30,
+        max_stdout=8_000_000,
+    )
+    if not shown.ok:
+        pytest.skip(f"the sibling checkout has no tag {PIN['tag']} (git fetch --tags)")
+    real = set(re.findall(r'"(--[a-z][a-z-]*)"', shown.stdout)) - {"--help"}
+    module = fake_module()
+    fake = {
+        name
+        for name in module.known_options(None)
+        | {f for spec in module.COMMANDS.values() for f in (*spec[1], *spec[2])}
+        if name.startswith("--")
+    } - {"--help"}
+    assert fake == real

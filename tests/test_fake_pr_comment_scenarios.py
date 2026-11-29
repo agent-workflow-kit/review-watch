@@ -66,7 +66,7 @@ def tool_of(fake_tools: Toolbox, name: str) -> FakeTool:
 # --- every row of the result table (review-watch interface.md, Post intent and recovery) ------
 
 
-def row(returncode: int, envelope: dict[str, Any] | None) -> str:
+def row(returncode: int | None, envelope: dict[str, Any] | None) -> str:
     """The row of the table a result falls in, as review-watch must classify it."""
     if returncode == 0:
         return "posted"
@@ -153,9 +153,13 @@ def test_the_table_covers_every_row() -> None:
 
 def test_every_scenario_is_in_the_table_or_has_its_own_test() -> None:
     own = {
-        "gitlab_partial_approve", "github_event_changed", "gitlab_review_body_thread_unresolved",
-        "hang_on_write", "hang_on_dry_run", "outcome_unknown_then_escalation",
-    }  # fmt: skip
+        "gitlab_partial_approve",
+        "github_event_changed",
+        "gitlab_review_body_thread_unresolved",
+        "hang_on_write",
+        "hang_on_dry_run",
+        "outcome_unknown_then_escalation",
+    }
     assert set(fp.SCENARIOS) - set(TABLE) == own
 
 
@@ -199,8 +203,10 @@ def test_stale_head_after_outcome_unknown(fake_tools: Toolbox, tmp_path: Path) -
     assert second.returncode == 20
     err = doc(second)["error"]
     assert (err["code"], err["reason"], err["details"]) == (
-        "refused", "stale_head", {"head_sha": fp.HEAD2}
-    )  # fmt: skip
+        "refused",
+        "stale_head",
+        {"head_sha": fp.HEAD2},
+    )
     # re-anchored to the new head, the landed review is found by its key: nothing posts twice
     reanchored = Flow(f.path, pr=fp.GH_PR, head=fp.HEAD2, reanchor_to=fp.HEAD2)
     got = reanchored.post()
@@ -217,7 +223,12 @@ def test_exit_11_after_a_first_write_that_landed(fake_tools: Toolbox, tmp_path: 
     second = f.post(plan)
     assert second.returncode == 11
     err = doc(second)["error"]
-    assert (err["code"], err["hook"], err["landed"], err["retry"]) == ("vetoed", "pre-post", None, None)
+    assert (err["code"], err["hook"], err["landed"], err["retry"]) == (
+        "vetoed",
+        "pre-post",
+        None,
+        None,
+    )
     assert_valid(doc(second), "pr-comment", "cli/error")
 
 
@@ -229,7 +240,10 @@ def test_exit_13_after_a_first_write_that_landed(fake_tools: Toolbox, tmp_path: 
     second = f.post(plan)
     assert second.returncode == 13
     err = doc(second)["error"]
-    assert (err["escalated_by"], err["escalated_hooks"]) == ("pr-comment", [{"hook": "pre-post", "index": 0}])
+    assert (err["escalated_by"], err["escalated_hooks"]) == (
+        "pr-comment",
+        [{"hook": "pre-post", "index": 0}],
+    )
     assert_valid(doc(second), "pr-comment", "cli/error")
 
 
@@ -330,7 +344,7 @@ def test_a_moved_head_is_stale_head_and_reanchoring_maps_findings(
     assert [x["id"] for x in reanchored["findings"]] == ["f1"]
     assert reanchored["unanchored"] == [
         {"finding": findings[1], "head_sha": fp.HEAD, "reason": "changed"}
-    ]  # fmt: skip
+    ]
     assert_valid(reanchored, "pr-comment", "review-draft")
 
 
@@ -379,7 +393,9 @@ def test_the_plan_hash_follows_the_actor_the_decision_ids_and_the_draft(
     assert f.plan(actor="auto:other") != base
     assert f.plan(decision_ids=["gate-1"]) != base
     assert f.plan(decision_ids=["-leading"]) != f.plan(decision_ids=["gate-1"])  # --decision-id=-x
-    other = flow(tmp_path / "x" if (tmp_path / "x").mkdir() is None else tmp_path, draft={"body": "other"})
+    other = flow(
+        tmp_path / "x" if (tmp_path / "x").mkdir() is None else tmp_path, draft={"body": "other"}
+    )
     assert other.plan() != base
 
 
@@ -403,7 +419,11 @@ def test_the_automatic_approval_guard(fake_tools: Toolbox, tmp_path: Path) -> No
     tool.set_scenario(fp.world([fp.pr_state()], config={"allow_auto_approve": True}))
     assert doc(f.dry())["event"] == "approve"
     assert doc(flow(tmp_path, approve=True).dry())["error"]["reason"] == "auto_approve_disabled"
-    no_head = [a for a in fp.review_args(f.path, approve=True, decision_ids=["g"]) if a not in ("--expected-head", fp.HEAD)]
+    no_head = [
+        a
+        for a in fp.review_args(f.path, approve=True, decision_ids=["g"])
+        if a not in ("--expected-head", fp.HEAD)
+    ]
     got = call(*no_head)
     assert got.returncode == 2 and doc(got)["error"]["code"] == "usage"
     pr = fp.pr_state(head_sha=fp.HEAD2)
@@ -414,7 +434,9 @@ def test_the_automatic_approval_guard(fake_tools: Toolbox, tmp_path: Path) -> No
     assert doc(human.dry())["event"] == "approve"  # a human is never affected
 
 
-def test_approve_conflicts_with_a_request_changes_draft(fake_tools: Toolbox, tmp_path: Path) -> None:
+def test_approve_conflicts_with_a_request_changes_draft(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
     tool_of(fake_tools, "github_open")
     got = flow(tmp_path, draft={"event": "request_changes"}, approve=True, actor=fp.HUMAN).dry()
     assert got.returncode == 2
@@ -439,8 +461,9 @@ def test_a_draft_for_another_pr_is_refused(fake_tools: Toolbox, tmp_path: Path) 
     assert got.returncode == 2
     err = doc(got)["error"]
     assert (err["code"], err["details"]) == (
-        "draft_pr_mismatch", {"draft_pr": "github.com/acme/other#1", "pr": fp.GH_PR}
-    )  # fmt: skip
+        "draft_pr_mismatch",
+        {"draft_pr": "github.com/acme/other#1", "pr": fp.GH_PR},
+    )
 
 
 def test_a_pr_given_as_a_url_is_the_same_pr(fake_tools: Toolbox, tmp_path: Path) -> None:
@@ -452,7 +475,9 @@ def test_a_pr_given_as_a_url_is_the_same_pr(fake_tools: Toolbox, tmp_path: Path)
     assert doc(got)["pr"] == fp.GH_PR
 
 
-def test_more_than_200_inline_comments_is_a_usage_error(fake_tools: Toolbox, tmp_path: Path) -> None:
+def test_more_than_200_inline_comments_is_a_usage_error(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
     tool_of(fake_tools, "github_open")
     many = [fp.finding(f"f{i}", line=i + 1) for i in range(201)]
     got = flow(tmp_path, draft={"findings": many}).dry()
@@ -469,7 +494,9 @@ def test_findings_the_position_check_refuses_move_to_the_body(
     assert got["moved"] == [{"id": "f2", "reason": "invalid_position"}]
     assert got["posted_inline"] == ["f1"]
     body = got["plan"]["bodies"][0]["text"]
-    assert "### Findings that could not be anchored" in body and body.endswith("<!-- pr-comment:v1 -->")
+    assert "### Findings that could not be anchored" in body and body.endswith(
+        "<!-- pr-comment:v1 -->"
+    )
 
 
 def test_a_left_side_finding_moves_when_the_merge_base_is_unknown(
@@ -483,7 +510,9 @@ def test_a_left_side_finding_moves_when_the_merge_base_is_unknown(
 
 def test_the_rendered_plan_neutralizes_untrusted_text(fake_tools: Toolbox, tmp_path: Path) -> None:
     tool_of(fake_tools, "github_open")
-    findings = [fp.finding("f1", line=3, body="ping @octo <b>x</b> ![i](u)\n/slash\nforgectl:dedupe:x")]
+    findings = [
+        fp.finding("f1", line=3, body="ping @octo <b>x</b> ![i](u)\n/slash\nforgectl:dedupe:x")
+    ]
     got = doc(flow(tmp_path, draft={"findings": findings, "body": "hi @amy"}).dry())
     texts = {b["role"]: b["text"] for b in got["plan"]["bodies"]}
     assert "＠amy" in texts["body"] and "@" not in texts["body"].replace("＠", "")
@@ -501,10 +530,19 @@ def test_the_commands_of_the_plan_are_the_real_forgectl_call(
     f = flow(tmp_path, decision_ids=["-gate"])
     (command,) = doc(f.dry())["plan"]["commands"]
     assert command == [
-        "forgectl", "review", fp.GH_PR, "--file", "-", f"--expected-head={fp.HEAD}",
-        "--expected-base=main", f"--dedupe-key=prc:rv:{fp.DRAFT_ID}", "--json", "--yes",
-        "--actor=auto:review-watch", "--decision-id=-gate",
-    ]  # fmt: skip
+        "forgectl",
+        "review",
+        fp.GH_PR,
+        "--file",
+        "-",
+        f"--expected-head={fp.HEAD}",
+        "--expected-base=main",
+        f"--dedupe-key=prc:rv:{fp.DRAFT_ID}",
+        "--json",
+        "--yes",
+        "--actor=auto:review-watch",
+        "--decision-id=-gate",
+    ]
 
 
 # --- recording and faults ------------------------------------------------------------------
@@ -516,7 +554,11 @@ def test_every_call_is_recorded_with_its_argv_and_mode(fake_tools: Toolbox, tmp_
     f.post()
     dry, post = tool.calls[0], tool.calls[1]
     assert dry.argv[:3] == ("pr-comment", "review", fp.GH_PR)
-    assert (dry.extra["mode"], post.extra["mode"], post.extra["command"]) == ("dry_run", "write", "review")
+    assert (dry.extra["mode"], post.extra["mode"], post.extra["command"]) == (
+        "dry_run",
+        "write",
+        "review",
+    )
     assert post.extra["pr"] == fp.GH_PR and post.extra["host"] == "github.com"
     assert "--yes" in post.argv and "--expect-plan" in post.argv
 
@@ -524,7 +566,17 @@ def test_every_call_is_recorded_with_its_argv_and_mode(fake_tools: Toolbox, tmp_
 def test_a_draft_piped_on_stdin_is_recorded(fake_tools: Toolbox) -> None:
     tool = tool_of(fake_tools, "github_open")
     text = json.dumps(fp.draft())
-    got = call("review", fp.GH_PR, "--draft-file", "-", "--dry-run", "--actor", fp.ACTOR, "--json", stdin=text)
+    got = call(
+        "review",
+        fp.GH_PR,
+        "--draft-file",
+        "-",
+        "--dry-run",
+        "--actor",
+        fp.ACTOR,
+        "--json",
+        stdin=text,
+    )
     assert got.returncode == 0, got.stdout + got.stderr
     assert tool.calls[0].stdin == text
 
@@ -587,10 +639,22 @@ def test_a_scenario_the_fake_cannot_honor_is_a_harness_error(
 ) -> None:
     fp.install(fake_tools, {**fp.scenario("github_open"), **bad})
     got = subprocess.run(
-        ["pr-comment", "review", fp.GH_PR, "--draft-file", str(flow(tmp_path).path), "--dry-run",
-         "--actor", fp.ACTOR, "--json"],
-        capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
-    )  # fmt: skip
+        [
+            "pr-comment",
+            "review",
+            fp.GH_PR,
+            "--draft-file",
+            str(flow(tmp_path).path),
+            "--dry-run",
+            "--actor",
+            fp.ACTOR,
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        stdin=subprocess.DEVNULL,
+    )
     assert got.returncode == 99
     assert "harness error" in got.stderr
 
@@ -600,9 +664,12 @@ def test_a_scenario_the_fake_cannot_honor_is_a_harness_error(
 
 def start(args: list[str]) -> subprocess.Popen[str]:
     return subprocess.Popen(
-        ["pr-comment", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ["pr-comment", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         stdin=subprocess.DEVNULL,
-    )  # fmt: skip
+    )
 
 
 def wait_for(predicate: Any, what: str) -> None:
