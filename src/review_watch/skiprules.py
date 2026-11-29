@@ -19,9 +19,19 @@ missing, of the wrong type or contradictory never becomes "trusted", "human", "n
   ``open`` would let a round start for a PR whose bot or author facts are unknown.
 
 Rules, in table order (``RULE_ORDER``): ``draft``, ``bot_author``, ``bot_unknown``, ``own_pr``,
-``author_external``, ``already_reviewed``, ``hook_veto``. ``hook_veto`` is the ``pre-round``
-hook's decision, made at round creation: ``decide`` never returns it and an ``open`` result never
-clears one (the caller keeps a ``hook_veto`` item until a new head or ``rerun``).
+``author_rule``, ``author_external``, ``already_reviewed``, ``hook_veto``. ``hook_veto`` is the
+``pre-round`` hook's decision, made at round creation: ``decide`` never returns it and an
+``open`` result never clears one (the caller keeps a ``hook_veto`` item until a new head or
+``rerun``).
+
+``author_rule`` (config ``authors``, D-23, #46). Only when the map is not empty: the request is
+skipped when the author's exact ``<host>:<account id>`` has an entry with ``start: skip``, and
+also when the author id or the host is unknown or cannot be compared with that key (fail closed;
+an empty map changes nothing). It restricts only: no trust list, ``review`` mode or association
+lifts it, and it is not permanent. It needs no complete snapshot (like ``author_external``).
+Clearing: the listing carries ``author.id`` every cycle, so the caller sets ``needs_snapshot`` on
+an ``author_rule`` item when :func:`author_rule_cleared` is true for its listing's author id (no
+stored author id); ``SkipConfig.fingerprint`` also changes with the map.
 
 ``author_external`` (``start.external_authors: skip``). The author belongs only when one holds:
 
@@ -57,7 +67,8 @@ Seam for #15 (items, instances, transitions in the store):
 - ``SkipConfig.fingerprint`` changes exactly when a trust input changes (a new trusted login or
   id, the mode). Store it, and whenever the stored one differs from the current one set
   ``KnownItem.needs_snapshot`` on every ``author_external`` item (an addition cannot be told from
-  a removal; a superset of snapshots is harmless, bounded by ``max_snapshots``).
+  a removal; a superset of snapshots is harmless, bounded by ``max_snapshots``). The same holds
+  for every ``author_rule`` item (the fingerprint covers the ``authors`` map).
   ``needs_snapshot`` is stored per item and cleared only when that item's own snapshot is
   stored, never globally, so items deferred past the budget keep it. Store the new fingerprint
   only after every item is flagged, in the same transaction. The skip reasons' recheck schedule
@@ -80,11 +91,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from review_watch.config import _ACCOUNT_ID, _LOGIN
 from review_watch.discover import Identity, ascii_lower
+from review_watch.hardrules import AuthorLimits, compile_authors
 from review_watch.snapshots import PERMANENT_SKIPS, SKIP_REASONS, Taken
 from review_watch.tiers import MISSING
 
@@ -101,6 +114,7 @@ __all__ = [
     "SkipConfig",
     "SkipDecision",
     "SkipFacts",
+    "author_rule_cleared",
     "decide",
     "facts_from_taken",
 ]
@@ -113,6 +127,7 @@ RULE_ORDER: Final[tuple[str, ...]] = (
     "bot_author",
     "bot_unknown",
     "own_pr",
+    "author_rule",
     "author_external",
     "already_reviewed",
     "hook_veto",
@@ -165,8 +180,14 @@ class SkipConfig:
     external_authors: str
     trusted_authors: frozenset[str]
     trusted_author_ids: frozenset[str]
+    authors: Mapping[str, AuthorLimits] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
+        if not isinstance(self.authors, Mapping) or any(
+            type(v) is not AuthorLimits for v in self.authors.values()
+        ):
+            raise ValueError("authors must map <host>:<account id> to AuthorLimits")
+        object.__setattr__(self, "authors", compile_authors(self.authors))
         if type(self.external_authors) is not str or self.external_authors not in {
             "skip",
             "review",
@@ -193,10 +214,16 @@ class SkipConfig:
         external_authors: str,
         trusted_authors: Iterable[str],
         trusted_author_ids: Iterable[str],
+        authors: Mapping[str, object] | None = None,
     ) -> SkipConfig:
         logins = _entries("tiers.trusted_authors", trusted_authors, _LOGIN)
         ids = _entries("auto_approve.trusted_author_ids", trusted_author_ids, _ACCOUNT_ID)
-        return cls(external_authors, frozenset(ascii_lower(a) for a in logins), ids)
+        return cls(
+            external_authors,
+            frozenset(ascii_lower(a) for a in logins),
+            ids,
+            compile_authors(authors),
+        )
 
     @classmethod
     def from_settings(cls, s: Settings) -> SkipConfig:
@@ -204,11 +231,18 @@ class SkipConfig:
             external_authors=s.start.external_authors,
             trusted_authors=s.tiers.trusted_authors,
             trusted_author_ids=s.auto_approve.trusted_author_ids,
+            authors={k: v.model_dump(exclude_none=True) for k, v in s.authors.items()},
         )
 
     def fingerprint(self) -> str:
         """A digest of every input that can change who belongs (set order never matters)."""
-        doc = [self.external_authors, sorted(self.trusted_authors), sorted(self.trusted_author_ids)]
+        doc: list[object] = [
+            self.external_authors,
+            sorted(self.trusted_authors),
+            sorted(self.trusted_author_ids),
+        ]
+        if self.authors:  # an empty map keeps the 0.x digest, so an upgrade flags nothing
+            doc.append([[k, *v.sort_key()] for k, v in sorted(self.authors.items())])
         return hashlib.sha256(json.dumps(doc, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -296,6 +330,29 @@ _OPEN: Final = SkipDecision("open")
 def _known_author_id(f: SkipFacts) -> str | None:
     v = f.author_id
     return v if type(v) is str and v != "" else None
+
+
+def _comparable_host(host: object) -> bool:
+    return type(host) is str and host != "" and ":" not in host and "/" not in host
+
+
+def _author_skipped(host: object, author_id: object, config: SkipConfig) -> bool:
+    """The ``author_rule``: True when the map is not empty and the author is skipped, that is the
+    exact ``<host>:<account id>`` has ``start: skip``, or the host or id is unknown (fail
+    closed). An id with a colon still compares exactly (the first colon splits the key)."""
+    if not config.authors:
+        return False
+    if not _comparable_host(host) or type(author_id) is not str or author_id == "":
+        return True
+    entry = config.authors.get(f"{host}:{author_id}")
+    return entry is not None and entry.start_skip
+
+
+def author_rule_cleared(host: str, listed_author_id: str | None, config: SkipConfig) -> bool:
+    """True when an ``author_rule`` item of this listing should get ``needs_snapshot`` now: the
+    rule would no longer skip the listing's author (the entry or its ``start: skip`` is gone, or
+    the map is empty). False while it still applies, including an unknown id with entries."""
+    return not _author_skipped(host, listed_author_id, config)
 
 
 def _belongs(f: SkipFacts, config: SkipConfig) -> bool:
@@ -389,6 +446,10 @@ def _decide(f: SkipFacts, config: SkipConfig) -> SkipDecision:
         pending = pending or _undecided("incomplete_snapshot")
     elif f.author_is_me is not False:
         pending = pending or _undecided("identity_unknown")
+
+    # The per-author rule (restrict-only, non-permanent): it needs no complete snapshot.
+    if _author_skipped(f.host, f.author_id, config):
+        return _skip("author_rule")
 
     # A null author id is a legitimate null: external in skip mode; in review mode own PRs cannot
     # be excluded, so it is undecided. Any other unreadable id is undecided in both modes.

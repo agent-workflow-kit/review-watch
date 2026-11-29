@@ -140,9 +140,7 @@ def test_a_thousand_entries_load_and_a_thousand_and_one_do_not(tmp_path: Path) -
         ({"max_approve_tier": 9}, "max_approve_tier"),
     ],
 )
-def test_a_bad_value_names_the_entry_key(
-    tmp_path: Path, entry: dict[str, Any], key: str
-) -> None:
+def test_a_bad_value_names_the_entry_key(tmp_path: Path, entry: dict[str, Any], key: str) -> None:
     e = fails(tmp_path, authors_doc({KEY: entry}))
     assert e.key == f"authors.{KEY}.{key}", str(e)
 

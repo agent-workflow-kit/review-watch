@@ -1445,6 +1445,59 @@ def test_poll_report_def_equals_the_poll_command_schema(schemas: Schemas) -> Non
     assert sorted(report["required"]) == sorted(command["required"])
 
 
+# --- per-author entries -----------------------------------------------------------------
+
+
+def author_entry_problems(config: dict[str, Any], text: str = INTERFACE) -> str:
+    """The `authors.<id>` row of the Config table and `$defs/author_rule` list the same entry
+    fields with the same restrict-only values."""
+    row = _config_row(section(text, "## Config"), "authors.<id>")[2]
+    listed = codes(first(r"at least one of ((?:`[a-z_]+`(?:, )?)+):", row))
+    entry = config["$defs"]["author_rule"]
+    props = entry["properties"]
+    problems = []
+    if sorted(listed) != sorted(props):
+        problems.append(f"prose {sorted(listed)}, schema {sorted(props)}")
+    wants = {
+        "start": props.get("start", {}).get("enum") == ["skip"] and "`start` only `skip`" in row,
+        "auto_post": props.get("auto_post", {}).get("const") is False
+        and "`auto_post` and `auto_approve` only `false`" in row,
+        "auto_approve": props.get("auto_approve", {}).get("const") is False,
+        "max_post_tier": props.get("max_post_tier", {}).get("enum") == [0, 1, 2, 3]
+        and "the tiers 0 to 3" in row,
+        "max_approve_tier": props.get("max_approve_tier", {}).get("enum") == [0, 1, 2, 3],
+    }
+    problems += [f"values of {k} differ" for k, ok in wants.items() if not ok]
+    if entry.get("minProperties") != 1 or entry.get("additionalProperties") is not False:
+        problems.append("entry must be non-empty and closed")
+    if config["properties"]["authors"].get("maxProperties") != 1000 or "1000 entries" not in row:
+        problems.append("1000 entries")
+    return "; ".join(problems)
+
+
+def test_author_entry_fields_equal_the_schema(schemas: Schemas) -> None:
+    assert author_entry_problems(schemas["config"]) == ""
+
+
+def test_author_entry_check_catches_a_schema_field(schemas: Schemas) -> None:
+    schemas["config"]["$defs"]["author_rule"]["properties"]["zz_mut"] = {"const": False}
+    assert "schema" in author_entry_problems(schemas["config"])
+
+
+def test_author_entry_check_catches_a_loosened_value(schemas: Schemas) -> None:
+    schemas["config"]["$defs"]["author_rule"]["properties"]["auto_post"] = {"type": "boolean"}
+    assert "values of auto_post differ" in author_entry_problems(schemas["config"])
+
+
+def test_author_entry_check_catches_a_prose_edit(schemas: Schemas) -> None:
+    body = section(INTERFACE, "## Config")
+    edited = INTERFACE.replace(
+        body, body.replace("`max_approve_tier`: `start`", "`zz_mut`: `start`")
+    )
+    assert edited != INTERFACE
+    assert author_entry_problems(schemas["config"], edited) != ""
+
+
 # --- config keys ------------------------------------------------------------------------
 
 # Keys whose value is a structure listed elsewhere: `me` and `hooks.<name>` entries by the `me

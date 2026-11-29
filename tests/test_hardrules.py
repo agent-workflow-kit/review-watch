@@ -1150,6 +1150,11 @@ _MINIMAL: dict[str, tuple[HardRuleFacts, HardRuleConfig, tuple[str, ...]]] = {
         ("post", "approve"),
     ),
     "tier_too_high": (facts(tier=_lines_100()), cfg(max_post_tier=0), ("post", "approve")),
+    "author_rule": (
+        facts(),
+        cfg(authors={"github.com:12345": {"auto_post": False}}),
+        ("post", "approve"),
+    ),
     "meta_signal": (facts(meta=meta_with(head_moved=True)), cfg(), ("post", "approve")),
     "head_moved_since_draft": (facts(head_sha=OTHER), cfg(), ("post", "approve")),
     "reanchored": (facts(reanchored=True), cfg(), ("post", "approve")),

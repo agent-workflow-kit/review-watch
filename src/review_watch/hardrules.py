@@ -29,7 +29,8 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 from review_watch.pathmatch import Glob, InvalidPath, all_match, compile_allowlist
@@ -42,7 +43,9 @@ __all__ = [
     "GATE_CODES",
     "HARD_RULE_CODES",
     "RULE_ORDER",
+    "MAX_AUTHORS",
     "Action",
+    "AuthorLimits",
     "HardRuleConfig",
     "HardRuleFacts",
     "HardRuleResult",
@@ -60,6 +63,7 @@ RULE_ORDER: Final[tuple[str, ...]] = (
     "ci_not_passing",
     "off_limits",
     "tier_too_high",
+    "author_rule",
     "meta_signal",
     "head_moved_since_draft",
     "reanchored",
@@ -119,6 +123,103 @@ def _trusted_pair(entry: str) -> tuple[str, str] | None:
     return host, aid
 
 
+MAX_AUTHORS: Final = 1000
+AUTHOR_ENTRY_KEYS: Final = (
+    "start",
+    "auto_post",
+    "auto_approve",
+    "max_post_tier",
+    "max_approve_tier",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorLimits:
+    """One compiled per-author entry (config ``authors.<id>``, D-23). It can only restrict:
+    ``start_skip`` stores the author's requests skipped (``author_rule``), ``auto_post`` and
+    ``auto_approve`` False forbid the automatic action, a tier limit lowers the tier an
+    automatic action may reach. At least one restriction is set."""
+
+    start_skip: bool = False
+    auto_post: bool = True
+    auto_approve: bool = True
+    max_post_tier: int | None = None
+    max_approve_tier: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("start_skip", "auto_post", "auto_approve"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a bool")
+        for name in ("max_post_tier", "max_approve_tier"):
+            v = getattr(self, name)
+            if v is not None:
+                _tier_limit(name, v)
+        if not (
+            self.start_skip
+            or not self.auto_post
+            or not self.auto_approve
+            or self.max_post_tier is not None
+            or self.max_approve_tier is not None
+        ):
+            raise ValueError("an author entry must restrict something")
+
+    @classmethod
+    def from_entry(cls, entry: object) -> AuthorLimits:
+        """From a config entry (a mapping with the config keys); ``ValueError`` on anything but
+        a restricting value: ``start`` only ``skip``, ``auto_*`` only ``false``, tiers 0 to 3."""
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"an author entry must be a mapping: {entry!r}")
+        extra = set(entry) - set(AUTHOR_ENTRY_KEYS)
+        if extra:
+            raise ValueError(f"unknown author entry keys: {sorted(map(str, extra))!r}")
+        start = entry.get("start")
+        if start is not None and not (type(start) is str and start == "skip"):
+            raise ValueError(f"start may only be skip: {start!r}")
+        flags: dict[str, bool] = {}
+        for k in ("auto_post", "auto_approve"):
+            v = entry.get(k)
+            if v is not None and v is not False:
+                raise ValueError(f"{k} may only be false: {v!r}")
+            flags[k] = v is None
+        return cls(
+            start_skip=start is not None,
+            auto_post=flags["auto_post"],
+            auto_approve=flags["auto_approve"],
+            max_post_tier=entry.get("max_post_tier"),
+            max_approve_tier=entry.get("max_approve_tier"),
+        )
+
+    def sort_key(self) -> tuple[object, ...]:
+        """A deterministic, JSON-friendly form (fingerprints)."""
+        return (
+            self.start_skip,
+            self.auto_post,
+            self.auto_approve,
+            self.max_post_tier,
+            self.max_approve_tier,
+        )
+
+
+def compile_authors(authors: object) -> Mapping[str, AuthorLimits]:
+    """Validate and freeze a ``<host>:<account id>`` map of entries (dicts or ``AuthorLimits``);
+    ``ValueError`` on any bad key or entry, or more than ``MAX_AUTHORS`` entries."""
+    if authors is None:
+        return MappingProxyType({})
+    if not isinstance(authors, Mapping):
+        raise ValueError("authors must be a mapping")
+    if len(authors) > MAX_AUTHORS:
+        raise ValueError(f"authors has more than {MAX_AUTHORS} entries")
+    out: dict[str, AuthorLimits] = {}
+    for key, entry in authors.items():
+        if type(key) is not str or _trusted_pair(key) is None:
+            raise ValueError(f"authors keys must be <host>:<account id>: {key!r}")
+        host, aid = _trusted_pair(key)  # type: ignore[misc]
+        if ":" in host:
+            raise ValueError(f"authors key host must not contain a colon: {key!r}")
+        out[key] = entry if isinstance(entry, AuthorLimits) else AuthorLimits.from_entry(entry)
+    return MappingProxyType(out)
+
+
 def _str_list(name: str, v: object) -> list[str]:
     if not isinstance(v, (list, tuple, set, frozenset)):
         raise ValueError(f"{name} must be a list of strings: {v!r}")
@@ -144,9 +245,15 @@ class HardRuleConfig:
     max_approve_tier: int
     approve_paths: tuple[Glob, ...]
     trusted_author_ids: frozenset[str]
+    author_rules: Mapping[str, AuthorLimits] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         """Validate a directly built config too (``replace`` and the constructor)."""
+        if not isinstance(self.author_rules, Mapping) or any(
+            type(v) is not AuthorLimits for v in self.author_rules.values()
+        ):
+            raise ValueError("author_rules must map <host>:<account id> to AuthorLimits")
+        object.__setattr__(self, "author_rules", compile_authors(self.author_rules))
         if not isinstance(self.tiers, TierConfig):
             raise ValueError(f"tiers must be a TierConfig: {self.tiers!r}")
         _tier_limit("max_post_tier", self.max_post_tier)
@@ -176,8 +283,10 @@ class HardRuleConfig:
         max_approve_tier: int,
         approve_paths: Sequence[str],
         trusted_author_ids: Sequence[str],
+        authors: Mapping[str, object] | None = None,
     ) -> HardRuleConfig:
-        """Validate and compile; ``ValueError`` on any bad value (a bare string is refused)."""
+        """Validate and compile; ``ValueError`` on any bad value (a bare string is refused).
+        ``authors`` is the global per-author map (config keys per entry); None or empty is 0.x."""
         ids = _str_list("trusted_author_ids", trusted_author_ids)
         for i in ids:
             if _trusted_pair(i) is None:
@@ -196,6 +305,7 @@ class HardRuleConfig:
             max_approve_tier=_tier_limit("max_approve_tier", max_approve_tier),
             approve_paths=tuple(compile_allowlist(g) for g in globs),
             trusted_author_ids=frozenset(ids),
+            author_rules=compile_authors(authors),
         )
 
     @classmethod
@@ -204,8 +314,14 @@ class HardRuleConfig:
         s: RepoSettings,
         trusted_authors: Sequence[str],
         trusted_author_ids: Sequence[str],
+        authors: Mapping[str, object] | None = None,
     ) -> HardRuleConfig:
-        """From a repo's effective settings plus the two global trust lists."""
+        """From a repo's effective settings plus the two global trust lists and the global
+        ``authors`` map (``Settings.authors``; models or plain mappings)."""
+        entries: dict[str, object] = {}
+        for k, v in (authors or {}).items():
+            dump = getattr(v, "model_dump", None)
+            entries[k] = dump(exclude_none=True) if callable(dump) else v
         return cls.from_strings(
             lines=s.tiers.lines,
             files=s.tiers.files,
@@ -217,6 +333,7 @@ class HardRuleConfig:
             max_approve_tier=s.max_approve_tier,
             approve_paths=s.auto_approve.paths,
             trusted_author_ids=trusted_author_ids,
+            authors=entries,
         )
 
 
@@ -418,6 +535,33 @@ def _author_trusted(f: HardRuleFacts, config: HardRuleConfig, r: set[str]) -> bo
     return (host, aid) in pairs
 
 
+def _author_rule(
+    f: HardRuleFacts, config: HardRuleConfig, action: Action, tier: int, r: set[str]
+) -> None:
+    """Per-author restrictions (D-23). Nothing happens with an empty map. With entries, an author
+    id or host that is not bound, is unsafe or contains a colon cannot be compared with
+    ``<host>:<account id>``: ``facts_unbound``. Else the entry for the exact pair restricts."""
+    rules = config.author_rules
+    if not rules:
+        return
+    host, aid = f.host, f.author_account_id
+    if not (_ok_str(host) and _ok_str(aid)) or ":" in host or ":" in aid:  # type: ignore[operator]
+        r.add("facts_unbound")
+        return
+    entry = rules.get(f"{host}:{aid}")
+    if entry is None:
+        return
+    blocked = not entry.auto_post or (
+        entry.max_post_tier is not None and tier > entry.max_post_tier
+    )
+    if action == "approve":
+        blocked = blocked or not entry.auto_approve
+        if entry.max_approve_tier is not None and tier > entry.max_approve_tier:
+            blocked = True
+    if blocked:
+        r.add("author_rule")
+
+
 def _check(f: HardRuleFacts, config: HardRuleConfig, action: Action) -> HardRuleResult:
     r: set[str] = set()
 
@@ -443,6 +587,7 @@ def _check(f: HardRuleFacts, config: HardRuleConfig, action: Action) -> HardRule
         limit = min(limit, config.max_approve_tier)
     if tier.tier > limit:
         r.add("tier_too_high")
+    _author_rule(f, config, action, tier.tier, r)
 
     # --- identity ---
     _own_pr(f, r)

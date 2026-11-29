@@ -391,7 +391,10 @@ class AutoApprove(_Model):
 
 MAX_AUTHORS = 1000
 AUTHOR_KEYS = ("start", "auto_post", "auto_approve", "max_post_tier", "max_approve_tier")
-_TRUST_HINT = "an author rule only restricts; to trust an author list <host>:<account id> in auto_approve.trusted_author_ids"
+_TRUST_HINT = (
+    "an author rule only restricts; to trust an author list <host>:<account id> "
+    "in auto_approve.trusted_author_ids"
+)
 
 
 def _author_start(v: Any) -> Any:
@@ -1288,9 +1291,7 @@ def load_config(
     flag_map = copy.deepcopy(dict(flags or {}))
     for key in flag_map:
         if key == "authors" or key.startswith("authors."):
-            raise ConfigError.one(
-                key, "is global only and cannot be set by a flag", f"flag {key}"
-            )
+            raise ConfigError.one(key, "is global only and cannot be set by a flag", f"flag {key}")
     for key, value in flag_map.items():
         parts = tuple(key.split("."))
         _set_path(raw, parts, copy.deepcopy(value), f"flag {key}")
