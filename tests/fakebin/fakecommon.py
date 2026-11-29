@@ -261,6 +261,9 @@ class FakeRun:
         ``MAX_HANG_SECONDS``, or the scenario's ``max_hang_seconds``)."""
         limit = float(self.scenario.get("max_hang_seconds", MAX_HANG_SECONDS))
         deadline = time.monotonic() + limit
+        # Readiness marker: signal handlers are installed (FakeRun.__init__) and we are parked.
+        with open(os.path.join(self.state_dir, "hang.ready"), "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
         while time.monotonic() < deadline:
             time.sleep(0.05)
         os._exit(124)

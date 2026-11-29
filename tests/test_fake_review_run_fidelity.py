@@ -151,13 +151,15 @@ def test_a_signal_during_a_blocking_resume_cancels_the_run_and_resume_wait_ends_
 def test_sighup_ends_an_unguarded_command_with_129_and_sigterm_with_143(
     fake_tools: Toolbox,
 ) -> None:
-    fr.install(
+    tool = fr.install(
         fake_tools,
         blocking_scenario(faults=[fr.fault(command="list", hang=True)]),
     )
+    marker = tool.state_dir / "hang.ready"
     for sig, code in ((signal.SIGHUP, 129), (signal.SIGTERM, 143), (signal.SIGINT, 130)):
+        marker.unlink(missing_ok=True)
         proc = start("list", "--json")
-        time.sleep(0.4)
+        eventually(marker.exists, "the fake parked", seconds=10)
         assert finish(proc, sig) == (code, b"")
 
 
@@ -413,3 +415,8 @@ def test_help_prints_a_short_help_and_exits_0(tool: FakeTool, args: list[str]) -
     assert result.returncode == 0
     assert result.stdout.startswith("usage: review-run")
     assert result.stderr == ""
+
+
+def test_a_long_option_with_an_inline_value_containing_a_space_parses(tool: FakeTool) -> None:
+    result = raw("--json", "--config=/tmp/a b", "list")
+    assert doc(result)["error"]["code"] == "config_invalid"  # parsed; the file is missing

@@ -487,10 +487,12 @@ def parse(argv: list[str]) -> Args:
         if not only_positionals and tok in ("--help", "-h"):
             args.help = True
             return args
-        if not only_positionals and fakecommon.option_like(tok):
-            name, eq, inline = tok.partition("=")
-            flags = GLOBAL_FLAGS + COMMAND_FLAGS.get(args.command or "", ())
-            values = GLOBAL_VALUES + COMMAND_VALUES.get(args.command or "", ())
+        flags = GLOBAL_FLAGS + COMMAND_FLAGS.get(args.command or "", ())
+        values = GLOBAL_VALUES + COMMAND_VALUES.get(args.command or "", ())
+        name, eq, inline = tok.partition("=")
+        # argparse looks the name up before its space rule: ``--opt=a b`` is an option.
+        known_with_value = bool(eq) and name in flags + values
+        if not only_positionals and (known_with_value or fakecommon.option_like(tok)):
             if name == "--version" and args.command is None and not eq:
                 args.version = True
                 return args

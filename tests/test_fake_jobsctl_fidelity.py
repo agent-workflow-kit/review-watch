@@ -146,8 +146,17 @@ def test_a_job_that_is_not_queued_is_never_blocked(fake_tools: Toolbox) -> None:
 # --- J5: signals ---
 
 
+def _wait_for_hang(tool: FakeTool) -> None:
+    """Wait (bounded) for the fake to report it is parked with its signal handlers installed."""
+    marker = tool.state_dir / "hang.ready"
+    deadline = time.monotonic() + 10
+    while not marker.exists():
+        assert time.monotonic() < deadline, "the fake never parked"
+        time.sleep(0.02)
+
+
 def _signal_capacity(fake_tools: Toolbox, sig: int, *flags: str) -> tuple[int, bytes, bytes]:
-    fj.install(
+    tool = fj.install(
         fake_tools,
         {**fj.world(faults=[fj.fault(command="capacity", hang=True)]), "max_hang_seconds": 30},
     )
@@ -159,7 +168,7 @@ def _signal_capacity(fake_tools: Toolbox, sig: int, *flags: str) -> tuple[int, b
         start_new_session=True,
     )
     try:
-        time.sleep(0.5)
+        _wait_for_hang(tool)
         proc.send_signal(sig)  # the exact child this test started
         out, err = proc.communicate(timeout=10)
     finally:
@@ -472,6 +481,8 @@ def test_pwd_is_the_default_cwd_only_when_it_names_the_current_directory(
 # argv rows copied from the sibling's VALID table; each must parse (never exit 2 or fail inside the
 # fake). A row may end anywhere after the parse: not found (10), not modeled (99), created (0).
 VALID: list[list[str]] = [
+    ["add", "--env=A=x y", "--", "x"],
+    ["add", "--cwd=/a b", "--", "x"],
     [
         "add",
         "--queue",
