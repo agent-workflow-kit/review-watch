@@ -13,7 +13,7 @@ import pytest
 from review_watch import hardrules as h
 from review_watch.config import DEFAULT_OFF_LIMITS
 from review_watch.hardrules import HardRuleConfig, HardRuleFacts, check_hard_rules
-from review_watch.tiers import MISSING, FileFact, TierConfig, TierFacts
+from review_watch.tiers import MISSING, FileFact, TierFacts
 from tests.schema_helpers import load_schema
 
 HEAD = "a" * 40
@@ -125,7 +125,7 @@ def codes(f: HardRuleFacts | None = None, c: HardRuleConfig | None = None, a: st
 
 
 def meta_with(**path_values: Any) -> dict[str, Any]:
-    """good_meta with dotted-path replacements; the value ``h.MISSING_KEY`` deletes the key."""
+    """good_meta with dotted-path replacements; the value ``MISSING`` deletes the key."""
     m = good_meta()
     for dotted, v in path_values.items():
         parts = dotted.split("__")
