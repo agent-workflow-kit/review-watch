@@ -317,6 +317,7 @@ _STORE_MESSAGES: Final = {
     "lease_held": "a lease is held by another holder",
     "lease_lost": "the lease was lost",
     "cas_lost": "the round changed since it was read",
+    "round_busy": "the round is busy",
     "lease_row_invalid": "a lease row in the state store is malformed",
     "invalid_draft": "the draft revision is over the allowed bounds",
     "usage": "invalid input",
@@ -347,6 +348,8 @@ def _store_error(exc: StoreError) -> CliError:
         reason = "store_corrupt"
     if reason is None and isinstance(exc, StoreInputError):
         reason = "usage"
+    if exc.code == "refused" and reason not in REFUSAL_REASONS:
+        reason = "round_busy"  # a refusal without a refusal reason is still exit 20
     details = dict(exc.details)
     if isinstance(exc, RefAmbiguous):
         details["candidates"] = exc.candidates
