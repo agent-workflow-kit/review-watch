@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -116,7 +117,7 @@ def test_result_fields_round_trip(root: Path, audit: au.AuditWriter) -> None:
 def test_finish_twice_is_refused(root: Path, audit: au.AuditWriter) -> None:
     attempt = begin(audit)
     attempt.finish({"status": "ok"})
-    with pytest.raises(au.AuditError):
+    with pytest.raises(lg.LogInternalError):
         attempt.finish({"status": "ok"})
     assert len(records(root)) == 2
 
@@ -150,8 +151,6 @@ def test_failed_attempted_write_leaves_no_attempt(
         {"inputs": {"actor_source": "nope"}},
         {"inputs": {"stdin_tty": "yes"}},
         {"inputs": "x"},
-        {"attempt_id": "short"},
-        {"attempt_id": "has/slash/in-it"},
     ],
 )
 def test_invalid_attempt_is_refused_and_nothing_written(
@@ -163,30 +162,80 @@ def test_invalid_attempt_is_refused_and_nothing_written(
 
 
 @pytest.mark.parametrize(
-    "result",
+    ("result", "expected"),
     [
-        {"status": "maybe"},
-        {},
-        {"status": "ok", "extra": 1},
-        {"status": "ok", "exit_code": "0"},
-        {"status": "ok", "reason": "free text from a host"},
-        {"status": "ok", "lower_code": "Not-Valid"},
-        {"status": "ok", "plan_sha256": "nope"},
-        {"status": "ok", "already_posted": "no"},
-        {"status": "ok", "review_id": "has space"},
-        {"status": "ok", "outcome": "unlisted"},
-        None,
+        ({"status": "maybe"}, {"status": "failed"}),
+        ({}, {"status": "failed"}),
+        (None, {"status": "failed"}),
+        ("not an object", {"status": "failed"}),
+        ({"status": ["ok"]}, {"status": "failed"}),
+        ({"status": "ok", "extra": 1}, {"status": "ok"}),
+        ({"status": "ok", "exit_code": "0"}, {"status": "ok", "exit_code": None}),
+        ({"status": "ok", "exit_code": 2**80}, {"status": "ok", "exit_code": None}),
+        ({"status": "ok", "exit_code": True}, {"status": "ok", "exit_code": None}),
+        (
+            {"status": "ok", "reason": "free text from a host"},
+            {"status": "ok", "reason": None},
+        ),
+        ({"status": "ok", "reason": ["x"]}, {"status": "ok", "reason": None}),
+        ({"status": "ok", "reason": {"a": 1}}, {"status": "ok", "reason": None}),
+        ({"status": "ok", "reason": 7}, {"status": "ok", "reason": None}),
+        ({"status": "ok", "reason": "log_io"}, {"status": "ok", "reason": None}),
+        ({"status": "ok", "lower_code": "Not-Valid"}, {"status": "ok", "lower_code": None}),
+        ({"status": "ok", "lower_reason": "x" * 70}, {"status": "ok", "lower_reason": None}),
+        ({"status": "ok", "plan_sha256": "nope"}, {"status": "ok", "plan_sha256": None}),
+        ({"status": "ok", "already_posted": "no"}, {"status": "ok", "already_posted": None}),
+        ({"status": "ok", "review_id": "has space"}, {"status": "ok", "review_id": None}),
+        ({"status": "ok", "review_id": "x\n" + "y" * 500}, {"status": "ok", "review_id": None}),
+        ({"status": "ok", "outcome": "unlisted"}, {"status": "ok", "outcome": None}),
+        ({"status": "ok", "run_canceled": "yes"}, {"status": "ok"}),
+        ({"status": "ok", "job_resolved": None}, {"status": "ok"}),
+        (
+            {"status": "ok", "exit_code": 3, "reason": "bogus"},
+            {"status": "ok", "exit_code": 3, "reason": None},
+        ),
     ],
 )
-def test_invalid_result_is_refused_and_the_pair_stays_open(
-    root: Path, audit: au.AuditWriter, result: Any
+def test_finish_is_total_each_bad_field_is_coerced_on_its_own(
+    root: Path, audit: au.AuditWriter, result: Any, expected: dict[str, Any]
 ) -> None:
     attempt = begin(audit)
-    with pytest.raises(lg.LogRecordInvalid):
-        attempt.finish(result)
-    assert len(records(root)) == 1
-    attempt.finish({"status": "failed"})  # a corrected outcome can still close it
-    assert len(records(root)) == 2
+    record = attempt.finish(result)
+    assert record["result"] == expected
+    assert records(root)[1]["result"] == expected
+    assert errors(records(root)[1], "audit") == []
+
+
+def test_finish_with_unhashable_values_never_raises_a_type_error(
+    root: Path, audit: au.AuditWriter
+) -> None:
+    result = {"status": {}, "reason": [], "outcome": {}, "exit_code": [], "lower_code": {}}
+    begin(audit).finish(result)
+    assert errors(records(root)[1], "audit") == []
+
+
+def test_finish_survives_an_unusable_clock(root: Path) -> None:
+    stamps = iter(["2026-01-02T00:00:00.000000Z", "garbage"])
+    writer = au.AuditWriter(root, clock=lambda: next(stamps))
+    begin(writer).finish({"status": "ok"})
+    first, second = records(root)
+    assert second["ts"] == first["ts"]
+
+
+def test_a_real_write_failure_in_finish_raises_and_leaves_the_attempt_open(
+    root: Path, audit: au.AuditWriter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = begin(audit)
+
+    def fail(fd: int, data: Any) -> int:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(os, "write", fail)
+    with pytest.raises(lg.LogIOError):
+        attempt.finish({"status": "ok"})
+    monkeypatch.undo()
+    attempt.finish({"status": "ok"})  # the retry can still close the pair
+    assert [r["phase"] for r in records(root)] == ["attempted", "outcome"]
 
 
 def test_generated_attempt_ids_are_valid_and_unique(audit: au.AuditWriter) -> None:
@@ -195,15 +244,38 @@ def test_generated_attempt_ids_are_valid_and_unique(audit: au.AuditWriter) -> No
     assert all(re.fullmatch(r"[A-Za-z0-9._-]{8,64}", i) for i in ids)
 
 
-def test_explicit_attempt_id_is_used(root: Path, audit: au.AuditWriter) -> None:
-    attempt = begin(audit, attempt_id="retry-0001.a")
-    assert attempt.attempt_id == "retry-0001.a"
-    assert records(root)[0]["attempt_id"] == "retry-0001.a"
+def test_attempt_takes_no_caller_supplied_id() -> None:
+    assert "attempt_id" not in inspect.signature(au.AuditWriter.attempt).parameters
+    with pytest.raises(TypeError):
+        au.AuditWriter().attempt(
+            action="accept",
+            actor=ACTOR,
+            target=PR,
+            decision_id=None,
+            inputs={},
+            attempt_id="x",  # pyright: ignore[reportCallIssue]
+        )
 
 
-def test_untrusted_review_id_is_sanitized_not_trusted(root: Path, audit: au.AuditWriter) -> None:
+def test_an_injected_id_factory_supplies_ids(root: Path) -> None:
+    ids = iter(["retry-0001.a", "retry-0002.b"])
+    writer = au.AuditWriter(root, id_factory=lambda: next(ids))
+    assert begin(writer).attempt_id == "retry-0001.a"
+    assert begin(writer).attempt_id == "retry-0002.b"
+
+
+def test_a_bad_injected_id_is_refused(root: Path) -> None:
+    writer = au.AuditWriter(root, id_factory=lambda: "short")
     with pytest.raises(lg.LogRecordInvalid):
-        begin(audit).finish({"status": "ok", "review_id": "x\n" + "y" * 500})
+        begin(writer)
+    assert not (root / "audit.jsonl").exists()
+
+
+def test_attempt_cannot_be_built_directly() -> None:
+    with pytest.raises(TypeError):
+        au.Attempt()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        au.Attempt(object(), {"attempt_id": "x" * 8}, "ts", lambda body: body)  # type: ignore[arg-type]
 
 
 def test_tables_equal_the_schema() -> None:
@@ -216,8 +288,6 @@ def test_tables_equal_the_schema() -> None:
     defs = load_schema("defs")["$defs"]
     assert au.REASONS == set(defs["error_reason"]["enum"])
     assert au.OUTCOMES == set(defs["outcome"]["enum"])
-    assert au.ATTEMPT_ID_RE.pattern == props["attempt_id"]["pattern"]
-    assert au.ACTOR_RE.pattern == load_schema("defs")["$defs"]["actor"]["pattern"]
 
 
 def test_files_are_private_and_loose_mode_tightened(root: Path, audit: au.AuditWriter) -> None:

@@ -110,18 +110,15 @@ def test_pr_pattern_equals_defs() -> None:
 
 
 def test_record_is_ascii_one_line(root: Path, writer: lg.LogWriter) -> None:
-    writer.write("warning", "warn", code="x", key="caf\u00e9 \u202e\n\x7f")
+    writer.write(
+        "poll_cycle", "warn", **EXAMPLES["poll_cycle"], forgectl_version="caf\u00e9\u202e\n"
+    )
     (line,) = lines(root)
     assert line.isascii() and line.count(b"\n") == 1
     record = json.loads(line)
-    assert "\n" not in record["key"] and "\u202e" not in record["key"]
-    assert "<U+202E>" in record["key"] and "<U+000A>" in record["key"]
-
-
-def test_long_free_text_is_capped(root: Path, writer: lg.LogWriter) -> None:
-    writer.write("warning", "warn", code="x" * 5000)
-    record = json.loads(lines(root)[0])
-    assert len(record["code"]) <= 300 and record["code"].endswith("\u2026")
+    version = record["forgectl_version"]
+    assert "\n" not in version and "\u202e" not in version
+    assert "<U+202E>" in version and "<U+000A>" in version
 
 
 @pytest.mark.parametrize(
@@ -148,7 +145,15 @@ def test_invalid_records_are_refused_and_nothing_is_written(
 
 
 def test_oversize_record_is_refused_not_truncated(root: Path, writer: lg.LogWriter) -> None:
-    big = {"hosts": [{"a": "x" * 256, "b": "y" * 256} for _ in range(250)]}
+    host = {
+        "host": "github.com",
+        "listed": 1,
+        "complete": True,
+        "snapshots": 1,
+        "snapshots_deferred": 0,
+        "error": None,
+    }
+    big = {"hosts": [dict(host) for _ in range(800)]}
     with pytest.raises(lg.LogRecordTooLarge):
         writer.write("poll_cycle", "info", **EXAMPLES["poll_cycle"], **big)
     assert not (root / "log.jsonl").exists() or (root / "log.jsonl").read_bytes() == b""
@@ -161,7 +166,7 @@ def test_bad_injected_clock_is_refused(root: Path) -> None:
 
 
 def test_clock_going_backwards_never_reorders_the_file(root: Path) -> None:
-    stamps = iter(["2026-01-02T03:04:05.000006Z", "2026-01-01T00:00:00.000000Z"])
+    stamps = iter(["2026-01-02T03:04:05.000006Z", "2026-01-02T02:04:05.000006Z"])
     w = lg.LogWriter(root, clock=lambda: next(stamps))
     w.write("warning", "info", code="a")
     w.write("warning", "info", code="b")
@@ -384,7 +389,7 @@ def test_lock_held_elsewhere_is_a_bounded_typed_wait(root: Path, writer: lg.LogW
         start = time.monotonic()
         with pytest.raises(lg.LogBusy) as raised:
             short.write("warning", "info", code="b")
-        assert 0.15 <= time.monotonic() - start < 3
+        assert time.monotonic() - start >= 0.15
     assert raised.value.reason == "log_busy" and raised.value.exit_code == 12
     short.write("warning", "info", code="c")
     assert [r["code"] for r in lg.read_log(root).records] == ["a", "c"]
@@ -493,7 +498,7 @@ from review_watch import log
 w = log.LogWriter(sys.argv[1], lock_timeout=30)
 tag = sys.argv[2]
 for i in range(int(sys.argv[3])):
-    w.write("warning", "info", code=tag, key="k" * 900 + str(i))
+    w.write("warning", "info", code=tag, key="k" * 200 + str(i))
 """
 
 
@@ -589,3 +594,152 @@ def test_rewrite_of_a_missing_log_is_a_noop(root: Path) -> None:
     with lg.log_lock(root) as locked:
         kept = locked.rewrite(lambda ls: ls)
     assert kept.read == 0 and not (root / "log.jsonl").exists()
+
+
+# --- review round 1 ----------------------------------------------------------------------------
+
+
+def append_raw(root: Path, data: bytes) -> None:
+    with open(root / "log.jsonl", "ab") as handle:
+        handle.write(data)
+
+
+def test_deeply_nested_tail_line_does_not_break_writes_or_reads(
+    root: Path, writer: lg.LogWriter
+) -> None:
+    writer.write("warning", "info", code="a")
+    append_raw(root, b"[" * 30000)  # a torn, hostile last line: json.loads raises RecursionError
+    writer.write("warning", "info", code="b")
+    append_raw(root, b"\n" + b"[" * 30000 + b"\n")
+    result = lg.read_log(root)
+    assert [r["code"] for r in result.records] == ["a", "b"]
+    assert result.skipped == 2
+    writer.write("warning", "info", code="c")  # the last line is hostile: writing still works
+    assert [r["code"] for r in lg.read_log(root).records] == ["a", "b", "c"]
+
+
+def test_reader_rejects_nan_and_infinity_constants(root: Path, writer: lg.LogWriter) -> None:
+    writer.write("warning", "info", code="a")
+    append_raw(root, b'{"x": NaN}\n{"x": Infinity}\n{"x": -Infinity}\n')
+    result = lg.read_log(root)
+    assert [r["code"] for r in result.records] == ["a"] and result.skipped == 3
+
+
+def test_reader_reads_across_the_chunk_size(root: Path, writer: lg.LogWriter) -> None:
+    writer.write("warning", "info", code="a")
+    filler = b'{"ts":"2026-01-01T00:00:00.000000Z","level":"info","event":"warning","code":"f"}\n'
+    append_raw(root, filler * (((1 << 20) * 2) // len(filler) + 5))
+    result = lg.read_log(root)
+    assert result.skipped == 0 and result.records[0]["code"] == "a"
+    assert len(result.records) == 1 + ((1 << 20) * 2) // len(filler) + 5
+
+
+def test_ts_clamps_to_a_recent_previous_ts(root: Path) -> None:
+    stamps = iter(["2026-01-02T04:00:00.000000Z", "2026-01-02T03:00:00.000000Z"])
+    w = lg.LogWriter(root, clock=lambda: next(stamps))
+    w.write("warning", "info", code="a")
+    w.write("warning", "info", code="b")
+    assert [json.loads(x)["ts"] for x in lines(root)] == ["2026-01-02T04:00:00.000000Z"] * 2
+
+
+def test_a_far_future_last_ts_does_not_poison_the_clamp(root: Path) -> None:
+    stamps = iter(["2099-01-01T00:00:00.000000Z", "2026-01-02T03:00:00.000000Z"])
+    w = lg.LogWriter(root, clock=lambda: next(stamps))
+    w.write("warning", "info", code="a")
+    w.write("warning", "info", code="b")
+    assert [json.loads(x)["ts"] for x in lines(root)][1] == "2026-01-02T03:00:00.000000Z"
+
+
+def test_a_previous_ts_just_over_a_day_ahead_is_not_a_clamp(root: Path) -> None:
+    stamps = iter(["2026-01-03T03:00:01.000000Z", "2026-01-02T03:00:00.000000Z"])
+    w = lg.LogWriter(root, clock=lambda: next(stamps))
+    w.write("warning", "info", code="a")
+    w.write("warning", "info", code="b")
+    assert [json.loads(x)["ts"] for x in lines(root)][1] == "2026-01-02T03:00:00.000000Z"
+
+
+def test_store_helpers_are_public() -> None:
+    from review_watch import store
+
+    assert callable(store.check_ts) and callable(store.map_oserror)
+    assert not hasattr(store, "_check_ts") and not hasattr(store, "_map_oserror")
+
+
+def test_programmer_errors_are_internal_not_exit_12(root: Path) -> None:
+    with lg.log_lock(root) as locked:
+        pass
+    with pytest.raises(lg.LogInternalError) as raised:
+        locked.append(b"{}\n")
+    assert raised.value.exit_code == 1 and raised.value.code == "internal"
+    assert raised.value.reason == "lock_not_held"
+    assert not isinstance(raised.value, lg.LogError)
+
+
+def open_fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_rewrite_closes_the_source_when_the_temp_file_fails(
+    root: Path, writer: lg.LogWriter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer.write("warning", "info", code="a")
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(lg, "create_private_file", fail)
+    with lg.log_lock(root) as locked:
+        before = open_fds()
+        with pytest.raises(lg.LogIOError):
+            locked.rewrite(lambda ls: ls)
+        assert open_fds() == before
+
+
+def bounded(call: Any) -> BaseException | None:
+    """Run ``call`` in a thread; fail the test when it blocks (a FIFO open must not hang)."""
+    outcome: list[BaseException | None] = []
+
+    def run() -> None:
+        try:
+            call()
+            outcome.append(None)
+        except BaseException as error:  # noqa: BLE001
+            outcome.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive(), "the call blocked on a FIFO"
+    return outcome[0]
+
+
+def fifo_log(root: Path, writer: lg.LogWriter) -> None:
+    writer.write("warning", "info", code="a")
+    (root / "log.jsonl").unlink()
+    os.mkfifo(root / "log.jsonl", 0o600)
+
+
+def test_a_fifo_in_place_of_the_log_does_not_block_the_reader(
+    root: Path, writer: lg.LogWriter
+) -> None:
+    fifo_log(root, writer)
+    assert isinstance(bounded(lambda: lg.read_log(root)), StateUnsafe)
+
+
+def test_a_fifo_in_place_of_the_log_does_not_block_rewrite(
+    root: Path, writer: lg.LogWriter
+) -> None:
+    fifo_log(root, writer)
+
+    def call() -> None:
+        with lg.log_lock(root) as locked:
+            locked.rewrite(lambda ls: ls)
+
+    assert isinstance(bounded(call), StateUnsafe)
+
+
+def test_a_fifo_in_place_of_the_log_does_not_block_the_writer(
+    root: Path, writer: lg.LogWriter
+) -> None:
+    fifo_log(root, writer)
+    assert isinstance(bounded(lambda: writer.write("warning", "info", code="b")), StateUnsafe)

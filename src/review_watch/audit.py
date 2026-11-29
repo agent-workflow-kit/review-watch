@@ -1,7 +1,8 @@
 """``audit.jsonl``: one ``attempted`` / ``outcome`` record pair per external action.
 
 What lives here (issue #9): :class:`AuditWriter` and :class:`Attempt` (the pair), the validation
-of every field against the audit schema's grammars, and the bounded reader.
+of every field against the audit schema's grammars (:class:`~review_watch.log.Spec` tables that
+tests compare with ``schemas/audit.json``), and the bounded reader.
 
 Rules this module keeps:
 
@@ -9,38 +10,49 @@ Rules this module keeps:
   ``attempt_id`` and every other identifying field. ``attempted`` is on disk (``fsync``-ed)
   before :meth:`AuditWriter.attempt` returns, so the external call it announces can only follow
   it. An attempt that never finishes stays an open half on purpose: a lost result.
+* Strict before the action, total after it. :meth:`AuditWriter.attempt` refuses any field
+  outside its grammar (nothing is written, the action must not run). :meth:`Attempt.finish`
+  runs after the external action happened, so it never raises a validation error: each result
+  field is checked on its own and a bad one is coerced (an invalid ``status`` becomes
+  ``failed``; an invalid nullable field becomes ``null``; an invalid non-nullable or unknown
+  field is dropped). The schema has no place to flag a coercion, so none is recorded. Only a
+  real write failure (disk full, I/O error) raises, and the attempt stays open for a retry.
+* ``attempted`` is refused when its line plus ``OUTCOME_RESERVE_BYTES`` would exceed the audit
+  line cap, so the outcome of an accepted attempt always fits.
 * Each append is one ``write`` on an ``O_APPEND`` descriptor, ``fsync``-ed, and does not take
   ``log.lock``: a long ``prune`` of ``log.jsonl`` never delays an audit record, and nothing here
   can rewrite, truncate or prune the file (it is never pruned; awkit reads its last 64 MiB).
+* ``ts`` is the clock's, never clamped to the file's last line (awkit pairs records by
+  ``attempt_id``, not by file order); an outcome's ``ts`` is clamped to its own attempt's.
 * Every free-text field is sanitized; a value outside its grammar is refused, never logged raw.
 """
 
 from __future__ import annotations
 
-import re
 import secrets
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Final
 
 from review_watch import log as _log
-from review_watch.sanitize import is_valid_id
+from review_watch.log import (
+    Spec,
+    bool_spec,
+    enum_spec,
+    int_spec,
+    pattern_spec,
+)
 from review_watch.store import prepare_state_dir, utc_now
 
 AUDIT_FILE: Final = "audit.jsonl"
 MAX_READ_BYTES: Final = _log.MAX_READ_BYTES
 MAX_AUDIT_RECORD_BYTES: Final = 16 * 1024
+# Room kept free in an ``attempted`` line for its outcome (the largest ``result`` the schema
+# allows is well under 1 KiB).
+OUTCOME_RESERVE_BYTES: Final = 2048
 
 ACTIONS: Final = ("accept", "auto_post", "reject", "rerun", "resume", "gate_outcome")
 STATUSES: Final = ("ok", "failed", "refused", "vetoed", "escalated", "noop")
-INPUT_FIELDS: Final = (
-    "head_sha", "draft_id", "draft_sha256", "config_sha256", "plan_sha256", "round",
-    "override_escalation", "intent_decision_ids", "actor_source", "stdin_tty",
-)  # fmt: skip
-RESULT_FIELDS: Final = (
-    "status", "exit_code", "reason", "review_id", "already_posted", "plan_sha256",
-    "run_canceled", "job_resolved", "outcome", "lower_code", "lower_reason",
-)  # fmt: skip
 REASONS: Final = frozenset(
     [
         "all_hosts_failed",
@@ -83,13 +95,46 @@ REASONS: Final = frozenset(
     ]
 )
 OUTCOMES: Final = frozenset(["agree", "disagree"])
-ATTEMPT_ID_RE: Final = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
-ACTOR_RE: Final = re.compile(r"^(human|auto):[A-Za-z0-9._@-]{1,64}$")
-_SHA_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-_SHA256_RE: Final = re.compile(r"[0-9a-f]{64}")
-_DRAFT_RE: Final = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-_CODE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_ACTOR_SOURCES: Final = ("flag", "tty", "default")
+
+# Copies of schemas/defs.json and audit.json (tests compare them with the schemas).
+_SHA256: Final = r"^[0-9a-f]{64}$"
+ATTEMPT_ID_SPEC: Final = pattern_spec(r"^[A-Za-z0-9._-]{8,64}$")
+ACTOR_SPEC: Final = pattern_spec(r"^(human|auto):[A-Za-z0-9._@-]{1,64}$")
+ACTION_SPEC: Final = enum_spec(*ACTIONS)
+DECISION_ID_SPEC: Final = _log.DECISION_ID_SPEC
+DECISION_IDS_SPEC: Final = _log.DECISION_IDS_SPEC
+
+INPUT_SPECS: Final[Mapping[str, Spec]] = {
+    "head_sha": pattern_spec(r"^[0-9a-f]{40}$"),
+    "draft_id": pattern_spec(r"^[0-9A-HJKMNP-TV-Z]{26}$"),
+    "draft_sha256": pattern_spec(_SHA256),
+    "config_sha256": pattern_spec(_SHA256),
+    "plan_sha256": pattern_spec(_SHA256),
+    "round": _log.ROUND_SPEC,
+    "override_escalation": Spec("str_or_bool", max_length=64),
+    "intent_decision_ids": DECISION_IDS_SPEC,
+    "actor_source": enum_spec("flag", "tty", "default"),
+    "stdin_tty": bool_spec(),
+}
+RESULT_SPECS: Final[Mapping[str, Spec]] = {
+    "status": enum_spec(*STATUSES),
+    "exit_code": int_spec(nullable=True),
+    "reason": enum_spec(*sorted(REASONS), nullable=True),
+    "review_id": pattern_spec(
+        r"^[A-Za-z0-9._:@/=+#][A-Za-z0-9._:@/=+#-]{0,127}$", nullable=True, max_length=128
+    ),
+    "already_posted": bool_spec(nullable=True),
+    "plan_sha256": pattern_spec(_SHA256, nullable=True),
+    "run_canceled": bool_spec(),
+    "job_resolved": bool_spec(),
+    "outcome": enum_spec(*sorted(OUTCOMES), nullable=True),
+    "lower_code": pattern_spec(_log.CODE_PATTERN, nullable=True),
+    "lower_reason": pattern_spec(_log.CODE_PATTERN, nullable=True),
+}
+INPUT_FIELDS: Final = tuple(INPUT_SPECS)
+RESULT_FIELDS: Final = tuple(RESULT_SPECS)
+
+_CONSTRUCTOR_KEY: Final = object()
 
 AuditError = _log.LogError
 ReadResult = _log.ReadResult
@@ -100,49 +145,14 @@ def new_attempt_id() -> str:
     return secrets.token_hex(16)
 
 
-def _fail(what: str) -> _log.LogRecordInvalid:
-    return _log.LogRecordInvalid(what)
-
-
-def _need(value: object, pattern: re.Pattern[str], what: str) -> str:
-    if not isinstance(value, str) or len(value) > 300 or pattern.fullmatch(value) is None:
-        raise _fail(f"{what} is not valid")
-    return value
-
-
 def _check_inputs(inputs: object) -> dict[str, Any]:
     if not isinstance(inputs, Mapping):
-        raise _fail("inputs must be an object")
-    unknown = set(inputs) - set(INPUT_FIELDS)
-    if unknown:
-        raise _fail(f"inputs has no field {sorted(map(str, unknown))[0][:60]!r}")
+        raise _log.LogRecordInvalid("inputs must be an object")
     out: dict[str, Any] = {}
     for name, value in inputs.items():
-        if name == "head_sha":
-            out[name] = _need(value, _SHA_RE, name)
-        elif name in ("draft_sha256", "config_sha256", "plan_sha256"):
-            out[name] = _need(value, _SHA256_RE, name)
-        elif name == "draft_id":
-            out[name] = _need(value, _DRAFT_RE, name)
-        elif name == "round":
-            if not is_valid_id("round_id", value):
-                raise _fail("round is not a round id")
-            out[name] = value
-        elif name == "override_escalation":
-            if not isinstance(value, (str, bool)) or (isinstance(value, str) and len(value) > 64):
-                raise _fail("override_escalation must be a short string or a boolean")
-            out[name] = _log.clean_value(value)
-        elif name == "intent_decision_ids":
-            _log.check_id_fields({"decision_ids": value})
-            out[name] = list(value)
-        elif name == "actor_source":
-            if value not in _ACTOR_SOURCES:
-                raise _fail("actor_source is not flag, tty or default")
-            out[name] = value
-        else:  # stdin_tty
-            if not isinstance(value, bool):
-                raise _fail("stdin_tty must be a boolean")
-            out[name] = value
+        if not isinstance(name, str) or name not in INPUT_SPECS:
+            raise _log.LogRecordInvalid("inputs has a field the schema does not allow")
+        out[name] = INPUT_SPECS[name].check(value, f"inputs.{name}")
     return out
 
 
@@ -151,72 +161,67 @@ def _check_decision_id(value: object) -> Any:
         return None
     if isinstance(value, (list, tuple)):
         if not value:
-            raise _fail("decision_id must not be an empty list")
-        _log.check_id_fields({"decision_ids": value})
-        return list(value)
-    if not is_valid_id("decision_id", value):
-        raise _fail("decision_id is not a decision id")
-    return value
+            raise _log.LogRecordInvalid("decision_id must not be an empty list")
+        return DECISION_IDS_SPEC.check(value, "decision_id")
+    return DECISION_ID_SPEC.check(value, "decision_id")
 
 
-def _check_result(result: object) -> dict[str, Any]:
-    if not isinstance(result, Mapping):
-        raise _fail("result must be an object")
-    unknown = set(result) - set(RESULT_FIELDS)
-    if unknown:
-        raise _fail(f"result has no field {sorted(map(str, unknown))[0][:60]!r}")
-    if result.get("status") not in STATUSES:
-        raise _fail("result.status is not a known status")
+def coerce_result(result: object) -> dict[str, Any]:
+    """``result`` as an outcome ``result`` that always validates; never raises.
+
+    ``status`` outside its enum (or missing) becomes ``failed``. Every other field is checked on
+    its own: a bad nullable field becomes ``null``, a bad non-nullable field and an unknown field
+    are dropped. Values are never repeated in any message (there is none).
+    """
+    source: Mapping[Any, Any] = result if isinstance(result, Mapping) else {}
     out: dict[str, Any] = {}
-    for name, value in result.items():
-        if name in ("lower_code", "lower_reason") and value is not None:
-            out[name] = _need(value, _CODE_RE, name)
-        elif name == "exit_code":
-            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-                raise _fail("exit_code must be an integer or null")
-            out[name] = _log.clean_value(value)
-        elif name == "already_posted":
-            if value is not None and not isinstance(value, bool):
-                raise _fail("already_posted must be a boolean or null")
-            out[name] = value
-        elif name in ("run_canceled", "job_resolved"):
-            if not isinstance(value, bool):
-                raise _fail(f"{name} must be a boolean")
-            out[name] = value
-        elif name == "plan_sha256":
-            out[name] = None if value is None else _need(value, _SHA256_RE, name)
-        elif name == "review_id":
-            if value is not None and not is_valid_id("review_id", value):
-                raise _fail("review_id is not a review id")  # host-controlled: never logged raw
-            out[name] = value
-        elif name in ("reason", "outcome"):
-            allowed = REASONS if name == "reason" else OUTCOMES
-            if value is not None and value not in allowed:
-                raise _fail(f"{name} is not a known value")
-            out[name] = value
-        else:  # status
-            out[name] = value
+    try:
+        out["status"] = RESULT_SPECS["status"].check(source.get("status"), "status")
+    except _log.LogRecordInvalid:
+        out["status"] = "failed"
+    for name, spec in RESULT_SPECS.items():
+        if name == "status" or name not in source:
+            continue
+        try:
+            out[name] = spec.check(source[name], name)
+        except _log.LogRecordInvalid:
+            if spec.nullable:
+                out[name] = None
     return out
 
 
 class Attempt:
-    """The open half of a pair; :meth:`finish` writes the other half exactly once."""
+    """The open half of a pair; :meth:`finish` writes the other half exactly once.
 
-    def __init__(self, writer: AuditWriter, base: dict[str, Any], attempted_ts: str) -> None:
-        self._writer = writer
+    Built only by :meth:`AuditWriter.attempt`.
+    """
+
+    def __init__(
+        self,
+        key: object,
+        base: dict[str, Any],
+        attempted_ts: str,
+        append: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        if key is not _CONSTRUCTOR_KEY:
+            raise TypeError("an Attempt is created by AuditWriter.attempt()")
         self._base = base
         self._ts = attempted_ts
+        self._append = append
         self._done = False
         self.attempt_id: str = base["attempt_id"]
 
-    def finish(self, result: Mapping[str, Any]) -> dict[str, Any]:
-        """Append the ``outcome`` record. An invalid result raises and leaves the pair open."""
+    def finish(self, result: object) -> dict[str, Any]:
+        """Append the ``outcome`` record; call it after the external action ran.
+
+        It never raises a validation error (see the module docstring); a write failure raises
+        and leaves the attempt open.
+        """
         if self._done:
-            raise AuditError("this attempt already has an outcome", reason="attempt_finished")
-        clean = _check_result(result)
-        record = self._writer._append(  # pyright: ignore[reportPrivateUsage]
-            {**self._base, "phase": "outcome", "result": clean}, not_before=self._ts
-        )
+            raise _log.LogInternalError(
+                "this attempt already has an outcome", reason="attempt_finished"
+            )
+        record = self._append({**self._base, "phase": "outcome", "result": coerce_result(result)})
         self._done = True
         return record
 
@@ -225,10 +230,15 @@ class AuditWriter:
     """Appends validated record pairs to ``<root>/audit.jsonl``."""
 
     def __init__(
-        self, root: Path | str | None = None, *, clock: Callable[[], str] = utc_now
+        self,
+        root: Path | str | None = None,
+        *,
+        clock: Callable[[], str] = utc_now,
+        id_factory: Callable[[], str] = new_attempt_id,
     ) -> None:
         self._root = None if root is None else Path(root)
         self._clock = clock
+        self._new_id = id_factory
 
     def attempt(
         self,
@@ -238,34 +248,47 @@ class AuditWriter:
         target: str,
         decision_id: object,
         inputs: Mapping[str, Any],
-        attempt_id: str | None = None,
     ) -> Attempt:
-        """Write the ``attempted`` record (durably) and return its open pair."""
-        if action not in ACTIONS:
-            raise _fail("action is not a known audit action")
-        ident = (
-            new_attempt_id()
-            if attempt_id is None
-            else _need(attempt_id, ATTEMPT_ID_RE, "attempt_id")
-        )
+        """Write the ``attempted`` record (durably) and return its open pair.
+
+        Strict: any invalid argument raises :class:`~review_watch.log.LogRecordInvalid` and
+        writes nothing, so the external action it announces must not run.
+        """
         base: dict[str, Any] = {
-            "attempt_id": ident,
-            "actor": _need(actor, ACTOR_RE, "actor"),
+            "attempt_id": ATTEMPT_ID_SPEC.check(self._new_id(), "attempt_id"),
+            "actor": ACTOR_SPEC.check(actor, "actor"),
             "decision_id": _check_decision_id(decision_id),
             "target": _log.check_pr(target),
-            "action": action,
+            "action": ACTION_SPEC.check(action, "action"),
             "inputs": _check_inputs(inputs),
         }
-        record = self._append({**base, "phase": "attempted", "result": None}, not_before=None)
-        return Attempt(self, base, record["ts"])
+        record = self._append(
+            {**base, "phase": "attempted", "result": None},
+            not_before=None,
+            reserve=OUTCOME_RESERVE_BYTES,
+        )
+        stamp: str = record["ts"]
+        return Attempt(
+            _CONSTRUCTOR_KEY,
+            base,
+            stamp,
+            lambda body: self._append(body, not_before=stamp, reserve=0),
+        )
 
-    def _append(self, body: dict[str, Any], *, not_before: str | None) -> dict[str, Any]:
-        stamp = _log.check_ts(self._clock())
+    def _append(
+        self, body: dict[str, Any], *, not_before: str | None, reserve: int
+    ) -> dict[str, Any]:
+        try:
+            stamp = _log.check_ts(self._clock())
+        except _log.LogRecordInvalid:
+            if not_before is None:
+                raise
+            stamp = not_before  # an outcome never fails on the clock
         if not_before is not None and stamp < not_before:
             stamp = not_before
         record = {"ts": stamp, **body}
-        line = _log.encode_record(record, max_bytes=MAX_AUDIT_RECORD_BYTES)
-        base = prepare_state_dir(_log._root(self._root))  # pyright: ignore[reportPrivateUsage]
+        line = _log.encode_record(record, max_bytes=MAX_AUDIT_RECORD_BYTES - reserve)
+        base = prepare_state_dir(_log.resolve_root(self._root))
         _log.append_bytes(base, AUDIT_FILE, line, locked=False, durable=True)
         return record
 

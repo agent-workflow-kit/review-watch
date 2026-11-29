@@ -3,26 +3,38 @@
 What lives here (issue #9): the validated, sanitized, size-capped record writer for
 ``log.jsonl``; ``log.lock`` and :func:`log_lock`, the only way to take it (``prune`` rewrites the
 log through :meth:`LockedLog.rewrite`, never by reimplementing the lock); the bounded, torn-line
-tolerant reader.
+tolerant reader; and :class:`Spec`, the small table-driven validator that mirrors the field
+grammars of ``schemas/`` (``jsonschema`` is a development dependency only, so the tables live in
+code and tests compare them with the schemas).
 
 Rules this module keeps:
 
-* A record is built from known fields only, every string sanitized (``sanitize_text``), every
-  identifier checked against its grammar, the whole line capped at ``MAX_RECORD_BYTES`` and
-  ASCII-escaped. A bad record raises :class:`LogRecordInvalid` and writes nothing; nothing is
-  ever truncated to fit.
+* A record is built from known fields only. Every field is checked against its :class:`Spec`
+  (enum, pattern, integer range, nullability, array length); a value outside it raises
+  :class:`LogRecordInvalid` and writes nothing. Pattern and enum fields are refused, never
+  sanitized; free text is sanitized (``sanitize_text``) and its length checked afterwards.
+  The whole line is capped at ``MAX_RECORD_BYTES`` and ASCII-escaped; nothing is ever truncated
+  to fit.
 * Every ``log.jsonl`` append takes an exclusive ``flock`` on ``log.lock`` (opened by path,
   ``O_NOFOLLOW``, identity re-checked after the lock is won, so a replaced lock file never gives
   two holders), opens ``log.jsonl`` by path, and writes the line with one ``write`` on an
   ``O_APPEND`` descriptor. The wait is bounded and ends in :class:`LogBusy`. ``flock`` dies with
   its holder, so there is no stale lock. The lock is per open file description: it is not
-  re-entrant, not even inside one process.
+  re-entrant, not even inside one process (a writer called while its own process holds the lock
+  waits until :class:`LogBusy`).
+* ``ts`` is taken under the lock and never goes back: it is clamped up to the last record's
+  ``ts``, but only when that ``ts`` is no later than the clock plus 24 hours. A last ``ts``
+  further ahead (a clock that was once wrong, or a hostile line) is not trusted: the real clock
+  is used, so one bad line cannot freeze every later record.
 * A torn last line (a crash mid-write) is never extended: the next append starts a new line, and
-  readers skip lines that are not a JSON object.
+  readers skip lines that are not a JSON object (deeply nested lines and ``NaN``/``Infinity``
+  constants count as garbage).
 * A write that fails (disk full, I/O error) raises a typed error and rolls the file back to its
   size before the write; nothing is lost silently.
 * ``log.jsonl`` appends are not ``fsync``-ed (a lost tail after a power cut is acceptable for a
   diagnostic log); ``audit.jsonl`` is (see ``audit``).
+* Files are opened ``O_NOFOLLOW | O_NONBLOCK`` and checked to be regular files, so a FIFO put in
+  place of a state file is refused instead of blocking.
 """
 
 from __future__ import annotations
@@ -36,18 +48,18 @@ import re
 import stat
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Any, Final
 
-from review_watch.sanitize import dumps_ascii, is_valid_id, sanitize_text
+from review_watch import store as _store
+from review_watch.sanitize import dumps_ascii, sanitize_text
 from review_watch.store import (
     StateUnsafe,
     StoreError,
     StoreInputError,
-    _check_ts,  # pyright: ignore[reportPrivateUsage]
-    _map_oserror,  # pyright: ignore[reportPrivateUsage]
     check_private_dir,
     create_private_file,
     prepare_state_dir,
@@ -60,67 +72,13 @@ LOCK_FILE: Final = "log.lock"
 MAX_READ_BYTES: Final = 64 * 1024 * 1024  # awkit reads the last 64 MiB of each file
 MAX_RECORD_BYTES: Final = 64 * 1024  # one encoded line, newline included
 LOCK_TIMEOUT_S: Final = 10.0
-STRING_LIMIT: Final = 256  # input characters per string, before marking
-MAX_ITEMS: Final = 256
-MAX_DEPTH: Final = 3
+STRING_LIMIT: Final = 256  # input characters per free-text string, before marking
 MAX_INT: Final = 2**53
+MAX_FUTURE_PREVIOUS: Final = timedelta(hours=24)  # a last ts further ahead is not trusted
 LEVELS: Final = ("debug", "info", "warn", "error")
-
-# Copies of schemas/defs.json (tests compare them); matched with fullmatch only.
-PR_RE: Final = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
-    r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}$"
-)
-_KEY_RE: Final = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-_MAX_PR_LENGTH: Final = 400
-
-# Fields of each event besides ts, level and event (tests compare these with schemas/log.json).
-EVENT_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
-    "poll_cycle": (
-        "started_at", "finished_at", "discovered", "new_items", "skipped", "out_of_scope",
-        "finalized", "stale", "closed", "started", "queued", "already_running", "deadline_hit",
-        "hosts", "errors", "forgectl_version",
-    ),
-    "item_state": ("item", "pr", "from", "to", "reason"),
-    "round_state": ("round", "from", "to", "reason", "tier"),
-    "round_not_created": ("item", "pr", "reason"),
-    "gate_call": (
-        "round", "policy", "decision_id", "decision", "enforced", "exit_code", "error",
-        "duration_ms",
-    ),
-    "hook_result": (
-        "hook", "round", "exit_code", "duration_ms", "timed_out", "async", "vetoed",
-        "decision_ids",
-    ),
-    "finalize": ("round", "step", "run_id", "attempt"),
-    "host_failed": ("host", "code", "consecutive_failures"),
-    "gate_outcome": ("round", "decision_id", "outcome", "changed", "error"),
-    "item_renamed": ("item", "pr", "repo", "previous_repo"),
-    "warning": ("code", "key", "round", "pr"),
-}  # fmt: skip
-EVENT_REQUIRED: Final[Mapping[str, tuple[str, ...]]] = {
-    "poll_cycle": ("started_at", "finished_at", "already_running"),
-    "item_state": ("item", "pr", "from", "to", "reason"),
-    "round_state": ("round", "from", "to", "reason"),
-    "round_not_created": ("item", "pr", "reason"),
-    "gate_call": ("round", "policy", "exit_code"),
-    "hook_result": ("hook", "exit_code", "timed_out"),
-    "finalize": ("round", "step"),
-    "host_failed": ("host", "code"),
-    "gate_outcome": ("round", "decision_id", "outcome"),
-    "item_renamed": ("item", "pr", "repo"),
-    "warning": ("code",),
-}
-
-# Fields holding an identifier of a known grammar (checked before anything is written).
-_ID_GRAMMARS: Final[Mapping[str, str]] = {
-    "item": "item_id",
-    "round": "round_id",
-    "run_id": "run_id",
-    "host": "host",
-    "decision_id": "decision_id",
-}
-
+_TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
+_MAX_PATTERN_INPUT: Final = 400  # no regex runs over a longer string
+_READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 # --- errors -----------------------------------------------------------------------------
 
@@ -133,6 +91,12 @@ class LogError(StoreError):
     reason = "log_error"
 
 
+# todo(#10): the reasons below (log_busy, log_io, log_disk_full, invalid_record,
+# record_too_large, hardlinked) are not in the ``error_reason`` enum of schemas/defs.json yet;
+# #10 owns the schema change and the exit mapping (docs/interface.md, "Log and audit error
+# reasons"). Until then ``audit`` coerces such a reason to null in an outcome record.
+
+
 class LogBusy(LogError):
     """``log.lock`` was held past the bounded wait."""
 
@@ -143,6 +107,14 @@ class LogIOError(LogError):
     """The operating system refused a write or read; ``log_disk_full`` for a full disk or quota."""
 
     reason = "log_io"
+
+
+class LogInternalError(StoreError):
+    """A programmer error (an API used wrongly); exit 1 ``internal``, never a state failure."""
+
+    exit_code = 1
+    code = "internal"
+    reason = "log_internal"
 
 
 class LogRecordInvalid(StoreInputError):
@@ -161,72 +133,346 @@ def _io_error(error: OSError, path: Path) -> StoreError:
     if error.errno in (errno.ENOSPC, errno.EDQUOT):
         return LogIOError(f"no space left for {path}: {error.strerror}", reason="log_disk_full")
     if error.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.EISDIR):
-        return _map_oserror(error, path)
+        return _store.map_oserror(error, path)
     return LogIOError(f"cannot use {path}: {error.strerror or error}")
 
 
-# --- building records -----------------------------------------------------------------------
+# --- field specs (the code's copy of the schemas' grammars) -------------------------------------
 
 
-def clean_value(value: object, depth: int = 0) -> Any:
-    """``value`` as plain JSON: strings sanitized and capped, containers bounded, else refused."""
-    if value is None or isinstance(value, bool):
+@dataclass(frozen=True, eq=False)
+class Spec:
+    """One field's grammar. :meth:`check` returns the value to store or raises
+    :class:`LogRecordInvalid` (the message never repeats the value). :meth:`schema` is the
+    normalized JSON-schema fragment the spec stands for; tests compare it with ``schemas/``.
+    """
+
+    kind: str  # enum, pattern, ts, int, bool, str, str_or_bool, array, object
+    nullable: bool = False
+    values: tuple[Any, ...] = ()
+    pattern: re.Pattern[str] | None = None
+    in_schema: bool = True  # False: the code is stricter than the schema's pattern
+    minimum: int | None = None
+    max_length: int | None = None
+    max_items: int | None = None
+    item: Spec | None = None
+    fields: Mapping[str, Spec] = field(default_factory=lambda: {})
+
+    def optional(self) -> Spec:
+        return Spec(**{**self.__dict__, "nullable": True})
+
+    def check(self, value: object, name: str = "value") -> Any:
+        if value is None:
+            if self.nullable:
+                return None
+            raise LogRecordInvalid(f"{name} must not be null")
+        return getattr(self, f"_check_{self.kind}")(value, name)
+
+    # -- checks, one per kind
+
+    def _check_enum(self, value: object, name: str) -> Any:
+        for allowed in self.values:
+            if type(value) is type(allowed) and value == allowed:
+                return value
+        raise LogRecordInvalid(f"{name} is not an allowed value")
+
+    def _check_pattern(self, value: object, name: str) -> str:
+        limit = self.max_length or _MAX_PATTERN_INPUT
+        if (
+            not isinstance(value, str)
+            or len(value) > limit
+            or self.pattern is None
+            or self.pattern.fullmatch(value) is None
+        ):
+            raise LogRecordInvalid(f"{name} is not valid")
         return value
-    if isinstance(value, int):
-        if abs(value) >= MAX_INT:
-            raise LogRecordInvalid("integer out of range")
+
+    def _check_ts(self, value: object, name: str) -> str:
+        if not isinstance(value, str):
+            raise LogRecordInvalid(f"{name} is not a timestamp")
+        return check_ts(value)
+
+    def _check_int(self, value: object, name: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise LogRecordInvalid(f"{name} must be an integer")
+        if abs(value) >= MAX_INT or (self.minimum is not None and value < self.minimum):
+            raise LogRecordInvalid(f"{name} is out of range")
         return int(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise LogRecordInvalid("number is not finite")
+
+    def _check_bool(self, value: object, name: str) -> bool:
+        if not isinstance(value, bool):
+            raise LogRecordInvalid(f"{name} must be a boolean")
         return value
-    if isinstance(value, str):
-        return sanitize_text(value, limit=STRING_LIMIT)
-    if depth >= MAX_DEPTH and isinstance(value, (list, tuple, dict)):
-        raise LogRecordInvalid("value is nested too deeply")
-    if isinstance(value, (list, tuple)):
-        if len(value) > MAX_ITEMS:
-            raise LogRecordInvalid("list is too long")
-        return [clean_value(item, depth + 1) for item in value]
-    if isinstance(value, dict):
-        if len(value) > MAX_ITEMS:
-            raise LogRecordInvalid("object has too many keys")
+
+    def _check_str(self, value: object, name: str) -> str:
+        if not isinstance(value, str):
+            raise LogRecordInvalid(f"{name} must be a string")
+        text = sanitize_text(value, limit=STRING_LIMIT)
+        if self.max_length is not None and len(text) > self.max_length:
+            raise LogRecordInvalid(f"{name} is too long")
+        return text
+
+    def _check_str_or_bool(self, value: object, name: str) -> str | bool:
+        if isinstance(value, bool):
+            return value
+        return self._check_str(value, name)
+
+    def _check_array(self, value: object, name: str) -> list[Any]:
+        if not isinstance(value, (list, tuple)):
+            raise LogRecordInvalid(f"{name} must be a list")
+        if self.max_items is not None and len(value) > self.max_items:
+            raise LogRecordInvalid(f"{name} has too many items")
+        assert self.item is not None
+        return [self.item.check(entry, f"{name} item") for entry in value]
+
+    def _check_object(self, value: object, name: str) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise LogRecordInvalid(f"{name} must be an object")
+        for key in value:
+            if not isinstance(key, str) or key not in self.fields:
+                raise LogRecordInvalid(f"{name} has a field the schema does not allow")
         out: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str) or _KEY_RE.fullmatch(key) is None:
-                raise LogRecordInvalid("object key is not a plain name")
-            out[key] = clean_value(item, depth + 1)
+        for key, spec in self.fields.items():
+            if key not in value:
+                raise LogRecordInvalid(f"{name} needs {key}")
+            out[key] = spec.check(value[key], f"{name}.{key}")
         return out
-    raise LogRecordInvalid(f"unsupported value of type {type(value).__name__}")
+
+    def schema(self) -> dict[str, Any]:
+        out: dict[str, Any]
+        if self.kind == "enum":
+            out = {"enum": list(self.values)}
+        elif self.kind in ("pattern", "ts"):
+            out = {"type": "string"}
+            if self.in_schema and self.pattern is not None:
+                out["pattern"] = self.pattern.pattern
+            if self.max_length is not None:
+                out["maxLength"] = self.max_length
+        elif self.kind == "int":
+            out = {"type": "integer"}
+            if self.minimum is not None:
+                out["minimum"] = self.minimum
+        elif self.kind == "bool":
+            out = {"type": "boolean"}
+        elif self.kind == "str":
+            out = {"type": "string", "maxLength": self.max_length}
+        elif self.kind == "str_or_bool":
+            out = {"type": ["boolean", "string"], "maxLength": self.max_length}
+        elif self.kind == "array":
+            assert self.item is not None
+            out = {"type": "array", "items": self.item.schema()}
+            if self.max_items is not None:
+                out["maxItems"] = self.max_items
+        else:
+            out = {
+                "type": "object",
+                "properties": {k: v.schema() for k, v in self.fields.items()},
+                "required": sorted(self.fields),
+                "additionalProperties": False,
+            }
+        if self.nullable:
+            out["nullable"] = True
+        return out
+
+
+def enum_spec(*values: Any, nullable: bool = False) -> Spec:
+    return Spec("enum", nullable, values=values)
+
+
+def pattern_spec(
+    pattern: str, *, nullable: bool = False, max_length: int | None = None, in_schema: bool = True
+) -> Spec:
+    return Spec(
+        "pattern", nullable, pattern=re.compile(pattern), max_length=max_length, in_schema=in_schema
+    )
+
+
+def uint_spec(*, nullable: bool = False) -> Spec:
+    return Spec("int", nullable, minimum=0)
+
+
+def int_spec(*, nullable: bool = False) -> Spec:
+    return Spec("int", nullable)
+
+
+def bool_spec(*, nullable: bool = False) -> Spec:
+    return Spec("bool", nullable)
+
+
+def array_spec(item: Spec, *, max_items: int | None = None) -> Spec:
+    return Spec("array", item=item, max_items=max_items)
+
+
+# Copies of schemas/defs.json (tests compare them); matched with fullmatch only.
+_HOST: Final = (
+    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
+)
+PR_RE: Final = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
+    r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}$"
+)
+CODE_PATTERN: Final = r"^[a-z][a-z0-9_]{0,63}$"
+
+TS_SPEC: Final = Spec(
+    "ts",
+    pattern=re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"),
+)
+PR_SPEC: Final = Spec("pattern", pattern=PR_RE)
+ITEM_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}$")
+ROUND_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}#[1-9][0-9]{0,8}$")
+RUN_SPEC: Final = pattern_spec(r"^rr-[a-z2-7]{8}$")
+HOST_SPEC: Final = pattern_spec("^" + _HOST + "$")
+REPO_SPEC: Final = pattern_spec("^" + _HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+$")
+DECISION_ID_SPEC: Final = pattern_spec(r"^[A-Za-z0-9._:@/-]{1,128}$")
+DECISION_IDS_SPEC: Final = array_spec(DECISION_ID_SPEC, max_items=16)
+POLICY_SPEC: Final = pattern_spec(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+FAILURE_CODE_SPEC: Final = pattern_spec(CODE_PATTERN)
+REASON_SPEC: Final = pattern_spec(CODE_PATTERN)
+ITEM_STATES: Final = ("open", "skipped", "posted", "rejected", "closed")
+ROUND_STATES: Final = (
+    "queued", "running", "escalated", "drafted", "stale", "posting", "posted", "failed",
+    "rejected", "closed",
+)  # fmt: skip
+
+_POLL_HOST: Final = Spec(
+    "object",
+    fields={
+        "host": HOST_SPEC,
+        "listed": uint_spec(),
+        "complete": bool_spec(nullable=True),
+        "snapshots": uint_spec(),
+        "snapshots_deferred": uint_spec(),
+        "error": FAILURE_CODE_SPEC.optional(),
+    },
+)
+
+EVENT_SPECS: Final[Mapping[str, Mapping[str, Spec]]] = {
+    "poll_cycle": {
+        "started_at": TS_SPEC,
+        "finished_at": TS_SPEC,
+        "discovered": uint_spec(),
+        "new_items": uint_spec(),
+        "skipped": uint_spec(),
+        "out_of_scope": uint_spec(),
+        "finalized": uint_spec(),
+        "stale": uint_spec(),
+        "closed": uint_spec(),
+        "started": uint_spec(),
+        "queued": uint_spec(),
+        "already_running": bool_spec(),
+        "deadline_hit": bool_spec(),
+        "hosts": array_spec(_POLL_HOST),
+        "errors": uint_spec(),
+        "forgectl_version": Spec("str", max_length=32),
+    },
+    "item_state": {
+        "item": ITEM_SPEC,
+        "pr": PR_SPEC,
+        "from": enum_spec(*ITEM_STATES, nullable=True),
+        "to": enum_spec(*ITEM_STATES),
+        "reason": REASON_SPEC,
+    },
+    "round_state": {
+        "round": ROUND_SPEC,
+        "from": enum_spec(*ROUND_STATES, nullable=True),
+        "to": enum_spec(*ROUND_STATES),
+        "reason": REASON_SPEC,
+        "tier": enum_spec(0, 1, 2, 3),
+    },
+    "round_not_created": {
+        "item": ITEM_SPEC,
+        "pr": PR_SPEC,
+        "reason": enum_spec("round_limit", "hook_veto"),
+    },
+    "gate_call": {
+        "round": ROUND_SPEC,
+        "policy": POLICY_SPEC,
+        "decision_id": DECISION_ID_SPEC.optional(),
+        "decision": enum_spec("allow", "deny", "escalate", nullable=True),
+        "enforced": bool_spec(nullable=True),
+        "exit_code": int_spec(nullable=True),
+        "error": enum_spec("gate_error", nullable=True),
+        "duration_ms": uint_spec(),
+    },
+    "hook_result": {
+        "hook": enum_spec("pre-round", "post-draft", "post-attention", "post-post"),
+        "round": ROUND_SPEC.optional(),
+        "exit_code": int_spec(nullable=True),
+        "duration_ms": uint_spec(),
+        "timed_out": bool_spec(),
+        "async": bool_spec(),
+        "vetoed": bool_spec(),
+        "decision_ids": DECISION_IDS_SPEC,
+    },
+    "finalize": {
+        "round": ROUND_SPEC,
+        "step": enum_spec(
+            "run_found",
+            "run_missing",
+            "drafted",
+            "escalated",
+            "failed",
+            "retry",
+            "job_resolved",
+            "run_canceled",
+        ),  # fmt: skip
+        "run_id": RUN_SPEC.optional(),
+        "attempt": uint_spec(),
+    },
+    "host_failed": {
+        "host": HOST_SPEC,
+        "code": FAILURE_CODE_SPEC,
+        "consecutive_failures": uint_spec(),
+    },
+    "gate_outcome": {
+        "round": ROUND_SPEC,
+        "decision_id": DECISION_ID_SPEC,
+        "outcome": enum_spec("agree", "disagree"),
+        "changed": bool_spec(nullable=True),
+        "error": FAILURE_CODE_SPEC.optional(),
+    },
+    "item_renamed": {
+        "item": ITEM_SPEC,
+        "pr": PR_SPEC,
+        "repo": REPO_SPEC,
+        "previous_repo": REPO_SPEC,
+    },
+    "warning": {
+        "code": REASON_SPEC,
+        # The schema only caps the key at 256 characters; the writer also refuses anything that
+        # is not an identifier, so no free text ever lands in a key.
+        "key": pattern_spec(r"[A-Za-z0-9._:-]{1,256}", max_length=256, in_schema=False),
+        "round": ROUND_SPEC,
+        "pr": PR_SPEC,
+    },
+}
+
+# Fields of each event besides ts, level and event (tests compare these with schemas/log.json).
+EVENT_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
+    event: tuple(specs) for event, specs in EVENT_SPECS.items()
+}
+EVENT_REQUIRED: Final[Mapping[str, tuple[str, ...]]] = {
+    "poll_cycle": ("started_at", "finished_at", "already_running"),
+    "item_state": ("item", "pr", "from", "to", "reason"),
+    "round_state": ("round", "from", "to", "reason"),
+    "round_not_created": ("item", "pr", "reason"),
+    "gate_call": ("round", "policy", "exit_code"),
+    "hook_result": ("hook", "exit_code", "timed_out"),
+    "finalize": ("round", "step"),
+    "host_failed": ("host", "code"),
+    "gate_outcome": ("round", "decision_id", "outcome"),
+    "item_renamed": ("item", "pr", "repo"),
+    "warning": ("code",),
+}
 
 
 def check_pr(value: object) -> str:
-    if not isinstance(value, str) or len(value) > _MAX_PR_LENGTH or PR_RE.fullmatch(value) is None:
-        raise LogRecordInvalid("pr is not a canonical host/project#N")
-    return value
-
-
-def check_id_fields(fields: Mapping[str, Any]) -> None:
-    """Refuse an identifier field outside its grammar (``None`` is left to the schema)."""
-    for name, value in fields.items():
-        if value is None:
-            continue
-        if name in _ID_GRAMMARS:
-            kind = _ID_GRAMMARS[name]
-            if not is_valid_id(kind, value):
-                raise LogRecordInvalid(f"{name} is not a valid {kind}")
-        elif name == "pr":
-            check_pr(value)
-        elif name == "decision_ids":
-            if not isinstance(value, (list, tuple)) or not all(
-                is_valid_id("decision_id", v) for v in value
-            ):
-                raise LogRecordInvalid("decision_ids is not a list of decision ids")
+    return PR_SPEC.check(value, "pr")
 
 
 def check_ts(value: object) -> str:
     try:
-        return _check_ts(value)  # type: ignore[arg-type]
+        return _store.check_ts(value)
     except StoreInputError as error:
         raise LogRecordInvalid(str(error)) from error
 
@@ -253,7 +499,8 @@ def check_timeout(timeout: object) -> float:
 # --- opening files safely ------------------------------------------------------------------
 
 
-def _root(root: Path | str | None) -> Path:
+def resolve_root(root: Path | str | None) -> Path:
+    """``root`` as a path; ``None`` is the state directory."""
     return state_dir() if root is None else Path(root)
 
 
@@ -278,7 +525,7 @@ def open_state_file(root: Path, name: str, *, append: bool) -> int:
     The caller closes the descriptor. ``append`` adds ``O_APPEND``.
     """
     path = root / name
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     if append:
         flags |= os.O_APPEND
     try:
@@ -353,9 +600,13 @@ class LockedLog:
         self.path = root / LOG_FILE
         self._open = True
 
+    def mark_released(self) -> None:
+        """Called by :func:`log_lock` when the lock is released; later calls are refused."""
+        self._open = False
+
     def _check(self) -> None:
         if not self._open:
-            raise LogError("the log lock is no longer held", reason="lock_not_held")
+            raise LogInternalError("the log lock is no longer held", reason="lock_not_held")
 
     def append(self, line: bytes) -> None:
         """Append one encoded line (already ending in a newline) to ``log.jsonl``."""
@@ -373,17 +624,18 @@ class LockedLog:
         only after taking the lock, so none keeps the replaced file.
         """
         self._check()
-        try:
-            source = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except FileNotFoundError:
-            return RewriteResult(0, 0)
-        except OSError as error:
-            raise _io_error(error, self.path) from error
         counts = [0, 0]
-        tmp_fd, tmp_path = create_private_file(self.root, prefix="log-", suffix=".tmp")
+        tmp_path: Path | None = None
         try:
-            with os.fdopen(source, "rb") as src, os.fdopen(tmp_fd, "wb") as dst:
+            with ExitStack() as stack:
+                try:
+                    source = os.open(self.path, _READ_FLAGS)
+                except FileNotFoundError:
+                    return RewriteResult(0, 0)
+                src = stack.enter_context(os.fdopen(source, "rb"))
                 _check_fd(src.fileno(), self.path, tighten=False)
+                tmp_fd, tmp_path = create_private_file(self.root, prefix="log-", suffix=".tmp")
+                dst = stack.enter_context(os.fdopen(tmp_fd, "wb"))
 
                 def counted() -> Iterator[bytes]:
                     for line in _complete_lines(src):
@@ -400,10 +652,11 @@ class LockedLog:
             os.replace(tmp_path, self.path)
             _fsync_dir(self.root)
         except BaseException as error:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
             if isinstance(error, OSError):
                 raise _io_error(error, self.path) from error
             raise
@@ -424,7 +677,7 @@ def _complete_lines(handle: IO[bytes]) -> Iterator[bytes]:
         if len(raw) > MAX_RECORD_BYTES:
             continue
         body = raw[:-1]
-        if body.strip():
+        if body and not body.isspace():
             yield body
 
 
@@ -450,13 +703,13 @@ def log_lock(
     ``timeout=0`` tries once. The state directory is created and checked first.
     """
     wait = check_timeout(timeout)
-    base = prepare_state_dir(_root(root))
+    base = prepare_state_dir(resolve_root(root))
     fd = _acquire(base, wait)
     locked = LockedLog(base)
     try:
         yield locked
     finally:
-        locked._open = False  # pyright: ignore[reportPrivateUsage]
+        locked.mark_released()
         os.close(fd)  # closing the descriptor releases the flock
 
 
@@ -524,22 +777,51 @@ def _recover(fd: int, size: int, locked: bool) -> None:
         pass
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def parse_line(raw: bytes | bytearray | str) -> Any:
+    """The JSON value of one stored line, or ``None`` for anything that is not valid JSON.
+
+    ``NaN`` and ``Infinity`` are not JSON; a line nested deeply enough to exhaust the parser's
+    recursion is garbage like any other.
+    """
+    try:
+        text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+        return json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+
+
 def _last_ts(fd: int, size: int) -> str | None:
     window = min(size, MAX_RECORD_BYTES + 1024)
     if window == 0:
         return None
     data = os.pread(fd, window, size - window)
     for raw in reversed(data.split(b"\n")):
-        try:
-            value = json.loads(raw)
-        except ValueError:
-            continue
+        value = parse_line(raw)
         if isinstance(value, dict) and isinstance(value.get("ts"), str):
             try:
-                return _check_ts(value["ts"])
-            except StoreInputError:
+                return check_ts(value["ts"])
+            except LogRecordInvalid:
                 continue
     return None
+
+
+def clamp_ts(stamp: str, previous: str | None) -> str:
+    """``stamp``, raised to ``previous`` when ``previous`` is later but plausible.
+
+    A ``previous`` more than 24 hours ahead of ``stamp`` is not trusted (it would freeze every
+    later record at a wrong time), so ``stamp`` is used as it is.
+    """
+    if previous is None or stamp >= previous:
+        return stamp
+    try:
+        limit = (datetime.strptime(stamp, _TS_FORMAT) + MAX_FUTURE_PREVIOUS).strftime(_TS_FORMAT)
+    except OverflowError:
+        return previous
+    return stamp if previous > limit else previous
 
 
 class LogWriter:
@@ -558,18 +840,18 @@ class LogWriter:
 
     def write(self, event: str, level: str = "info", **fields: Any) -> dict[str, Any]:
         """Append one record; returns it. ``ts`` is taken under the lock and never goes back."""
-        if event not in EVENT_FIELDS:
-            raise LogRecordInvalid(f"unknown log event {event!r}"[:100])
-        if level not in LEVELS:
+        if not isinstance(event, str) or event not in EVENT_SPECS:
+            raise LogRecordInvalid("unknown log event")
+        if not isinstance(level, str) or level not in LEVELS:
             raise LogRecordInvalid("level must be debug, info, warn or error")
-        unknown = set(fields) - set(EVENT_FIELDS[event])
+        specs = EVENT_SPECS[event]
+        unknown = set(fields) - set(specs)
         if unknown:
             raise LogRecordInvalid(f"{event} has no field {sorted(unknown)[0][:60]!r}")
         missing = [name for name in EVENT_REQUIRED[event] if name not in fields]
         if missing:
             raise LogRecordInvalid(f"{event} needs {missing[0]}")
-        check_id_fields(fields)
-        body = {name: clean_value(value) for name, value in fields.items()}
+        body = {name: specs[name].check(value, name) for name, value in fields.items()}
         with log_lock(self._root, timeout=self._timeout) as locked:
             record = self._build(locked, event, level, body)
             locked.append(encode_record(record))
@@ -578,10 +860,7 @@ class LogWriter:
     def _build(
         self, locked: LockedLog, event: str, level: str, body: dict[str, Any]
     ) -> dict[str, Any]:
-        stamp = check_ts(self._clock())
-        previous = self._previous_ts(locked)
-        if previous is not None and stamp < previous:
-            stamp = previous  # a clock step back must not reorder the file
+        stamp = clamp_ts(check_ts(self._clock()), self._previous_ts(locked))
         record: dict[str, Any] = {"ts": stamp, "level": level, "event": event}
         record.update(body)
         encode_record(record)  # refuse before touching the file
@@ -590,7 +869,7 @@ class LogWriter:
     @staticmethod
     def _previous_ts(locked: LockedLog) -> str | None:
         try:
-            fd = os.open(locked.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(locked.path, _READ_FLAGS)
         except FileNotFoundError:
             return None
         except OSError as error:
@@ -620,18 +899,19 @@ def read_jsonl(
     """The JSON-object lines in the last ``max_bytes`` of ``<root>/<name>``, oldest first.
 
     A line cut by the bound, a torn line, garbage and non-objects are skipped (the cut line is
-    not counted). A missing file or directory reads as empty.
+    not counted). A missing file or directory reads as empty. The tail is read into one buffer
+    and lines over ``MAX_RECORD_BYTES`` are skipped without being copied.
     """
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
         raise LogRecordInvalid("max_bytes must be a positive integer")
-    base = _root(root)
+    base = resolve_root(root)
     try:
         check_private_dir(base)
     except FileNotFoundError:
         return ReadResult([], 0, False)
     path = base / name
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, _READ_FLAGS)
     except FileNotFoundError:
         return ReadResult([], 0, False)
     except OSError as error:
@@ -639,29 +919,40 @@ def read_jsonl(
     try:
         info = _check_fd(fd, path, tighten=False)
         start = max(0, info.st_size - max_bytes)
-        data = b""
-        while len(data) < info.st_size - start:
-            chunk = os.pread(fd, min(1 << 20, info.st_size - start - len(data)), start + len(data))
-            if not chunk:
+        want = info.st_size - start
+        buffer = bytearray(want)
+        view = memoryview(buffer)
+        got = 0
+        while got < want:
+            count = os.preadv(fd, [view[got : min(want, got + (1 << 24))]], start + got)
+            if count <= 0:
                 break
-            data += chunk
+            got += count
+        del view
+        data = buffer if got == want else buffer[:got]
         cut = start > 0 and os.pread(fd, 1, start - 1) != b"\n"
     except OSError as error:
         raise _io_error(error, path) from error
     finally:
         os.close(fd)
-    parts = data.split(b"\n")
-    if cut:
-        parts = parts[1:]
     records: list[dict[str, Any]] = []
     skipped = 0
-    for raw in parts:
-        if not raw.strip():
+    end_of_data = len(data)
+    pos = 0
+    if cut:  # the first line was cut by the bound: not counted
+        newline = data.find(b"\n")
+        pos = end_of_data if newline < 0 else newline + 1
+    while pos < end_of_data:
+        newline = data.find(b"\n", pos)
+        end = end_of_data if newline < 0 else newline
+        begin, pos = pos, end + 1
+        if end - begin > MAX_RECORD_BYTES:
+            skipped += 1
             continue
-        try:
-            value = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_RECORD_BYTES else None
-        except ValueError:
-            value = None
+        raw = data[begin:end]
+        if not raw or raw.isspace():
+            continue
+        value = parse_line(raw)
         if isinstance(value, dict):
             records.append(value)
         else:
