@@ -252,8 +252,8 @@ def _paths(path: str, previous_path: str | None) -> list[str]:
     ``previous_path`` as a failed raw-path check (``input_missing`` in the tier,
     ``facts_unbound`` in the hard rules) before calling.
     """
-    # #18 done in tiers.compute_tier (renamed with null previous_path is input_missing)
-    # todo(#19): hard rules must reject renamed with null previous_path (facts_unbound)
+    # The rename check lives in the callers: tiers.compute_tier (input_missing) and, through the
+    # tier's input_missing, the hard rules (facts_unbound); tests/test_hardrules.py pins it.
     paths = [path] if previous_path is None else [path, previous_path]
     for p in paths:  # check both before matching anything: a bad one must raise
         check_path(p)

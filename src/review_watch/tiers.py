@@ -357,3 +357,8 @@ def compute_tier(facts: TierFacts, config: TierConfig) -> TierResult:
 
     reasons = tuple(c for c in REASON_TIER if c in r)
     return TierResult(max((REASON_TIER[c] for c in reasons), default=0), reasons)
+
+
+def over_caps(files: Sequence[object], changed_files: object) -> bool:
+    """True when matching paths is not bounded (the caps of Risk tiers); the hard rules reuse it."""
+    return _over_caps(files, changed_files)
