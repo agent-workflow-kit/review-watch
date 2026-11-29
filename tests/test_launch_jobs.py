@@ -141,8 +141,8 @@ def test_pass_env_undefined_cancels_the_job_and_blocks_once_per_interval(
     _, rid = e.new_round()
     first = e.launcher.launch(rid)
     assert first.status == "blocked" and first.detail == "pass_env_undefined"
-    assert [a.reason for a in first.attention] == ["submit_failed"]
-    assert first.attention[0].details["code"] == "pass_env_undefined"
+    assert [a.payload["reason"] for a in e.attentions()] == ["submit_failed"]
+    assert e.attentions()[0].payload["details"]["code"] == "pass_env_undefined"
     row = e.row(rid)
     assert (row["state"], row["queue_reason"], row["attempt"]) == ("queued", "submit_failed", 0)
     assert row["job_id"] is None and row["not_before"] is not None
@@ -154,7 +154,7 @@ def test_pass_env_undefined_cancels_the_job_and_blocks_once_per_interval(
     # after the interval it tries again; the withdrawn job is not adopted; no second attention
     e.db.conn.execute("UPDATE rounds SET not_before = NULL")
     again = e.launcher.launch(rid)
-    assert again.status == "blocked" and again.attention == ()
+    assert again.status == "blocked" and len(e.attentions()) == 1
     assert len(adds(e)) == 2
 
 
@@ -329,7 +329,7 @@ def test_a_permanent_add_failure_fails_the_round_with_a_known_reason(
     row = e.row(rid)
     assert (row["state"], row["attempt"], row["job_id"]) == ("failed", 1, None)
     assert json.loads(row["failure"])["reason"] == reason
-    assert [a.reason for a in res.attention] == ["failed"]
+    assert [a.payload["reason"] for a in e.attentions()] == ["failed"]
     assert len(adds(e)) == 1  # never added twice
 
 
@@ -377,7 +377,7 @@ def test_a_failed_missing_env_job_found_by_key_is_never_adopted(
     # a later cycle submits again: the failed job holds no key, it is not adopted
     e.db.conn.execute("UPDATE rounds SET not_before = NULL")
     again = e.launcher.launch(rid)
-    assert again.status == "blocked" and again.attention == () and len(adds(e)) == 2
+    assert again.status == "blocked" and len(e.attentions()) == 1 and len(adds(e)) == 2
 
 
 def test_a_failed_cancel_keeps_the_round_blocked_and_is_retried(

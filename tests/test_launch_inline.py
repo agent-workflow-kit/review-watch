@@ -233,10 +233,10 @@ def test_envelope_rows(
     if state == "escalated":
         assert row["escalation_kind"] == "pre_run" and row["escalations"] == 1
         assert json.loads(row["hook_decision_ids"]) == ["d1"]
-        assert [a.reason for a in res.attention] == ["escalated"]
+        assert [a.payload["reason"] for a in e.attentions()] == ["escalated"]
     else:
         assert json.loads(row["failure"])["reason"] == reason
-        assert [a.reason for a in res.attention] == ["failed"]
+        assert [a.payload["reason"] for a in e.attentions()] == ["failed"]
     assert res.check_closure == (reason == "not_open")
 
 
@@ -256,11 +256,11 @@ def test_blocked_launch_stays_queued_and_fires_once(
     row = e.row(rid)
     assert (row["state"], row["queue_reason"], row["attempt"]) == ("queued", "submit_failed", 0)
     assert row["not_before"] is not None
-    assert [a.reason for a in res.attention] == ["submit_failed"]
-    assert res.attention[0].details["code"] == scenario.removeprefix("blocked_")
+    assert [a.payload["reason"] for a in e.attentions()] == ["submit_failed"]
+    assert e.attentions()[0].payload["details"]["code"] == scenario.removeprefix("blocked_")
     # another round blocked by the same code does not fire again
     res2 = e.launcher.launch(rid2)
-    assert res2.status == "blocked" and res2.attention == ()
+    assert res2.status == "blocked" and len(e.attentions()) == 1
     # not due before not_before: nothing is called
     n = len(e.rr.calls)
     assert e.launcher.launch(rid).status == "skipped"
@@ -273,12 +273,14 @@ def test_blocked_attention_resets_after_a_successful_launch(
     e = make_env(tmp_path, fake_tools, rr=fr.scenario("blocked_no_tmux"))
     _, r1 = e.new_round()
     _, r2 = e.new_round(2)
-    assert e.launcher.launch(r1).attention
+    e.launcher.launch(r1)
+    assert len(e.attentions()) == 1
     e.rr.set_scenario(fr.world())
     e.db.conn.execute("UPDATE rounds SET not_before = NULL")
     assert e.launcher.launch(r1).status == "started"
     e.rr.set_scenario(fr.scenario("blocked_no_tmux"))
-    assert e.launcher.launch(r2).attention  # fires again after the success
+    e.launcher.launch(r2)
+    assert len(e.attentions()) == 2  # fires again after the success
 
 
 def test_missing_review_run_for_one_cycle_fails_no_round(
@@ -313,7 +315,7 @@ def test_retryable_envelope_waits_then_fails_after_max_attempts(
     assert len(run_calls(e)) == 2  # exactly max_attempts launches
     failure = json.loads(row["failure"])
     assert failure["reason"] == "lower_failed" and failure["retryable"] is False
-    assert [a.details["retryable"] for a in second.attention] == [False]
+    assert [a.payload["details"]["retryable"] for a in e.attentions()] == [False]
 
 
 def test_killed_launch_with_no_run_retries_then_fails_with_no_run(

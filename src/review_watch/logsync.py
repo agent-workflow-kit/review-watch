@@ -15,6 +15,8 @@ the log.
 * A record the log refuses (a shape the schema does not allow) is dropped and counted: the
   cycle never fails because of one bad row, and nothing is truncated or repaired. A failure of
   the log itself (busy, I/O) stops the copy; the cursor stays and the next cycle resumes.
+* A mirrored record's ``ts`` is the time it was copied, not the time the event happened (the
+  log writer stamps it); the event's own time is in ``state.db`` and in ``logs``.
 * Everything a record carries goes through :class:`~review_watch.log.LogWriter`, which refuses
   patterns and sanitizes free text, so no tool output reaches the log unchecked.
 """
@@ -44,6 +46,7 @@ class CopyReport:
     copied: int = 0
     dropped: int = 0  # refused by the log's validation
     stopped: bool = False  # the log itself failed; the next cycle resumes
+    code: str | None = None  # why it stopped: ``store_error`` or ``internal_error`` (the log)
 
 
 def _cursor(store: Store) -> int | None:
@@ -54,8 +57,11 @@ def _cursor(store: Store) -> int | None:
 
 
 def _put(store: Store, value: int) -> None:
+    """Move the cursor forward, never back (a replaced poller must not make a copy replay)."""
     with store.transaction():
-        pollstate.put_json(store.conn, META_CURSOR, value, store.now())
+        current = _cursor(store)
+        if current is None or value > current:
+            pollstate.put_json(store.conn, META_CURSOR, value, store.now())
 
 
 def start_cursor(store: Store) -> int:
@@ -76,7 +82,7 @@ def copy_events(store: Store, writer: LogWriter) -> CopyReport:
         try:
             rows = store.conn.execute(_NEXT, (cursor, BATCH)).fetchall()
         except StoreError:
-            return CopyReport(copied, dropped, True)
+            return CopyReport(copied, dropped, True, "store_error")
         if not rows:
             return CopyReport(copied, dropped)
         for event_id, kind, level, raw in rows:
@@ -90,12 +96,12 @@ def copy_events(store: Store, writer: LogWriter) -> CopyReport:
                 except (ValueError, TypeError, RecursionError, LogRecordInvalid):
                     dropped += 1
                 except LogError:
-                    return CopyReport(copied, dropped, True)
+                    return CopyReport(copied, dropped, True, "internal_error")
             cursor = event_id
             try:
                 _put(store, cursor)
             except StoreError:
-                return CopyReport(copied, dropped, True)
+                return CopyReport(copied, dropped, True, "store_error")
 
 
 __all__ = ["CopyReport", "copy_events", "start_cursor"]

@@ -68,6 +68,7 @@ MAX_EVENT_LINES: Final = 40
 _QUEUED: Final = "SELECT count(*) FROM rounds WHERE state = 'queued'"
 _ROUND_PR: Final = "SELECT i.id, i.pr FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
 _ROUND_PR_ID: Final = "SELECT i.pr_id FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
+_PR_BY_ID: Final = "SELECT DISTINCT pr_id, pr FROM items WHERE pr_id = ?"
 _ACTIVE_PRS: Final = (
     "SELECT DISTINCT i.pr_id, i.pr FROM items i JOIN rounds r ON r.item_id = i.id"
     " WHERE r.state IN ('queued', 'running', 'escalated', 'drafted', 'stale', 'posting')"
@@ -114,6 +115,7 @@ class Recorded:
     started: int = 0
     created: int = 0
     hook_runs: hooks.DeliveryReport | None = None
+    unapplied: set[str] = field(default_factory=set)  # pr_ids whose snapshot could not be applied
 
 
 def _entry(
@@ -223,6 +225,7 @@ def discover_and_record(
                 outcome = items.apply_snapshot(taken, who, skipcfg, scope=scope)
             except (LowerContractMismatch, StoreInputError) as exc:
                 items.record_snapshot_failure(taken.pick.candidate.pr_id)
+                rec.unapplied.add(taken.pick.candidate.pr_id)
                 text = str(exc) if isinstance(exc, LowerContractMismatch) else "invalid identifier"
                 rec.errors.append(_entry(hs.host, pr, discover.CONTRACT_MISMATCH, text))
                 continue
@@ -342,9 +345,16 @@ def _check_active(
     wanted = None if repo is None else discover.ascii_lower(repo)
     leases = Leases(store)
     rounds = Rounds(store, leases, items)
-    for pr_id, pr in store.conn.execute(_ACTIVE_PRS).fetchall():
-        if only is not None and pr_id not in only:
-            continue
+    if only is None:
+        targets = store.conn.execute(_ACTIVE_PRS).fetchall()
+    else:  # the named pull requests, whatever state their rounds are in (a failed round is not
+        # active, but its pull request may be closed: that is why it is named)
+        targets = [
+            row
+            for pr_id in sorted(only)
+            for row in store.conn.execute(_PR_BY_ID, (pr_id,)).fetchall()
+        ]
+    for pr_id, pr in targets:
         host = pr.split("/", 1)[0]
         if host not in settings.hosts:
             continue
@@ -726,15 +736,6 @@ def _step(rec: Recorded, name: str, op: Callable[[], object]) -> None:
         rec.errors.append(_entry(None, None, "internal_error", f"{name}: {type(error).__name__}"))
 
 
-def _enqueue_attention(store: Store, rec: Recorded, attention: Attention) -> None:
-    """Queue one ``post-attention`` that a launch returned; one that cannot be built is an error
-    entry, never an abort."""
-    try:
-        hooks.enqueue_attention(store, attention)
-    except (StoreError, hooks.HookConfigError):
-        rec.errors.append(_entry(None, None, "store_error", "an attention could not be queued"))
-
-
 def _finalize_step(
     loaded: LoadedConfig,
     store: Store,
@@ -814,6 +815,7 @@ def _start_step(
             t.pick.candidate.pr_id: t
             for hs in (rec.cycle.hosts if rec.cycle else ())
             for t in hs.taken
+            if t.pick.candidate.pr_id not in rec.unapplied
         }
         cands = {c.pr_id: (c, x.identity) for x in listings for c in x.candidates}
 
@@ -825,7 +827,8 @@ def _start_step(
             skipcfg=SkipConfig.from_settings(settings), scope=Scope.from_settings(settings),
             cmd=settings.forgectl_cmd, health=health, cancel=cancel, guard=guard,
             on_error=on_error, hook_set=hook_set, recorder=recorder, taken=taken,
-            candidates=cands,
+            candidates=cands, unapplied=frozenset(rec.unapplied),
+            recheck_interval=parse_duration(settings.poll.recheck_interval), epoch=clocks.epoch,
         )  # fmt: skip
         report = starter.run(collect_wants(items, listings, rec.outcomes))
         rec.created = report.created
@@ -848,9 +851,6 @@ def _start_step(
             only=_rounds_of_repo(store, repo),
         )
         rec.started = report.started
-        for attention in report.attention:
-            guard()
-            _enqueue_attention(store, rec, attention)
         for result in report.results:
             if result.check_closure:
                 found = store.conn.execute(_ROUND_PR_ID, (result.round_id,)).fetchone()
@@ -881,25 +881,32 @@ def _alert_failing_hosts(
     after = settings.poll.failure_alert_after
     for host in settings.hosts:
         guard()
-        with store.transaction():
-            found = store.conn.execute(
-                "SELECT consecutive_failures, last_alert_at FROM hosts WHERE host = ?", (host,)
-            ).fetchone()
-            if found is None:
-                continue
-            count, alerted = found
-            if count == 0 and alerted is not None:
-                store.conn.execute("UPDATE hosts SET last_alert_at = NULL WHERE host = ?", (host,))
-            elif count >= after and alerted is None:
-                hooks.enqueue_attention(
-                    store,
-                    Attention(
-                        "poll_failed", "host", host, {"host": host, "consecutive_failures": count}
-                    ),
-                )
-                store.conn.execute(
-                    "UPDATE hosts SET last_alert_at = ? WHERE host = ?", (store.now(), host)
-                )
+        try:
+            _alert_host(store, host, after)
+        except StoreError as error:  # one host's trouble never skips the hosts after it
+            rec.errors.append(_entry(host, None, "store_error", f"alert: {type(error).__name__}"))
+
+
+def _alert_host(store: Store, host: str, after: int) -> None:
+    with store.transaction():
+        found = store.conn.execute(
+            "SELECT consecutive_failures, last_alert_at FROM hosts WHERE host = ?", (host,)
+        ).fetchone()
+        if found is None:
+            return
+        count, alerted = found
+        if count == 0 and alerted is not None:
+            store.conn.execute("UPDATE hosts SET last_alert_at = NULL WHERE host = ?", (host,))
+        elif count >= after and alerted is None:
+            hooks.enqueue_attention(
+                store,
+                Attention(
+                    "poll_failed", "host", host, {"host": host, "consecutive_failures": count}
+                ),
+            )
+            store.conn.execute(
+                "UPDATE hosts SET last_alert_at = ? WHERE host = ?", (store.now(), host)
+            )
 
 
 def _hooks_step(
@@ -909,13 +916,44 @@ def _hooks_step(
     recorder: hooks.HookRecorder,
     rec: Recorded,
     guard: Callable[[], None],
+    cancel: threading.Event,
 ) -> None:
     """Step 12: close the crash window of the creation attentions, then one delivery pass. The
     deadline does not stop it: a cycle that ran out of time still tells you what it found."""
     guard()
     hooks.reconcile_attention(store, recorder)
     guard()
-    rec.hook_runs = hooks.OutboxDeliverer(store, leases, hook_set, recorder=recorder).run()
+    deliverer = hooks.OutboxDeliverer(store, leases, hook_set, recorder=recorder)
+    done = threading.Event()
+
+    def relay() -> None:
+        # The poll's cancel (its lease was lost, or an interrupt) stops the hooks in flight. The
+        # pass clears its own event when it starts: the relay keeps setting it until the pass ends.
+        while not done.is_set():
+            if cancel.wait(0.05):
+                deliverer.cancel.set()
+                done.wait(0.05)
+
+    watcher = threading.Thread(target=relay, name="hooks-cancel", daemon=True)
+    watcher.start()
+    try:
+        rec.hook_runs = deliverer.run()
+    finally:
+        done.set()
+        watcher.join(timeout=1.0)
+    guard()  # a cancelled pass because of a lost lease ends the cycle there
+
+
+def _log_step(store: Store, writer: LogWriter, rec: Recorded, guard: Callable[[], None]) -> None:
+    """Copy the item events into ``log.jsonl``. A holder that lost its lease copies nothing (the
+    cursor is also monotonic, so a replaced poller cannot make the next copy replay). A copy that
+    stopped early is an ``errors[]`` entry; the cursor stays and the next cycle resumes."""
+    guard()
+    copied = logsync.copy_events(store, writer)
+    if copied.stopped:
+        rec.errors.append(
+            _entry(None, None, copied.code or "internal_error", "log: the event copy stopped early")
+        )
 
 
 def _cycle(
@@ -982,12 +1020,17 @@ def _cycle(
         )
     queued = int(store.conn.execute(_QUEUED).fetchone()[0])
     report = build_report(rec, clocks.now(), queued, deadline_hit=_deadline_hit(rec))
+    # What ``status`` and the next cycle read (hosts, pauses, last poll) does not include
+    # ``errors[]``, so the errors the alert and hook steps add below need no second persist: they
+    # reach the printed report and the log.
     persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction
     _step(rec, "alert", lambda: _alert_failing_hosts(store, settings, guard, rec))
     if not no_start:
-        _step(rec, "hooks", lambda: _hooks_step(store, leases, hook_set, recorder, rec, guard))
+        _step(
+            rec, "hooks", lambda: _hooks_step(store, leases, hook_set, recorder, rec, guard, cancel)
+        )
     report["errors"] = rec.errors  # the steps after the report was built may have added some
-    _step(rec, "log", lambda: logsync.copy_events(store, writer))
+    _step(rec, "log", lambda: _log_step(store, writer, rec, guard))
     write_log(writer, rec, report, pollstate.consecutive_failures(store.conn))
     if rec.discovery.all_failed:
         raise CliError(

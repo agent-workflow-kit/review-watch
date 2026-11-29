@@ -24,7 +24,7 @@ from .leases import Leases
 from .log import EVENT_REQUIRED, EVENT_SPECS, PR_RE, LogRecordInvalid
 from .rounds import Rounds
 from .sanitize import GRAMMARS, dumps_ascii, sanitize_text
-from .store import RefNotFound, Store, StoreCorrupt
+from .store import RefNotFound, Store, StoreBusy, StoreCorrupt
 
 _KNOWN_STATES: Final = frozenset(views.ITEM_STATES) | frozenset(views.ROUND_STATES)
 
@@ -90,21 +90,25 @@ def _resolve(store: Store, ctx: Context) -> tuple[str, int | None]:
 
 
 def _finalize(ctx: Context, round_id: str) -> str:
-    """Finalize one round (interface: ``show``): ``done``, ``busy`` (the round's lease is held, or
-    lost meanwhile: the stored row is printed) or ``skipped``. Finalizing writes, so the store is
-    opened writable here and only here."""
-    with Store.open() as writable:
-        leases = Leases(writable)
-        rounds = Rounds(writable, leases, Items(writable))
-        finalizer = Finalizer(
-            writable,
-            leases,
-            rounds,
-            FinalizeSettings.from_config(ctx.config, writable.root),
-            ctx.config,
-        )
-        result = finalizer.finalize(round_id)
-    if result.status in ("busy", "lease_lost"):
+    """Finalize one round (interface: ``show``): ``done``, ``busy`` (the round's lease is held or
+    lost meanwhile, the store is busy, or the finalize was deferred because a tool decided nothing:
+    the stored row is printed) or ``skipped``. Finalizing writes, so the store is opened writable
+    here and only here."""
+    try:
+        with Store.open() as writable:
+            leases = Leases(writable)
+            rounds = Rounds(writable, leases, Items(writable))
+            finalizer = Finalizer(
+                writable,
+                leases,
+                rounds,
+                FinalizeSettings.from_config(ctx.config, writable.root),
+                ctx.config,
+            )
+            result = finalizer.finalize(round_id)
+    except StoreBusy:  # another writer holds the store: print what is stored
+        return "busy"
+    if result.status in ("busy", "lease_lost", "deferred"):
         return "busy"
     return "skipped" if result.status == "skipped" else "done"
 
@@ -137,7 +141,6 @@ def _show_view(ctx: Context, finalize: str | None) -> tuple[CommandResult, str |
             rnd is not None
             and finalize is None
             and not args.no_refresh
-            and not args.draft
             and rnd["state"] in ("running", "escalated")
         )
         if refresh and rnd is not None:
@@ -443,6 +446,7 @@ def logs_command(ctx: Context) -> CommandResult:
                         run_ids.append(run_id)
     records = [r for r in (_event_record(e) for e in stored) if r is not None]
     runs: list[dict[str, Any]] = []
+    not_shown = max(0, len(run_ids) - MAX_RUNS_SHOWN)
     for run_id in run_ids[:MAX_RUNS_SHOWN]:
         shown = _run_view(ctx, run_id)
         if shown is not None:
@@ -453,6 +457,8 @@ def logs_command(ctx: Context) -> CommandResult:
         lines.append(f"{dropped} stored event(s) not shown (not valid log records)")
     for run in runs:
         lines.append("run: " + _s(dumps_ascii(run), 1024))
+    if not_shown:
+        lines.append(f"{not_shown} run(s) not shown (at most {MAX_RUNS_SHOWN} are fetched)")
     return CommandResult({"item": item_id, "events": records, "runs": runs}, lines)
 
 

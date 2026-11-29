@@ -722,3 +722,272 @@ def test_a_re_request_of_a_posted_item_starts_a_new_round(world: World) -> None:
     assert [r["trigger"] for r in world.rounds()] == [None, "re_request"] or len(
         world.rounds()
     ) == 2
+
+
+# --- the review round 1 fixes ----------------------------------------------------------------
+
+
+def test_a_launch_attention_survives_a_crash_after_the_launch(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.rr.set_scenario(fr.scenario("envelope_not_retryable"))
+    real = launch.Launcher.launch_queued
+
+    def then_crash(self: Any, **kwargs: Any) -> Any:
+        real(self, **kwargs)
+        raise KeyboardInterrupt  # after the launch committed: nothing else runs
+
+    monkeypatch.setattr(launch.Launcher, "launch_queued", then_crash)
+    loaded = load_config(str(world.config))
+    with Store.open() as store, pytest.raises(KeyboardInterrupt):
+        poll.run_poll(loaded.settings, store, no_start=False, loaded=loaded)
+    (rnd,) = world.rounds()
+    assert rnd["state"] == "failed"
+    with Store.open() as store:
+        rows = [o for o in store.pending_outbox(100) if o.hook == "post-attention"]
+    assert [o.payload["reason"] for o in rows] == ["failed"]
+
+
+def test_a_snapshot_that_could_not_be_applied_starts_no_round(
+    tmp_path: Path, fake_tools: Toolbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = ff.snapshot(GH_PR, requested=[ff.request(ff.ME, instance="not a valid instance")])
+    w = World(tmp_path, fake_tools, capsys, prs=[bad])
+    report = w.poll()
+    assert report["started"] == 0 and w.rounds() == []
+    assert [e["code"] for e in report["errors"]] == ["lower_contract_mismatch"]
+    assert w.calls(w.rr, "run") == []
+
+
+def test_a_not_open_refusal_reads_the_pull_request_in_the_same_cycle(world: World) -> None:
+    world.rr.set_scenario(fr.scenario("refused_not_open"))
+    report = world.poll()
+    assert world.rounds()[0]["state"] == "failed" and report["started"] == 0
+    assert len(world.calls(world.forge, "show")) == 1  # the closure check of the failed round
+
+
+def test_a_refused_item_costs_no_snapshot_until_the_next_recheck(
+    tmp_path: Path, fake_tools: Toolbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asked = [ff.request(ff.ME, instance="RRE_a"), ff.request(ff.ME, instance="RRE_b")]
+    w = World(
+        tmp_path, fake_tools, capsys, extra="max_rounds: 1\n",
+        prs=[ff.snapshot(GH_PR, requested=asked)],
+    )  # fmt: skip
+    w.poll()
+    assert len(w.rounds()) == 1
+    reads = lambda: len(w.calls(w.forge, "snapshot")) + len(w.calls(w.forge, "files"))  # noqa: E731
+    before = reads()
+    for _ in range(3):
+        w.poll()
+    assert reads() == before  # the refused item is not read again inside the interval
+    with Store.open() as store:  # the interval passes
+        store.conn.execute("UPDATE items SET last_snapshot_at = 1.0")
+    w.poll()
+    assert reads() > before
+
+
+def test_two_instances_of_one_snapshot_have_one_first_sight(
+    tmp_path: Path, fake_tools: Toolbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asked = [ff.request(ff.ME, instance="RRE_a"), ff.request(ff.ME, instance="RRE_b")]
+    w = World(tmp_path, fake_tools, capsys, prs=[ff.snapshot(GH_PR, requested=asked)])
+    w.poll()
+    assert sorted(r["trigger"] for r in w.rounds()) == ["first_sight", "new_request"]
+
+
+def test_show_prints_the_stored_row_when_the_store_is_busy(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch import readcmds
+    from review_watch.store import StoreBusy
+
+    world.poll()
+    world.finish_run()
+    (rnd,) = world.rounds()
+    real = readcmds.Store.open
+
+    def open_store(*args: Any, **kwargs: Any) -> Any:
+        if not kwargs.get("readonly"):
+            raise StoreBusy("the store is busy")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(readcmds.Store, "open", staticmethod(open_store))
+    code, doc = world.rw.json("show", rnd["item_id"])
+    assert code == 0, doc
+    assert_valid(doc, "cli/show")
+    assert doc["finalize"] == "busy" and doc["round"]["state"] == "running"
+
+
+def test_show_says_busy_when_the_finalize_was_deferred(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.poll()
+    world.finish_run()
+    (rnd,) = world.rounds()
+
+    def deferred(self: Any, round_id: str, **kwargs: Any) -> Any:
+        return finalize.FinalizeResult(round_id, "deferred", detail="tool_error")
+
+    monkeypatch.setattr(finalize.Finalizer, "finalize", deferred)
+    code, doc = world.rw.json("show", rnd["item_id"])
+    assert code == 0 and doc["finalize"] == "busy" and doc["round"]["state"] == "running"
+
+
+def test_show_draft_finalizes_a_finished_run_first(world: World) -> None:
+    world.poll()
+    world.finish_run()
+    (rnd,) = world.rounds()
+    code, doc = world.rw.json("show", "--draft", rnd["item_id"])
+    assert code == 0 and doc["draft_id"]
+    assert world.rounds()[0]["state"] == "drafted"
+    world.finish_run()  # nothing left to finalize: --no-refresh stays read-only
+    code, doc = world.rw.json("show", "--draft", "--no-refresh", rnd["item_id"])
+    assert code == 0
+
+
+def test_a_stopped_log_copy_is_an_error_entry(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        logsync, "copy_events", lambda store, writer: logsync.CopyReport(0, 0, True, "store_error")
+    )
+    report = world.poll()
+    assert [e["code"] for e in report["errors"]] == ["store_error"]
+    assert [r["event"] for r in read_log().records][-1] == "poll_cycle"
+
+
+def test_the_log_cursor_never_moves_back(world: World) -> None:
+    world.poll()
+    with Store.open() as store:
+        now = logsync.start_cursor(store)
+        logsync._put(store, now + 5)
+        logsync._put(store, now)  # a replaced poller's late update
+        assert logsync.start_cursor(store) == now + 5
+
+
+def test_a_poller_that_lost_its_lease_copies_no_log(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def steal(*args: Any, **kwargs: Any) -> None:
+        with Store.open() as other:
+            other.conn.execute("DELETE FROM leases WHERE name = 'poll'")
+            Leases(other).acquire("poll")
+
+    copies: list[int] = []
+    real = logsync.copy_events
+    monkeypatch.setattr(poll, "_alert_failing_hosts", steal)
+    monkeypatch.setattr(
+        logsync, "copy_events", lambda *a, **k: (copies.append(1), real(*a, **k))[1]
+    )
+    code, doc = world.rw.json("poll", "--no-start")
+    assert code == 20, doc
+    assert copies == []
+
+
+def test_the_hooks_pass_is_cancelled_with_the_poll(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cancel = threading.Event()
+    seen: list[bool] = []
+    real = hooks.OutboxDeliverer.run
+
+    def run(self: Any) -> Any:
+        cancel.set()  # the poll's lease was lost, say
+        for _ in range(100):
+            if self.cancel.is_set():
+                break
+            threading.Event().wait(0.05)
+        seen.append(self.cancel.is_set())
+        return real(self)
+
+    monkeypatch.setattr(hooks.OutboxDeliverer, "run", run)
+    loaded = load_config(str(world.config))
+    with Store.open() as store:
+        try:
+            poll.run_poll(loaded.settings, store, cancel=cancel, no_start=False, loaded=loaded)
+        except Exception:  # the cancelled cycle may end in a lost lease; the relay is the point
+            pass
+    assert seen == [True]
+
+
+def test_a_forgectl_that_vanishes_mid_start_does_not_skip_the_later_steps(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch import discover
+    from review_watch.errors import CliError
+
+    world.poll("--no-start")  # the item is recorded; the next listing is unchanged
+
+    def gone(*args: Any, **kwargs: Any) -> Any:
+        raise CliError("tool_missing", "forgectl is not installed", reason="tool_missing")
+
+    monkeypatch.setattr(discover, "fetch_snapshot", gone)
+    report = world.poll()
+    assert [e["code"] for e in report["errors"]] == ["tool_missing"]
+    assert world.rounds() == []
+    assert [r["event"] for r in read_log().records][-1] == "poll_cycle"
+
+
+def test_one_host_failing_its_alert_does_not_skip_the_next_host(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from review_watch import pollstate
+    from review_watch.store import StoreError
+
+    world.poll("--no-start")
+    settings = SimpleNamespace(
+        hosts=["a.example", "b.example"], poll=SimpleNamespace(failure_alert_after=1)
+    )
+    real = hooks.enqueue_attention
+
+    def flaky(store: Any, attention: Any) -> str:
+        if attention.object_id == "a.example":
+            raise StoreError("boom")
+        return real(store, attention)
+
+    monkeypatch.setattr(hooks, "enqueue_attention", flaky)
+    rec = poll.Recorded("t", "v", poll.Discovery(hosts=()))
+    with Store.open() as store:
+        for host in settings.hosts:
+            pollstate.record_host(store.conn, host, failed=True, error="x", ts=store.now())
+        poll._alert_failing_hosts(store, settings, lambda: None, rec)  # type: ignore[arg-type]
+        alerted = dict(store.conn.execute("SELECT host, last_alert_at FROM hosts").fetchall())
+    assert alerted["a.example"] is None and alerted["b.example"] is not None
+    assert [e["code"] for e in rec.errors] == ["store_error"]
+
+
+def test_a_failed_files_read_is_a_warning_in_the_log(
+    tmp_path: Path, fake_tools: Toolbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fault = ff.fault(command="files", error=ff.error("upstream_error"))
+    w = World(tmp_path, fake_tools, capsys)
+    w.forge.set_scenario(fix(ff.world(prs=[ff.snapshot(GH_PR)], faults=[fault])))
+    w.poll()
+    warns = [r for r in read_log().records if r["event"] == "warning"]
+    assert [(r["code"], r["key"]) for r in warns] == [("files_read_failed", "upstream_error")]
+    assert (w.rounds()[0]["tier"], json.loads(w.rounds()[0]["tier_reasons"])) == (
+        3,
+        ["input_missing"],
+    )
+
+
+def test_logs_run_says_how_many_runs_it_did_not_show(world: World) -> None:
+    world.poll()
+    (rnd,) = world.rounds()
+    ids = [f"RUN_{n:04d}" for n in range(23)]  # plus the round's own run_id: 24
+    with Store.open() as store:
+        store.conn.execute("UPDATE rounds SET run_ids = ?", (json.dumps(ids),))
+    code, out, _ = world.rw("logs", rnd["item_id"], "--run")
+    assert code == 0 and "4 run(s) not shown" in out
+
+
+def test_logs_limit_above_the_store_cap_says_so(world: World) -> None:
+    world.poll()
+    (rnd,) = world.rounds()
+    code, _, err = world.rw("logs", rnd["item_id"], "--limit", "20000")
+    assert code == 2 and "10000" in err
+    code, _, _ = world.rw("logs", rnd["item_id"], "--limit", "10000")
+    assert code == 0

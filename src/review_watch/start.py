@@ -25,14 +25,16 @@ before each item, and the poll lease is checked (``guard``) before each group of
 from __future__ import annotations
 
 import threading
+import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import discover, hooks
 from .config import LoadedConfig
 from .discover import Candidate, CycleHealth, HostFailure, HostListing, Identity, Snapshot
+from .errors import CliError
 from .items import ItemRow, Items
 from .leases import Leases
 from .rounds import (
@@ -51,6 +53,10 @@ from .snapshots import Pick, Taken
 from .store import Store, StoreError, StoreInputError
 from .tiers import MISSING, TierConfig, TierFacts, compute_tier
 
+_REFUSED_SINCE = (
+    "SELECT 1 FROM events WHERE item_id = ? AND kind = 'round_not_created' AND id >"
+    " coalesce((SELECT max(id) FROM events WHERE item_id = ? AND kind = 'round_state'), 0) LIMIT 1"
+)
 ErrorSink = Callable[[str | None, str | None, str, str], None]
 
 
@@ -100,10 +106,12 @@ def collect_wants(
     for listing in listings:
         pr_ids = [c.pr_id for c in listing.candidates]
         for row in items.open_without_round(listing.identity, pr_ids):
+            # Strictly older by (created_at, id): two items of one snapshot share ``created_at``,
+            # and exactly one of them (the smaller id) is the first sight.
             older = [
                 o
                 for o in items.of_pr(row.pr_id)
-                if o.reviewer == row.reviewer and o.id != row.id and o.created_at <= row.created_at
+                if o.reviewer == row.reviewer and (o.created_at, o.id) < (row.created_at, row.id)
             ]
             triggers[row.id] = "new_request" if older else "first_sight"
             rows[row.id] = row
@@ -191,6 +199,13 @@ class Starter:
     recorder: hooks.HookRecorder
     taken: Mapping[str, Taken] = field(default_factory=dict)  # this cycle's, by pr_id
     candidates: Mapping[str, tuple[Candidate, Identity]] = field(default_factory=dict)
+    # pull requests whose snapshot of this cycle could not be applied (a malformed document): no
+    # round is started from them this cycle
+    unapplied: Collection[str] = frozenset()
+    # an item whose start was refused is read afresh at most once per interval (``recheck_interval``
+    # seconds, the poll's own pacing); 0 reads it every cycle
+    recheck_interval: float = 0.0
+    epoch: Callable[[], float] = time.time
 
     def run(self, wants: Sequence[Want]) -> StartReport:
         report = StartReport()
@@ -209,6 +224,12 @@ class Starter:
             except (RoundError, StoreError):
                 report.deferred["store_error"] += 1
                 self.on_error(None, None, "store_error", "the store failed on a round start")
+            except CliError as error:
+                # A tool that vanished mid-cycle (``tool_missing``): the same call would fail for
+                # every later item, so the rest wait for the next cycle; the later steps still run.
+                report.deferred["tool_error"] += 1
+                self.on_error(None, None, error.code, error.message)
+                return report
         return report
 
     # -- one item --------------------------------------------------------------------------
@@ -223,6 +244,9 @@ class Starter:
         host = item.pr.partition("/")[0]
         if self.health.skipped(host):
             report.deferred["host_paused"] += 1
+            return
+        if item.pr_id in self.unapplied:
+            report.deferred["snapshot_failed"] += 1  # already reported by the recording step
             return
         snapshot = self._snapshot(item, cand, who, report)
         if snapshot is None:
@@ -287,6 +311,9 @@ class Starter:
         have = self.taken.get(item.pr_id)
         if have is not None and have.current:
             return have.snapshot
+        if have is None and self._refused_recently(item):
+            report.deferred["refused_recently"] += 1
+            return None
         self.guard()
         got = discover.fetch_snapshot(self.cmd, cand, health=self.health, cancel=self.cancel)
         if isinstance(got, HostFailure):
@@ -310,12 +337,35 @@ class Starter:
             return None
         return got
 
+    def _refused_recently(self, item: ItemRow) -> bool:
+        """An item whose start was refused (a ``round_not_created`` record since its last round
+        change) and that was read within the interval waits for the interval: reading it every
+        cycle would cost two ``forgectl`` calls per refused item per cycle, outside
+        ``poll.max_snapshots``. A changed listing brings a taken snapshot, which skips this."""
+        if self.recheck_interval <= 0 or item.last_snapshot_at is None:
+            return False
+        if self.epoch() - item.last_snapshot_at >= self.recheck_interval:
+            return False
+        found = self.store.conn.execute(_REFUSED_SINCE, (item.id, item.id)).fetchone()
+        return found is not None
+
     def _files(self, item: ItemRow) -> discover.FilesRead | None:
         self.guard()
         got = discover.fetch_files(self.cmd, item.pr, health=self.health, cancel=self.cancel)
         if isinstance(got, HostFailure):
-            return None  # a failed read is tier 3 (input_missing), never a failed start
+            # A failed read is tier 3 (input_missing), never a failed start; the cause is a
+            # ``warning`` event (code and failure code only: no tool text), copied into the log.
+            if not got.cancelled:
+                self._warn_files(item, got.code)
+            return None
         return got
+
+    def _warn_files(self, item: ItemRow, code: str) -> None:
+        data: dict[str, Any] = {"code": "files_read_failed", "pr": item.pr, "key": code}
+        try:
+            self.store.append_event(item.id, "warning", data, level="warn")
+        except StoreError:
+            pass  # the tier is already 3; the warning is best effort
 
 
 def host_of(item: ItemRow) -> str:

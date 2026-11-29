@@ -745,7 +745,7 @@ class Snapshot:
     ``pr == repo#number``.
 
     ``doc`` is the whole document (untrusted; the fields poll consumes are type-checked, no
-    duplicate keys) for the skip rules (todo(#14)) and item matching (todo(#15)). Read it as the
+    duplicate keys) for the skip rules and item matching. Read it as the
     PR's current state only when :attr:`Taken.current`: ``head_sha`` is the head the snapshot
     saw, which may differ from the listing's, and a lagging replica may show an older state.
     """
