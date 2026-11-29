@@ -24,7 +24,8 @@ outcomes (:class:`Created`, :class:`NotCreated`, :class:`Exists`):
 
 1. the item's own state against the trigger (a stale compare-and-set that finds a round already
    in progress is :class:`Exists`, or :class:`RoundActive` for ``rerun``);
-2. the per-author rule (``author_rule``: caller-computed, #46) -- no round, item untouched;
+2. the per-author rule (``author_rule``, from :func:`author_rule_applies`, #46): no round, the
+   item untouched;
 3. the round cap (``max_rounds`` per PR across instances; counted by :func:`cap_count`);
 4. the ``pre-round`` hook through the seam below (never held inside a database transaction);
 5. one transaction: the round is inserted ``queued`` and the item is moved (``posted -> open``,
@@ -75,7 +76,7 @@ from typing import Any, Final
 from .items import Change, ClosedRound, ItemCasLost, ItemRow, Items
 from .leases import CasLost, Lease, LeaseHeld, LeaseLost, Leases
 from .sanitize import is_safe_char, is_valid_id
-from .skiprules import PERMANENT_SKIPS
+from .skiprules import PERMANENT_SKIPS, SkipConfig, author_rule_cleared
 from .store import (
     RefNotFound,
     Store,
@@ -110,6 +111,7 @@ __all__ = [
     "TERMINAL_STATES",
     "TRANSITIONS",
     "allow_all",
+    "author_rule_applies",
     "cap_count",
     "failed_read_tier",
     "invariant_violations",
@@ -378,6 +380,14 @@ class NotCreated:
                 details={"rounds": self.rounds, "max_rounds": self.max_rounds},
             )
         return None
+
+
+def author_rule_applies(host: str, listed_author_id: str | None, config: SkipConfig) -> bool:
+    """True when the global ``authors`` map says ``start: skip`` for the listing's author (D-23,
+    #46), or the map is not empty and the author is unknown (fail closed). The caller passes
+    the result as ``author_rule`` to :meth:`Rounds.create` for every item about to get a round
+    by an automatic trigger, so a new entry also stops a round that was not yet created."""
+    return not author_rule_cleared(host, listed_author_id, config)
 
 
 def failed_read_tier() -> tuple[int, tuple[str, ...]]:

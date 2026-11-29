@@ -837,6 +837,29 @@ def test_author_rule_also_stops_an_open_item_without_a_round(db: Store, book: rz
     assert book.of_item(item) == []
 
 
+def test_author_rule_applies_follows_the_configured_map(db: Store, book: rz.Rounds) -> None:
+    from review_watch.hardrules import AuthorLimits
+    from review_watch.skiprules import SkipConfig
+
+    def cfg(authors: dict[str, AuthorLimits]) -> SkipConfig:
+        return SkipConfig.from_strings(
+            external_authors="skip", trusted_authors=[], trusted_author_ids=[], authors=authors
+        )
+
+    skipped = cfg({"github.com:1001": AuthorLimits(start_skip=True)})
+    only_limits = cfg({"github.com:1001": AuthorLimits(auto_post=False)})
+    assert rz.author_rule_applies("github.com", "1001", skipped)
+    assert not rz.author_rule_applies("github.com", "1002", skipped)
+    assert rz.author_rule_applies("github.com", None, skipped)  # unknown id: fail closed
+    assert not rz.author_rule_applies("github.com", "1001", only_limits)
+    assert not rz.author_rule_applies("github.com", "1001", cfg({}))
+    item = posted_item(db)
+    out = create(
+        book, item, "re_request", author_rule=rz.author_rule_applies("github.com", "1001", skipped)
+    )
+    assert isinstance(out, rz.NotCreated) and out.reason == "author_rule"
+
+
 def test_a_human_rerun_ignores_the_author_rule(db: Store, book: rz.Rounds) -> None:
     assert isinstance(create(book, mk_item(db), "rerun", author_rule=True), rz.Created)
 
