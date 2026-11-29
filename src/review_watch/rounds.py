@@ -5,3 +5,6 @@
 # (`SkipConfig.authors`, `skiprules.author_rule_cleared`): the item keeps its state and
 # `round_not_created` is logged with reason `author_rule` (schemas/log.json already allows it),
 # once per instance, no post-attention. Check it with the round cap, before the pre-round hooks.
+# The author rule must be evaluated at round creation for EVERY item about to get a round,
+# including `open` ones (not only a `posted` re-request or a cleared skip): a new `start: skip`
+# entry must also stop a round that was not yet created.

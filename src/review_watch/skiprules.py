@@ -31,7 +31,11 @@ an empty map changes nothing). It restricts only: no trust list, ``review`` mode
 lifts it, and it is not permanent. It needs no complete snapshot (like ``author_external``).
 Clearing: the listing carries ``author.id`` every cycle, so the caller sets ``needs_snapshot`` on
 an ``author_rule`` item when :func:`author_rule_cleared` is true for its listing's author id (no
-stored author id); ``SkipConfig.fingerprint`` also changes with the map.
+stored author id), and only when the stored fingerprint differs from the current one (see the
+caller contract on :func:`author_rule_cleared`); ``SkipConfig.fingerprint`` also changes with the
+map. A host or id outside the ``<host>:<account id>`` key grammar (``authorkeys``) is unknown.
+With a non-empty map, a null author id is ``author_rule`` in ``review`` mode too (not
+``undecided`` ``identity_unknown``).
 
 ``author_external`` (``start.external_authors: skip``). The author belongs only when one holds:
 
@@ -95,7 +99,9 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from review_watch.config import _ACCOUNT_ID, _LOGIN
+from review_watch.authorkeys import ACCOUNT_KEY as _ACCOUNT_ID
+from review_watch.authorkeys import valid_host, valid_id
+from review_watch.config import _LOGIN
 from review_watch.discover import Identity, ascii_lower
 from review_watch.hardrules import AuthorLimits, compile_authors
 from review_watch.snapshots import PERMANENT_SKIPS, SKIP_REASONS, Taken
@@ -180,7 +186,10 @@ class SkipConfig:
     external_authors: str
     trusted_authors: frozenset[str]
     trusted_author_ids: frozenset[str]
-    authors: Mapping[str, AuthorLimits] = field(default_factory=lambda: MappingProxyType({}))
+    # Equality covers the map; it is left out of the hash because a mapping proxy is unhashable.
+    authors: Mapping[str, AuthorLimits] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.authors, Mapping) or any(
@@ -214,8 +223,9 @@ class SkipConfig:
         external_authors: str,
         trusted_authors: Iterable[str],
         trusted_author_ids: Iterable[str],
-        authors: Mapping[str, object] | None = None,
+        authors: Mapping[str, object],
     ) -> SkipConfig:
+        """``authors`` is required (no default): the GLOBAL per-author map, ``{}`` for 0.x."""
         logins = _entries("tiers.trusted_authors", trusted_authors, _LOGIN)
         ids = _entries("auto_approve.trusted_author_ids", trusted_author_ids, _ACCOUNT_ID)
         return cls(
@@ -267,7 +277,9 @@ class SkipFacts:
 
     - ``current``/``complete``/``incomplete``: ``Taken.current``, the snapshot's ``complete`` and
       its ``incomplete`` part names (a tuple of strings).
-    - ``backend``/``host``: ``github`` or ``gitlab``; the host of the PR (never contains ``:``).
+    - ``backend``/``host``: ``github`` or ``gitlab``; the host of the PR. A host with a port cannot
+      be keyed (config refuses a non-empty ``authors`` next to one); if one reaches the rule
+      anyway it is an unknown host and ``author_rule`` skips (fail closed).
     - ``author_is_me``: ``Identity.is_me(author id)``, computed by the builder.
     - ``request``: ``None`` when I have no request entry for the instance, else my entry.
     - ``i_reviewed``: a review by my account exists (GitHub ``reviews``).
@@ -332,17 +344,13 @@ def _known_author_id(f: SkipFacts) -> str | None:
     return v if type(v) is str and v != "" else None
 
 
-def _comparable_host(host: object) -> bool:
-    return type(host) is str and host != "" and ":" not in host and "/" not in host
-
-
 def _author_skipped(host: object, author_id: object, config: SkipConfig) -> bool:
     """The ``author_rule``: True when the map is not empty and the author is skipped, that is the
     exact ``<host>:<account id>`` has ``start: skip``, or the host or id is unknown (fail
     closed). An id with a colon still compares exactly (the first colon splits the key)."""
     if not config.authors:
         return False
-    if not _comparable_host(host) or type(author_id) is not str or author_id == "":
+    if not (valid_host(host) and valid_id(author_id)):
         return True
     entry = config.authors.get(f"{host}:{author_id}")
     return entry is not None and entry.start_skip
@@ -351,7 +359,15 @@ def _author_skipped(host: object, author_id: object, config: SkipConfig) -> bool
 def author_rule_cleared(host: str, listed_author_id: str | None, config: SkipConfig) -> bool:
     """True when an ``author_rule`` item of this listing should get ``needs_snapshot`` now: the
     rule would no longer skip the listing's author (the entry or its ``start: skip`` is gone, or
-    the map is empty). False while it still applies, including an unknown id with entries."""
+    the map is empty). False while it still applies, including an unknown id with entries.
+
+    Caller contract (#15): call it only for an item whose stored skip reason is ``author_rule``
+    AND only when the stored ``SkipConfig.fingerprint()`` differs from the current one; record
+    the current fingerprint after the re-decision. Without that gate an item skipped because the
+    stored snapshot id was unknown or contradicted the listing (while the listed id has no
+    entry) is true every cycle and would be re-snapshotted forever; with it, at most once per
+    fingerprint.
+    """
     return not _author_skipped(host, listed_author_id, config)
 
 

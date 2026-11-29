@@ -77,7 +77,7 @@ A tier floor per author (`min_tier: 2`, a new tier reason) was considered and le
 
 ### Decision details
 
-- **Identity.** Keys are `<host>:<account id>` (the `host_account_id` grammar of `auto_approve.trusted_author_ids`), compared exactly on both parts against the configured host of the PR and forgectl's `author.id`. A login is never used, so a renamed or re-registered login neither escapes nor inherits a rule. The host part must be one of `hosts` (a typo there would make a restriction silently miss; refused at load). A typo in the account id cannot be detected; `show` makes the effect visible.
+- **Identity.** Keys are `<host>:<account id>` (the `host_account_id` grammar of `auto_approve.trusted_author_ids`), compared exactly on both parts against the configured host of the PR and forgectl's `author.id`. A login is never used, so a renamed or re-registered login neither escapes nor inherits a rule. The host part must be one of `hosts` (a typo there would make a restriction silently miss; refused at load), and a non-empty `authors` is refused while any `hosts` entry has a port, because no key can name a port host and every request there would be skipped. One shared grammar (`authorkeys`) decides what a key, a bound host and a bound id may be. A typo in the account id cannot be detected; `show` makes the effect visible.
 - **Precedence.** A per-author value is applied last, as a clamp over the repo's effective value after flags: `effective = strictest(global, repo, flags, author)`. A flag cannot lift an author rule; a flag on `authors` is refused (global-only key, a whole section). The environment cannot set it (a safety key and a map).
 - **Stricter-only validation.** `start` accepts only `skip`; `auto_post` and `auto_approve` accept only `false`; `max_post_tier` and `max_approve_tier` may not exceed the global value (a value above it is `config_invalid`, as for a per-repo value, even though `min` would make it a no-op, so no one reads it as a loosening). A value above the repo's own value is valid and has no effect in that repo. An entry with no key is refused (it restricts nothing and is most likely a misspelled key).
 - **Trust lists.** An author rule never grants trust. An id may be in `auto_approve.trusted_author_ids` and in `authors` at the same time (trusted to start, never auto-approved, say); the restriction wins where they meet. `tiers.trusted_authors` (logins) is unchanged.
@@ -93,7 +93,7 @@ A tier floor per author (`min_tier: 2`, a new tier reason) was considered and le
 
 ### Schema and prose changes when it is implemented
 
-These land with the implementation, not before: today's loader refuses an `authors` key, and a schema that accepted it would describe a config the 0.x loader rejects (the shipped-schema tests also compare schema defaults with the model).
+These landed with #46: before it the loader refused an `authors` key, and a schema that accepted it would have described a config the 0.x loader rejected (the shipped-schema tests also compare schema defaults with the model).
 
 - `schemas/config.json`: a global `authors` object (`propertyNames` the `host_account_id` pattern, `maxProperties` 1000, `additionalProperties` a new `$defs/author_rule`: `start` enum `[skip]`, `auto_post` and `auto_approve` const `false`, `max_post_tier` and `max_approve_tier` enum `0` to `3`, `minProperties` 1, `additionalProperties` false; no defaults, so the model's empty map matches); no `authors` in the per-repo schema.
 - `schemas/defs.json`: `author_rule` in `skip_reason` and in `auto_blocked_code`.
@@ -138,6 +138,7 @@ No third-party behavior is wrapped directly: git-host behavior is forgectl's, an
 | `discover` | host listing, snapshots, scope, identity, item matching |
 | `snapshots` | snapshot selection, the per-host budget, the deadline and the snapshot calls (on `discover`) |
 | `skiprules` | the skip rules: plain facts in, one decision out (`skip`, `open` or `undecided`), including `author_external` (on `snapshots`) |
+| `authorkeys` | the `<host>:<account id>` key grammar and per-author entry keys shared by `config`, `hardrules` and `skiprules` |
 | `pathmatch` | the one path matcher and glob validator: `compile_veto`, `compile_allowlist`, `compile_repo_id`, `matches_any`, `all_match`, `check_path` |
 | `tiers` | deterministic risk tiers and the tier facts |
 | `hardrules` | the hard rules and their rule codes (pure facts in, failing codes out); fact binding that feeds them lives in the run flow (#33) |

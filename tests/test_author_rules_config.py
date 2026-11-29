@@ -386,3 +386,68 @@ def test_the_example_config_carries_a_commented_authors_example() -> None:
     assert "# authors:" in text
     uncommented = [ln for ln in text.splitlines() if ln.startswith("authors:")]
     assert uncommented == []
+
+
+# --- review round 1 -----------------------------------------------------------------------------
+
+
+def test_a_port_host_with_a_non_empty_map_is_refused_naming_the_host(tmp_path: Path) -> None:
+    doc = f"hosts: [{HOST}, 'ghe.example.com:8443']\n" + yaml.safe_dump(
+        {"authors": {KEY: {"start": "skip"}}}
+    )
+    e = fails(tmp_path, doc)
+    assert e.key == "hosts[1]", e.key
+    assert "port" in e.message and "authors" in e.message
+
+
+def test_a_port_host_with_an_empty_or_missing_map_still_loads(tmp_path: Path) -> None:
+    base = f"hosts: [{HOST}, 'ghe.example.com:8443']\n"
+    assert load_text(tmp_path, base).settings.authors == {}
+    assert load_text(tmp_path, base + "authors: {}\n").settings.authors == {}
+
+
+@pytest.mark.parametrize("bad", [f"{HOST}:1001\n", f"{HOST}:1001 ", f"\n{HOST}:1001"])
+def test_the_schema_refuses_a_key_with_a_trailing_newline_like_the_loader(
+    bad: str, tmp_path: Path
+) -> None:
+    assert not _valid({bad: {"start": "skip"}})
+    with pytest.raises(ConfigError):
+        load_text(tmp_path, authors_doc({bad: {"start": "skip"}}))
+
+
+def test_the_schema_refuses_a_trusted_author_id_with_a_trailing_newline() -> None:
+    def ok(i: str) -> bool:
+        doc = {"hosts": [HOST], "auto_approve": {"trusted_author_ids": [i]}}
+        return jsonschema.Draft202012Validator(SCHEMA).is_valid(doc)
+
+    assert ok(f"{HOST}:1001")
+    assert not ok(f"{HOST}:1001\n")
+
+
+def test_an_empty_entry_in_a_later_dropin_merges_per_field_and_changes_nothing(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    d = _confdir(isolated_home)
+    put(d / "config.yaml", authors_doc({KEY: {"start": "skip", "max_post_tier": 1}}))
+    put(d / "config.d" / "10.yaml", yaml.safe_dump({"authors": {KEY: {}}}))
+    (d / "config.d").chmod(0o700)
+    e = load_config(env=_env(isolated_home)).settings.authors[KEY]
+    assert (e.start, e.max_post_tier) == ("skip", 1)
+    put(d / "config.d" / "20.yaml", yaml.safe_dump({"authors": {KEY: {"max_post_tier": 0}}}))
+    e = load_config(env=_env(isolated_home)).settings.authors[KEY]
+    assert (e.start, e.max_post_tier) == ("skip", 0)
+
+
+def test_key_escaping_applies_to_every_key_family_in_messages(tmp_path: Path) -> None:
+    # repos.<id>: a control character never reaches the message, a long id is cut
+    rid = f"{HOST}/o/\x07bad"
+    e = fails(tmp_path, MINIMAL + yaml.safe_dump({"repos": {rid: {"bogus": 1}}}))
+    assert e.key.isascii() and e.key.isprintable() and "\\x07" in e.key, ascii(e.key)
+    long_rid = f"{HOST}/o/" + "x" * 500 + "\n"
+    e = fails(tmp_path, MINIMAL + yaml.safe_dump({"repos": {long_rid: {"bogus": 1}}}))
+    assert e.key.isprintable() and len(e.key) < 200, len(e.key)
+    # an unknown top-level key
+    e = fails(tmp_path, MINIMAL + yaml.safe_dump({"bogus\x1b[31m": 1}))
+    assert e.key.isascii() and e.key.isprintable() and "\\x1b" in e.key, ascii(e.key)
+    e = fails(tmp_path, MINIMAL + yaml.safe_dump({"k" * 500 + "\n": 1}))
+    assert e.key.isprintable() and len(e.key) < 200, len(e.key)

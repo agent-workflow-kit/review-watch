@@ -33,6 +33,13 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
+from review_watch.authorkeys import (
+    ACCOUNT_KEY,
+    AUTHOR_KEYS,
+    MAX_AUTHORS,
+    valid_host,
+    valid_id,
+)
 from review_watch.pathmatch import Glob, InvalidPath, all_match, compile_allowlist
 from review_watch.tiers import FileFact, TierConfig, TierFacts, TierResult, compute_tier, over_caps
 
@@ -123,14 +130,7 @@ def _trusted_pair(entry: str) -> tuple[str, str] | None:
     return host, aid
 
 
-MAX_AUTHORS: Final = 1000
-AUTHOR_ENTRY_KEYS: Final = (
-    "start",
-    "auto_post",
-    "auto_approve",
-    "max_post_tier",
-    "max_approve_tier",
-)
+AUTHOR_ENTRY_KEYS: Final = AUTHOR_KEYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,11 +211,8 @@ def compile_authors(authors: object) -> Mapping[str, AuthorLimits]:
         raise ValueError(f"authors has more than {MAX_AUTHORS} entries")
     out: dict[str, AuthorLimits] = {}
     for key, entry in authors.items():
-        if type(key) is not str or _trusted_pair(key) is None:
+        if type(key) is not str or ACCOUNT_KEY.fullmatch(key) is None:
             raise ValueError(f"authors keys must be <host>:<account id>: {key!r}")
-        host, aid = _trusted_pair(key)  # type: ignore[misc]
-        if ":" in host:
-            raise ValueError(f"authors key host must not contain a colon: {key!r}")
         out[key] = entry if isinstance(entry, AuthorLimits) else AuthorLimits.from_entry(entry)
     return MappingProxyType(out)
 
@@ -245,7 +242,10 @@ class HardRuleConfig:
     max_approve_tier: int
     approve_paths: tuple[Glob, ...]
     trusted_author_ids: frozenset[str]
-    author_rules: Mapping[str, AuthorLimits] = field(default_factory=lambda: MappingProxyType({}))
+    # Equality covers the map; it is left out of the hash because a mapping proxy is unhashable.
+    author_rules: Mapping[str, AuthorLimits] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
 
     def __post_init__(self) -> None:
         """Validate a directly built config too (``replace`` and the constructor)."""
@@ -283,10 +283,11 @@ class HardRuleConfig:
         max_approve_tier: int,
         approve_paths: Sequence[str],
         trusted_author_ids: Sequence[str],
-        authors: Mapping[str, object] | None = None,
+        authors: Mapping[str, object],
     ) -> HardRuleConfig:
         """Validate and compile; ``ValueError`` on any bad value (a bare string is refused).
-        ``authors`` is the global per-author map (config keys per entry); None or empty is 0.x."""
+        ``authors`` is required (no default, so a caller cannot forget it and silently drop every
+        rule): the GLOBAL per-author map (config keys per entry); pass ``{}`` for 0.x behavior."""
         ids = _str_list("trusted_author_ids", trusted_author_ids)
         for i in ids:
             if _trusted_pair(i) is None:
@@ -314,12 +315,15 @@ class HardRuleConfig:
         s: RepoSettings,
         trusted_authors: Sequence[str],
         trusted_author_ids: Sequence[str],
-        authors: Mapping[str, object] | None = None,
+        *,
+        authors: Mapping[str, object],
     ) -> HardRuleConfig:
         """From a repo's effective settings plus the two global trust lists and the global
-        ``authors`` map (``Settings.authors``; models or plain mappings)."""
+        ``authors`` map (``Settings.authors``; models or plain mappings). ``authors`` is required
+        and keyword-only: pass the GLOBAL ``settings.authors`` (repo-effective settings carry
+        none); callers #33 and #34 must not omit it."""
         entries: dict[str, object] = {}
-        for k, v in (authors or {}).items():
+        for k, v in authors.items():
             dump = getattr(v, "model_dump", None)
             entries[k] = dump(exclude_none=True) if callable(dump) else v
         return cls.from_strings(
@@ -539,13 +543,15 @@ def _author_rule(
     f: HardRuleFacts, config: HardRuleConfig, action: Action, tier: int, r: set[str]
 ) -> None:
     """Per-author restrictions (D-23). Nothing happens with an empty map. With entries, an author
-    id or host that is not bound, is unsafe or contains a colon cannot be compared with
-    ``<host>:<account id>``: ``facts_unbound``. Else the entry for the exact pair restricts."""
+    id or host that is not bound, is outside the key grammar or contains a colon cannot be
+    compared with ``<host>:<account id>``: ``facts_unbound``. Else the entry for the exact pair
+    restricts."""
     rules = config.author_rules
     if not rules:
         return
     host, aid = f.host, f.author_account_id
-    if not (_ok_str(host) and _ok_str(aid)) or ":" in host or ":" in aid:  # type: ignore[operator]
+    # A host or id outside the key grammar can never match a key: unknown, so fail closed.
+    if not (valid_host(host) and valid_id(aid)) or ":" in aid:  # type: ignore[operator]
         r.add("facts_unbound")
         return
     entry = rules.get(f"{host}:{aid}")

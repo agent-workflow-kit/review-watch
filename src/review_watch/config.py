@@ -34,6 +34,7 @@ from pydantic import (
     model_validator,
 )
 
+from review_watch.authorkeys import ACCOUNT_KEY, AUTHOR_KEYS, MAX_AUTHORS
 from review_watch.gateway import pass_env_refusal
 from review_watch.pathmatch import validate_allowlist_glob, validate_glob
 from review_watch.sanitize import GRAMMARS
@@ -167,7 +168,7 @@ MAX_HOST_CHARS = 253
 MAX_REPO_ID_CHARS = 512
 _LOGIN = re.compile(r"[A-Za-z0-9._@-]{1,256}")
 _POLICY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-_ACCOUNT_ID = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:[A-Za-z0-9][A-Za-z0-9:/_=.+-]{0,127}")
+_ACCOUNT_ID = ACCOUNT_KEY
 _QUEUE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _ACTOR_NAME = re.compile(r"[A-Za-z0-9._@-]{1,64}")
@@ -389,8 +390,6 @@ class AutoApprove(_Model):
     )
 
 
-MAX_AUTHORS = 1000
-AUTHOR_KEYS = ("start", "auto_post", "auto_approve", "max_post_tier", "max_approve_tier")
 _TRUST_HINT = (
     "an author rule only restricts; to trust an author list <host>:<account id> "
     "in auto_approve.trusted_author_ids"
@@ -1124,6 +1123,15 @@ def _cross_check(s: Settings) -> list[tuple[tuple[Any, ...], str, tuple[Any, ...
             "needs auto_post.enabled",
             ("auto_post", "enabled") if explicit else None,
         )
+    if s.authors:
+        for i, h in enumerate(s.hosts):
+            if ":" in h:
+                add(
+                    ("hosts", i),
+                    "has a port, so no authors key can name it and every request there "
+                    "would be skipped; remove the port or empty authors",
+                    ("authors",),
+                )
     for aid, a in s.authors.items():
         base = ("authors", aid)
         if aid.partition(":")[0] not in s.hosts:

@@ -7,8 +7,10 @@ Restrict-only: adding an entry never makes anything more permissive, an empty ma
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import itertools
 import random
+import re
 from typing import Any
 
 import pytest
@@ -18,10 +20,10 @@ from review_watch import hardrules as h
 from review_watch import skiprules, snapshots
 from review_watch.hardrules import HardRuleConfig, check_hard_rules
 from review_watch.skiprules import SkipConfig, decide
+from tests.test_hardrules import _JUNK, _MINIMAL, _junk_facts, tier_facts
 from tests.test_hardrules import cfg as hcfg
 from tests.test_hardrules import facts as hfacts
-from tests.test_hardrules import tier_facts
-from tests.test_skiprules import GH, GL, gitlab
+from tests.test_skiprules import GH, GL, _random_cfg, _random_facts, gitlab
 from tests.test_skiprules import cfg as scfg
 from tests.test_skiprules import facts as sfacts
 
@@ -116,11 +118,51 @@ def test_golden_ids_compare_exactly_not_folded() -> None:
     assert codes(hfacts(author_account_id="Ab"), c, "post") == ("author_rule",)
 
 
-def test_golden_an_empty_map_changes_no_result() -> None:
-    for a in ("post", "approve"):
-        assert (
-            check_hard_rules(hfacts(), hc(), a).codes == check_hard_rules(hfacts(), hcfg(), a).codes
-        )
+def _both(*codes: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    return codes, codes
+
+
+# Hard-coded results of the 0.x golden table (tests/test_hardrules.py _MINIMAL), per action.
+_GOLDEN_0X: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "own_pr": (("own_pr",), ("own_pr", "approve_author_not_trusted")),
+    "bot_author": (("bot_author",), ("bot_author",)),
+    "ci_not_passing": _both("ci_not_passing", "tier_too_high"),
+    "off_limits": (
+        ("off_limits", "tier_too_high"),
+        ("off_limits", "tier_too_high", "approve_path_not_allowed"),
+    ),
+    "tier_too_high": _both("tier_too_high"),
+    "meta_signal": _both("meta_signal"),
+    "head_moved_since_draft": _both("head_moved_since_draft", "facts_unbound"),
+    "reanchored": _both("reanchored"),
+    "edited": _both("edited"),
+    "facts_unbound": _both("facts_unbound"),
+    "repo_changed": _both("repo_changed"),
+    "findings_block_approve": ((), ("findings_block_approve",)),
+    "automatic_request_changes": _both("automatic_request_changes"),
+    "approve_path_not_allowed": ((), ("approve_path_not_allowed",)),
+    "approve_author_not_trusted": ((), ("approve_author_not_trusted",)),
+}
+
+
+def test_golden_table_is_complete() -> None:
+    assert set(_GOLDEN_0X) == set(_MINIMAL) - {"author_rule"}
+
+
+@pytest.mark.parametrize("code", sorted(_GOLDEN_0X))
+def test_golden_an_empty_map_changes_no_result(code: str) -> None:
+    f, c, _ = _MINIMAL[code]
+    assert c.author_rules == {}
+    for act, want in zip(("post", "approve"), _GOLDEN_0X[code], strict=True):
+        assert check_hard_rules(f, c, act).codes == want, (code, act)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("code", sorted(_GOLDEN_0X))
+def test_golden_a_non_matching_entry_changes_no_golden_result(code: str) -> None:
+    f, c, _ = _MINIMAL[code]
+    with_entry = dataclasses.replace(c, author_rules=h.compile_authors(_OTHER))
+    for act, want in zip(("post", "approve"), _GOLDEN_0X[code], strict=True):
+        assert check_hard_rules(f, with_entry, act).codes == want, (code, act)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -178,7 +220,7 @@ def test_from_settings_reads_the_authors_map() -> None:
     rs = cfgmod.LoadedConfig(s, (), "x", {}).for_repo(None)
     c = HardRuleConfig.from_settings(rs, [], [], authors=s.authors)
     assert codes(c=c) == ("author_rule",)
-    assert codes(c=HardRuleConfig.from_settings(rs, [], [])) == ()
+    assert codes(c=HardRuleConfig.from_settings(rs, [], [], authors={})) == ()
 
 
 # --- hard rules: properties ------------------------------------------------------------------
@@ -231,13 +273,69 @@ def test_property_more_entries_never_remove_a_code_and_order_is_irrelevant() -> 
                 )
 
 
-def test_differential_an_empty_map_equals_the_0x_results_over_the_tables() -> None:
-    for facts_, act in _scenarios():
-        assert (
-            check_hard_rules(facts_, hc({}), act).codes
-            == check_hard_rules(facts_, hc(None), act).codes
-        )
-        assert "author_rule" not in check_hard_rules(facts_, hc({}), act).codes
+_OTHER = {"github.com:99999": {"auto_post": False, "start": "skip"}}
+_KEY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/_=.+-]{0,127}")
+_KEY_HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+
+
+def _expect_unbound(f: Any) -> bool:
+    """Independent of the code under test: an id or host that cannot be a key part."""
+    host, aid = f.host, f.author_account_id
+    return not (
+        type(host) is str
+        and type(aid) is str
+        and _KEY_HOST.fullmatch(host)
+        and _KEY_ID.fullmatch(aid)
+        and ":" not in aid
+    )
+
+
+def _reference(monkeypatch: pytest.MonkeyPatch, f: Any, c: Any, act: str) -> tuple[str, ...]:
+    """The result computed with the author step removed entirely."""
+    with monkeypatch.context() as m:
+        m.setattr(h, "_author_rule", lambda *a, **k: None)
+        return check_hard_rules(f, c, act).codes  # type: ignore[arg-type]
+
+
+def _junk_corpus() -> list[Any]:
+    rnd = random.Random(4646)
+    out = [hfacts()] + [_junk_facts(rnd) for _ in range(300)]
+    for bad in _JUNK:
+        out.append(hfacts(author_account_id=bad))
+        out.append(hfacts(host=bad))
+    out += [hfacts(author_account_id=i) for i in ("a:b", " 1", "1\n", "\uff11", "_1", "x" * 200)]
+    out += [hfacts(host=x) for x in ("GitHub.com", "git.example.com:8443", "a b", "")]
+    return out
+
+
+def test_differential_an_empty_map_equals_a_run_without_the_author_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    c = hc({})
+    for f in _junk_corpus():
+        for act in ("post", "approve"):
+            assert check_hard_rules(f, c, act).codes == _reference(  # type: ignore[arg-type]
+                monkeypatch, f, c, act
+            )
+
+
+def test_property_a_non_matching_entry_changes_only_facts_unbound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    c = hc(_OTHER)
+    for f in _junk_corpus():
+        for act in ("post", "approve"):
+            ref = set(_reference(monkeypatch, f, c, act))
+            got = set(check_hard_rules(f, c, act).codes)  # type: ignore[arg-type]
+            assert got - ref <= {"facts_unbound"}, (got, ref)
+            assert ref <= got
+            if "facts_unbound" in got - ref:
+                assert _expect_unbound(f)
+            if not _expect_unbound(f):
+                assert got == ref  # a valid, unmatched author never gets any new code
+            else:
+                assert "facts_unbound" in got  # fail closed for a part that cannot be keyed
+            assert "author_rule" not in got
 
 
 def test_the_check_is_deterministic() -> None:
@@ -437,7 +535,7 @@ def test_a_thousand_author_rule_items_stay_within_the_budget() -> None:
         for c in cs
     }
     sel = plan(cs, known)
-    assert len(sel.selected) <= 30 and len(sel.selected) + len(sel.deferred) == 1000
+    assert len(sel.selected) == 30 and len(sel.deferred) == 970
 
 
 def test_known_item_accepts_the_new_reason() -> None:
@@ -472,9 +570,48 @@ def test_property_adding_an_entry_never_turns_a_skip_into_open(entry: dict[str, 
             assert before.outcome == "open"
 
 
-def test_property_the_empty_map_equals_0x_over_the_facts() -> None:
-    for f in _skip_facts():
-        assert decide(f, sc({})) == decide(f, scfg())
+def _skip_reference(monkeypatch: pytest.MonkeyPatch, f: Any, c: Any) -> Any:
+    with monkeypatch.context() as m:
+        m.setattr(skiprules, "_author_skipped", lambda *a, **k: False)
+        return decide(f, c)
+
+
+def _random_skip_corpus() -> list[tuple[Any, Any]]:
+    rng = random.Random(14)
+    out = [(_random_facts(rng), _random_cfg(rng)) for _ in range(1500)]
+    for aid in ("1001", " 1001", "1001\n", "\uff11\uff10", "_1", "a:b", "", None, 5, "x" * 200):
+        for host in (GH, "GitHub.com", "git.example.com:8443", "a b", "", None, 3):
+            out.append((dataclasses.replace(sfacts(), author_id=aid, host=host), scfg()))
+    return out
+
+
+def test_property_the_empty_map_equals_a_run_without_the_author_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for f, c in _random_skip_corpus():
+        c0 = dataclasses.replace(c, authors={})
+        assert decide(f, c0) == _skip_reference(monkeypatch, f, c0)
+        assert decide(f, c0).reason != "author_rule"
+
+
+def test_property_a_non_matching_entry_changes_only_unknown_ids_and_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = {f"{GH}:99999": {"start": "skip"}}
+    for f, c in _random_skip_corpus():
+        cn = dataclasses.replace(c, authors=skiprules.compile_authors(other))
+        ref = _skip_reference(monkeypatch, f, cn)
+        got = decide(f, cn)
+        valid = (
+            type(f.host) is str
+            and _KEY_HOST.fullmatch(f.host) is not None
+            and type(f.author_id) is str
+            and _KEY_ID.fullmatch(f.author_id) is not None
+        )
+        if valid:
+            assert got == ref, (f, got, ref)
+        else:
+            assert got == ref or got.reason == "author_rule", (f, got, ref)
 
 
 def test_property_decide_is_total_for_junk_with_entries() -> None:
@@ -483,3 +620,126 @@ def test_property_decide_is_total_for_junk_with_entries() -> None:
         for aid in (MISSING_, None, 3, "", "a:b", "1001"):
             d = decide(dataclasses.replace(sfacts(), host=host, author_id=aid), c)
             assert d.outcome in {"skip", "undecided"}, (host, aid, d)
+
+
+# --- review round 1 ----------------------------------------------------------------------------
+
+UNSAFE_IDS = [
+    " 1001",
+    "1001 ",
+    "1001\n",
+    "\n1001",
+    "\uff11\uff10\uff10\uff11",
+    "_1001",
+    "10\x0001",
+    "",
+]
+UNSAFE_HOSTS = ["GitHub.com", "github.com\n", "git hub.com", "\uff47ithub.com", "-github.com", ""]
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["GitHub.com:1", "github.com:_1", "github.com:\uff11", "github.com:1\n", " github.com:1", "x:"],
+)
+def test_compile_authors_requires_the_full_key_grammar(key: str) -> None:
+    with pytest.raises(ValueError):
+        h.compile_authors({key: {"auto_post": False}})
+    with pytest.raises(ValueError):
+        sc({key: {"start": "skip"}})
+
+
+@pytest.mark.parametrize("aid", UNSAFE_IDS)
+def test_skip_rule_treats_an_id_outside_the_grammar_as_unknown(aid: str) -> None:
+    d = decide(sfacts(author_id=aid), sc({SKEY: {"start": "skip"}}))
+    assert (d.outcome, d.reason) in {("skip", "author_rule"), ("undecided", None)}, d
+    if aid != "":  # "" is an unreadable id (undecided) before the rule is reached
+        assert d.reason == "author_rule"
+    assert decide(sfacts(author_id=aid), sc({})).reason != "author_rule"
+
+
+@pytest.mark.parametrize("host", UNSAFE_HOSTS)
+def test_skip_rule_treats_a_host_outside_the_grammar_as_unknown(host: str) -> None:
+    d = decide(sfacts(host=host), sc({SKEY: {"start": "skip"}}))
+    assert d.reason == "author_rule"
+    assert decide(sfacts(host=host), sc({})).reason != "author_rule"
+
+
+@pytest.mark.parametrize("aid", [i for i in UNSAFE_IDS if i])
+def test_hard_rule_treats_an_id_outside_the_grammar_as_unbound(aid: str) -> None:
+    f = hfacts(author_account_id=aid, me_account_id=None, me_login="x")
+    assert "facts_unbound" in codes(f, hc({KEY: {"auto_post": False}}))
+    assert "facts_unbound" not in codes(f, hc())
+
+
+@pytest.mark.parametrize("host", UNSAFE_HOSTS)
+def test_hard_rule_treats_a_host_outside_the_grammar_as_unbound(host: str) -> None:
+    c = hc({KEY: {"auto_post": False}})
+    assert "facts_unbound" in codes(hfacts(host=host), c)
+    assert "facts_unbound" not in codes(hfacts(host=host), hc()) or host == ""
+
+
+def test_valid_grammar_values_stay_exact_including_leading_zeros_and_case() -> None:
+    c = hc({"github.com:012345": {"auto_post": False}})
+    assert codes(hfacts(author_account_id="12345"), c) == ()
+    assert codes(hfacts(author_account_id="012345", me_account_id="1"), c) == ("author_rule",)
+    s = sc({f"{GH}:Ab": {"start": "skip"}})
+    assert decide(sfacts(author_id="aB"), s).outcome == "open"
+    assert decide(sfacts(author_id="Ab"), s).reason == "author_rule"
+
+
+def test_author_rule_cleared_for_an_unknown_id_with_no_entry_is_true_every_time() -> None:
+    # Pins the documented caller contract: the pure function alone says "cleared" on every
+    # call for a skip caused by an unknown id when the listed id has no entry, so the caller
+    # (#15) must gate it on a changed SkipConfig.fingerprint().
+    c = sc({f"{GH}:7": {"start": "skip"}})
+    assert skiprules.author_rule_cleared(GH, "1001", c) is True
+    assert skiprules.author_rule_cleared(GH, "1001", c) is True
+    assert skiprules.author_rule_cleared(GH, None, c) is False  # still unknown: still skipped
+    doc = skiprules.author_rule_cleared.__doc__ or ""
+    assert "fingerprint" in doc and "author_rule" in doc
+
+
+@pytest.mark.parametrize(
+    "fn", [HardRuleConfig.from_settings, HardRuleConfig.from_strings, SkipConfig.from_strings]
+)
+def test_authors_is_a_required_keyword_only_parameter(fn: Any) -> None:
+    p = inspect.signature(fn).parameters["authors"]
+    assert p.default is inspect.Parameter.empty
+    assert p.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_skip_config_from_settings_still_reads_settings_authors() -> None:
+    assert "authors" not in inspect.signature(SkipConfig.from_settings).parameters
+
+
+def test_the_author_constants_have_one_source_and_equal_the_schema() -> None:
+    import json
+    from pathlib import Path
+
+    from review_watch import authorkeys
+
+    schema = json.loads((Path(__file__).parent.parent / "schemas/config.json").read_text())
+    assert authorkeys.MAX_AUTHORS == schema["properties"]["authors"]["maxProperties"]
+    assert set(authorkeys.AUTHOR_KEYS) == set(schema["$defs"]["author_rule"]["properties"])
+    assert h.MAX_AUTHORS is authorkeys.MAX_AUTHORS or h.MAX_AUTHORS == authorkeys.MAX_AUTHORS
+    assert cfgmod.MAX_AUTHORS == authorkeys.MAX_AUTHORS
+    assert tuple(cfgmod.AUTHOR_KEYS) == tuple(authorkeys.AUTHOR_KEYS) == h.AUTHOR_ENTRY_KEYS
+
+
+def test_configs_with_a_map_are_hashable_and_equal_configs_hash_equal() -> None:
+    a = hc({KEY: {"auto_post": False}})
+    b = hc({KEY: {"auto_post": False}})
+    other = hc({KEY: {"auto_approve": False}})
+    assert hash(a) == hash(b) and a == b
+    assert a != other  # equality still covers the map
+    s1, s2 = sc({SKEY: {"start": "skip"}}), sc({SKEY: {"start": "skip"}})
+    assert hash(s1) == hash(s2) and s1 == s2
+    assert s1 != sc({SKEY: {"auto_post": False}})
+
+
+def test_review_mode_with_a_null_author_id_and_a_map_is_author_rule_not_undecided() -> None:
+    f = sfacts(author_id=None, author_login=None)
+    d = decide(f, sc({f"{GH}:7": {"start": "skip"}}, external_authors="review"))
+    assert (d.outcome, d.reason) == ("skip", "author_rule")
+    d0 = decide(f, sc({}, external_authors="review"))
+    assert (d0.outcome, d0.why) == ("undecided", "identity_unknown")
