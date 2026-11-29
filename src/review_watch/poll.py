@@ -335,7 +335,7 @@ def build_report(
         "finalized": 0,  # TODO(#23): finalize belongs to the full cycle
         "stale": 0,  # TODO(#24): staleness
         "closed": rec.closed,
-        "started": 0,  # TODO(#22): launch; a --no-start cycle starts nothing
+        "started": 0,  # TODO(#28): Launcher.launch_queued().started (launch.py)
         "queued": queued,
         "errors": rec.errors,
         "already_running": False,

@@ -368,7 +368,7 @@ class Attention:
     reason: str
     object_type: str
     object_id: str
-    details: Mapping[str, str] = field(default_factory=dict)
+    details: Mapping[str, str | bool | int | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
