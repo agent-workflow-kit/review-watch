@@ -69,8 +69,10 @@ def job_fields(**kwargs: Any) -> dict[str, Any]:
     """Fields for an overlay: what ``job(status=..., ...)`` sets on the job, without its identity
     (id, queue, argv, labels, unique key, creation time)."""
     built = job(**kwargs)
-    keep = {"id", "queue", "argv", "cwd", "env", "pass_env", "labels", "unique_key", "priority",
-            "created_at", "enqueued_at", "actor", "decision_ids", "overrides", "pinned"}  # fmt: skip
+    keep = {
+        "id", "queue", "argv", "cwd", "env", "pass_env", "labels", "unique_key", "priority",
+        "created_at", "enqueued_at", "actor", "decision_ids", "overrides", "pinned",
+    }  # fmt: skip
     return {k: v for k, v in built.items() if k not in keep}
 
 
@@ -124,7 +126,10 @@ def world(
         "faults": [dict(f) for f in faults],
         "overlay": {k: dict(v) for k, v in (overlay or {}).items()},
         "outputs": dict(outputs or {}),
-        "queues": {k: dict(v) for k, v in (queues if queues is not None else {"reviews": {"cap": 2}}).items()},
+        "queues": {
+            k: dict(v)
+            for k, v in (queues if queues is not None else {"reviews": {"cap": 2}}).items()
+        },
         "default_cap": default_cap,
         "global_cap": global_cap,
         "env_defined": list(env_defined),

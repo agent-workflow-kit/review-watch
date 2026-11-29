@@ -456,7 +456,9 @@ def check_values(args: Args) -> None:
     for name in ("--timeout",):
         if name in v and (not _DURATION.fullmatch(v[name]) or v[name].startswith("0")):
             raise usage(f"argument {name}: not a valid duration greater than 0")
-    if "--since" in v and not (_DURATION.fullmatch(v["--since"]) or _RFC3339.fullmatch(v["--since"])):
+    if "--since" in v and not (
+        _DURATION.fullmatch(v["--since"]) or _RFC3339.fullmatch(v["--since"])
+    ):
         raise usage("argument --since: not a valid duration or RFC 3339 timestamp")
     if "--actor" in v and not _ACTOR.fullmatch(v["--actor"]):
         raise usage("argument --actor: not a valid actor")
@@ -554,14 +556,21 @@ def canonical_pr(arg: str) -> str:
 
 
 def check_pr_argument(arg: str) -> str:
-    if not arg.isascii() or len(arg) > MAX_PR_ARG or arg.startswith("-") or not _PR_ARG.fullmatch(arg):
+    if (
+        not arg.isascii()
+        or len(arg) > MAX_PR_ARG
+        or arg.startswith("-")
+        or not _PR_ARG.fullmatch(arg)
+    ):
         raise Fail("usage", "the pull request argument has an invalid shape")
     return arg
 
 
 def check_labels(labels: list[str]) -> None:
     if len(labels) > MAX_LABELS:
-        raise Fail("usage", "too many labels", reason="too_many_labels", details={"max": MAX_LABELS})
+        raise Fail(
+            "usage", "too many labels", reason="too_many_labels", details={"max": MAX_LABELS}
+        )
     for label in labels:
         key, sep, value = label.partition("=")
         if not sep or not _LABEL_KEY.fullmatch(key) or not _LABEL_VALUE.fullmatch(value):
@@ -655,7 +664,9 @@ def cmd_run(world: World, args: Args, fault: dict[str, Any] | None) -> tuple[str
         previous = prev["run_id"]
     kwargs = launched(world, args, previous)
     if previous is not None and world.runs()[previous]["pr"] != kwargs["pr"]:
-        raise Fail("usage", "the previous run is of another pull request", reason="previous_mismatch")
+        raise Fail(
+            "usage", "the previous run is of another pull request", reason="previous_mismatch"
+        )
     if len(kwargs["pr"]) > 256:
         raise Fail("usage", "the pr label value is too long", reason="pr_too_long")
     if fault is not None and "run" in fault:
@@ -781,8 +792,16 @@ def cmd_cancel(world: World, args: Args, target: dict[str, Any]) -> str:
             obj = build_run(
                 **{
                     k: target[k]
-                    for k in ("run_id", "pr", "labels", "previous_run", "head_sha", "mode",
-                              "skill", "created_at")
+                    for k in (
+                        "run_id",
+                        "pr",
+                        "labels",
+                        "previous_run",
+                        "head_sha",
+                        "mode",
+                        "skill",
+                        "created_at",
+                    )
                 },  # fmt: skip
                 state="failed",
                 reason="canceled",
@@ -803,7 +822,10 @@ def cmd_cancel(world: World, args: Args, target: dict[str, Any]) -> str:
             }
         )
     head = "dry run: would " if dry else ""
-    return human_run(obj) + f"{head}action: {action}\nchanged: {'yes' if changed and not dry else 'no'}\n"
+    return (
+        human_run(obj)
+        + f"{head}action: {action}\nchanged: {'yes' if changed and not dry else 'no'}\n"
+    )
 
 
 def cmd_show(world: World, args: Args, target: dict[str, Any]) -> tuple[str, int]:
@@ -906,7 +928,9 @@ def run_main(argv: list[str]) -> int:
             fault = run.matching_fault(command="--version")
             if fault is not None and (code := apply_fault(run, fault)) is not None:
                 return code
-            fakecommon.write_text(sys.stdout, f"{PROG} {scenario.get('version', DEFAULT_VERSION)}\n")
+            fakecommon.write_text(
+                sys.stdout, f"{PROG} {scenario.get('version', DEFAULT_VERSION)}\n"
+            )
             return 0
         if args.help:
             run.record(command=args.command)
@@ -926,12 +950,16 @@ def run_main(argv: list[str]) -> int:
         if cmd in ("run", "resume"):
             extra["env_all"] = env_snapshot()
         if "--config" in args.values and not os.path.exists(args.values["--config"]):
-            raise Fail("config_invalid", "the config file does not exist", details={"key": "config"})
+            raise Fail(
+                "config_invalid", "the config file does not exist", details={"key": "config"}
+            )
         run.record(stdin=stdin_text, command=cmd, **facts, **extra)
         if cmd not in MODELED or (cmd == "run" and "--dry-run" in args.flags):
             return not_modeled(f"command {cmd}" + (" --dry-run" if cmd == "run" else ""))
         if scenario.get("print_env") and cmd in ("run", "resume"):
-            fakecommon.write_text(sys.stderr, f"fake review-run: env {json.dumps(env_snapshot())}\n")
+            fakecommon.write_text(
+                sys.stderr, f"fake review-run: env {json.dumps(env_snapshot())}\n"
+            )
         target_id = None
         if cmd in ("resume", "show", "cancel"):
             with run.state() as st:
@@ -962,9 +990,7 @@ def run_main(argv: list[str]) -> int:
         return code
     except Fail as err:
         if run.seq == 0:
-            run.record(
-                stdin=stdin_text, command=None if args is None else args.command, **facts
-            )
+            run.record(stdin=stdin_text, command=None if args is None else args.command, **facts)
         return report(err, json_mode)
 
 

@@ -242,7 +242,11 @@ def test_the_launch_environment_is_recorded_and_printed(
     assert env["REVIEW_WATCH_PASSED"] == "yes"
     assert env["SECRET_THING"] == "<redacted>"  # the secret value is never written down
     assert "NOT_PASSED" not in env
-    assert set(env) <= set(gateway.LAUNCH_ENV_NAMES) | {"REVIEW_WATCH_PASSED", "SECRET_THING", "PWD"}  # PWD: the sh shim
+    assert set(env) <= set(gateway.LAUNCH_ENV_NAMES) | {
+        "REVIEW_WATCH_PASSED",
+        "SECRET_THING",
+        "PWD",
+    }  # PWD: the sh shim
     assert "hunter2" not in result.stderr
     assert "env" in result.stderr and "REVIEW_WATCH_PASSED" in result.stderr
     assert tool.calls[0].cwd == str(tmp_path)
@@ -324,8 +328,9 @@ def test_show_exits_0_whatever_the_runs_outcome(runs: FakeTool) -> None:
 
 def test_show_no_refresh_is_accepted_and_the_overlay_is_a_later_state(runs: FakeTool) -> None:
     assert doc(rr("show", "aaaaaaab", "--json", "--no-refresh"))["state"] == "running"
-    runs.set_scenario({**json.loads((runs.state_dir / "scenario.json").read_text()),
-                       "overlay": {"rr-aaaaaaab": fr.run(state="done", run_id="rr-aaaaaaab")}})  # fmt: skip
+    current = json.loads((runs.state_dir / "scenario.json").read_text())
+    done = fr.run(state="done", run_id="rr-aaaaaaab")
+    runs.set_scenario({**current, "overlay": {"rr-aaaaaaab": done}})
     assert doc(rr("show", "aaaaaaab", "--json"))["state"] == "done"
 
 
@@ -429,7 +434,9 @@ def test_a_missing_or_oversized_answer_is_a_usage_error(
     assert missing.returncode == 2
     big = tmp_path / "big.txt"
     big.write_text("x" * (64 * 1024 + 1), encoding="utf-8")
-    assert rr("resume", "aaaaaaae", "--prompt-file", str(big), "--no-wait", "--json").returncode == 2
+    assert (
+        rr("resume", "aaaaaaae", "--prompt-file", str(big), "--no-wait", "--json").returncode == 2
+    )
 
 
 def test_resume_of_a_run_that_is_not_escalated_is_refused(
@@ -457,8 +464,9 @@ def test_a_resume_fault_can_end_the_run_failed(fake_tools: Toolbox, tmp_path: Pa
         fake_tools,
         fr.world(
             [fr.run("rr-aaaaaaae", state="escalated")],
-            faults=[fr.fault(command="resume",
-                             run={"state": "failed", "reason": "agent_gone"})],  # fmt: skip
+            faults=[
+                fr.fault(command="resume", run={"state": "failed", "reason": "agent_gone"})
+            ],  # fmt: skip
         ),
     )
     f = tmp_path / "a.txt"
@@ -485,8 +493,11 @@ def test_an_error_fault_prints_the_envelope_with_its_exit(fake_tools: Toolbox) -
 def test_a_fault_can_target_a_pr_and_a_call_number(fake_tools: Toolbox) -> None:
     fr.install(
         fake_tools,
-        fr.world(faults=[fr.fault(command="run", pr="github.com/o/r#2", nth=2,
-                                  error=fr.error("internal"))]),  # fmt: skip
+        fr.world(
+            faults=[
+                fr.fault(command="run", pr="github.com/o/r#2", nth=2, error=fr.error("internal"))
+            ]
+        ),  # fmt: skip
     )
     assert launch(pr="github.com/o/r#2").returncode == 0
     assert launch(pr="github.com/o/r#3").returncode == 0
@@ -497,9 +508,10 @@ def test_a_fault_can_target_a_pr_and_a_call_number(fake_tools: Toolbox) -> None:
 def test_a_fault_can_target_one_run(fake_tools: Toolbox) -> None:
     fr.install(
         fake_tools,
-        fr.world([fr.run("rr-aaaaaaab"), fr.run("rr-aaaaaaac")],
-                 faults=[fr.fault(command="show", run_id="rr-aaaaaaac",
-                                  error=fr.error("internal"))]),  # fmt: skip
+        fr.world(
+            [fr.run("rr-aaaaaaab"), fr.run("rr-aaaaaaac")],
+            faults=[fr.fault(command="show", run_id="rr-aaaaaaac", error=fr.error("internal"))],
+        ),  # fmt: skip
     )
     assert rr("show", "aaaaaaab", "--json").returncode == 0
     assert rr("show", "aaaaaaac", "--json").returncode == 1
@@ -573,7 +585,7 @@ def _write_scenario(tool: FakeTool, text: str) -> None:
         '{"runs": [{"run_id": "bad"}]}',
         '{"drafts": []}',
         '{"max_hang_seconds": "x"}',
-        '[1]',
+        "[1]",
         "not json",
     ],
 )

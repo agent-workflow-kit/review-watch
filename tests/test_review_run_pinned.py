@@ -63,7 +63,10 @@ def test_every_pinned_file_is_listed_and_unmodified() -> None:
 
 def _sibling() -> Path | None:
     candidates = [os.environ.get("REVIEW_RUN_REPO")]
-    candidates += [str(REPO_ROOT.parent / "review-run"), str(REPO_ROOT.parent.parent / "review-run")]
+    candidates += [
+        str(REPO_ROOT.parent / "review-run"),
+        str(REPO_ROOT.parent.parent / "review-run"),
+    ]
     for text in candidates:
         if text and (Path(text) / ".git").exists():
             return Path(text)
@@ -168,9 +171,9 @@ def test_a_launch_that_ends_with_the_run_exits_with_the_runs_own_code(
     fake_tools: Toolbox, name: str
 ) -> None:
     doc = golden(name)
-    fields = {k: v for k, v in doc.items() if k not in ("run_id", "pr", "repo", "created_at",
-                                                         "labels", "schema_version", "head_sha",
-                                                         "mode", "skill", "previous_run")}  # fmt: skip
+    own = ("run_id", "pr", "repo", "created_at", "labels", "schema_version", "head_sha", "mode",
+           "skill", "previous_run")  # fmt: skip
+    fields = {k: v for k, v in doc.items() if k not in own}
     fr.install(fake_tools, fr.world(faults=[fr.fault(command="run", run=fields)]))
     result = call("run", "github.com/acme/widgets#7", "--json", "--no-wait")
     assert result.returncode == doc["exit_code"]
@@ -184,9 +187,7 @@ def test_a_launch_that_ends_with_the_run_exits_with_the_runs_own_code(
 
 
 @pytest.mark.parametrize("name", [n for n in GOLDEN if n.startswith("envelope-")] + ["internal"])
-def test_an_error_fault_reproduces_the_real_envelope_golden(
-    fake_tools: Toolbox, name: str
-) -> None:
+def test_an_error_fault_reproduces_the_real_envelope_golden(fake_tools: Toolbox, name: str) -> None:
     doc = golden(name)
     fr.install(
         fake_tools,
@@ -263,5 +264,7 @@ def test_a_scenario_that_breaks_the_contract_is_caught_by_the_schema(
 
 def test_the_fake_tool_is_a_fake_tool(fake_tools: Toolbox) -> None:
     tool: FakeTool = fr.install(fake_tools, fr.world())
-    assert gateway.run(["review-run", "--version"], timeout=30).stdout == f"review-run {fr.VERSION}\n"
+    assert (
+        gateway.run(["review-run", "--version"], timeout=30).stdout == f"review-run {fr.VERSION}\n"
+    )
     assert [c.argv for c in tool.calls] == [("review-run", "--version")]

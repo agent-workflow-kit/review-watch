@@ -12,8 +12,9 @@ A scenario is one JSON document (``world(...)``):
   is dumped as JSON, a string is printed as it is). ``world`` adds ``draft(...)`` for every seed
   run that is ``done`` and has no entry.
 - ``faults``: ordered; the first whose ``when`` (``command``, ``pr`` (canonical, ``run`` only),
-  ``run`` (the resolved run id; ``fault(run_id=...)``), ``nth``, the call's number among calls that match the rest)
-  matches wins. A fault does one of: ``error`` (an error envelope: ``{code, message, reason,
+  ``run`` (the resolved run id; ``fault(run_id=...)``), ``nth``, the call's number among calls
+  that match the rest) matches wins. A fault does one of: ``error`` (an error envelope:
+  ``{code, message, reason,
   details, tool, lower_code, hook, decision_ids}``, with the exit its code maps to), ``run`` (for
   ``run`` and ``resume``: field overrides of the run the command creates or continues, printed
   as the run object with the exit code the real outcome mapping gives: a ``failed`` or
@@ -107,13 +108,24 @@ def draft(run_id: str = "rr-aaaaaaaa", pr: str = PR, head_sha: str = SHA) -> dic
         "schema_version": 1,
         "draft_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         "pr": pr,
-        "anchor": {"head_sha": head_sha, "base_ref": "main", "base_sha": "e" * 40,
-                   "merge_base_sha": None},  # fmt: skip
+        "anchor": {
+            "head_sha": head_sha,
+            "base_ref": "main",
+            "base_sha": "e" * 40,
+            "merge_base_sha": None,
+        },  # fmt: skip
         "event": "comment",
         "body": "A review.",
         "findings": [
-            {"id": "f1", "path": "src/app.py", "line": 3, "side": "right", "severity": "minor",
-             "title": "A finding", "body": "Consider this."},
+            {
+                "id": "f1",
+                "path": "src/app.py",
+                "line": 3,
+                "side": "right",
+                "severity": "minor",
+                "title": "A finding",
+                "body": "Consider this.",
+            },
         ],  # fmt: skip
         "meta": {
             "review_run": {
@@ -124,23 +136,47 @@ def draft(run_id: str = "rr-aaaaaaaa", pr: str = PR, head_sha: str = SHA) -> dic
                 "skill_checked": True,
                 "mode": "headless",
                 "session": {
-                    "sandbox": "required", "profile": "bundled", "profile_sha256": "f" * 64,
-                    "tools_checked": True, "tools_unexpected": 0,
+                    "sandbox": "required",
+                    "profile": "bundled",
+                    "profile_sha256": "f" * 64,
+                    "tools_checked": True,
+                    "tools_unexpected": 0,
                 },  # fmt: skip
                 "verdict": "comment",
                 "risk": "medium",
                 "risk_reasons": ["touches the parser"],
                 "summary": "One minor finding.",
-                "severity_counts": {"blocker": 0, "major": 0, "minor": 1, "nit": 0, "info": 0,
-                                    "unspecified": 0},  # fmt: skip
-                "coverage": {"status": "full", "reviewed": ["f0001"], "skipped": [],
-                             "ignored_ids": 0},  # fmt: skip
-                "pr": {"draft": False, "is_bot": False, "is_fork": False,
-                       "base_is_default": True},  # fmt: skip
+                "severity_counts": {
+                    "blocker": 0,
+                    "major": 0,
+                    "minor": 1,
+                    "nit": 0,
+                    "info": 0,
+                    "unspecified": 0,
+                },  # fmt: skip
+                "coverage": {
+                    "status": "full",
+                    "reviewed": ["f0001"],
+                    "skipped": [],
+                    "ignored_ids": 0,
+                },  # fmt: skip
+                "pr": {
+                    "draft": False,
+                    "is_bot": False,
+                    "is_fork": False,
+                    "base_is_default": True,
+                },  # fmt: skip
                 "code_run": {
-                    "status": "not_configured", "reason": None, "exit_code": None,
-                    "signal": None, "timed_out": False, "truncated": False, "bytes": None,
-                    "duration_ms": None, "sandbox": None, "output_sha256": None,
+                    "status": "not_configured",
+                    "reason": None,
+                    "exit_code": None,
+                    "signal": None,
+                    "timed_out": False,
+                    "truncated": False,
+                    "bytes": None,
+                    "duration_ms": None,
+                    "sandbox": None,
+                    "output_sha256": None,
                 },  # fmt: skip
                 "head_at_end": head_sha,
                 "head_moved": False,
@@ -228,7 +264,10 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "run_escalated_session": _held_escalated_run,
     "run_failed_retryable": _run_failed("stale_head"),
     "run_failed_rate_limited": _run_failed(
-        "prefetch_failed", tool="forgectl", lower_code="rate_limited", retryable=True,
+        "prefetch_failed",
+        tool="forgectl",
+        lower_code="rate_limited",
+        retryable=True,
         retry_after_s=30,
     ),
     "run_failed_not_retryable": _run_failed("too_large"),
@@ -249,8 +288,13 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "blocked_plugin_changed": _blocked("plugin_changed"),
     # exit 12: retryable and not
     "envelope_retryable": lambda: _launch_fault(
-        error=error("failed", reason="lower_failed", tool="forgectl", lower_code="rate_limited",
-                    details={"retryable": True, "retry_after": 30})  # fmt: skip
+        error=error(
+            "failed",
+            reason="lower_failed",
+            tool="forgectl",
+            lower_code="rate_limited",
+            details={"retryable": True, "retry_after": 30},
+        )  # fmt: skip
     ),
     "envelope_not_retryable": lambda: _launch_fault(
         error=error("failed", reason="lower_failed", tool="agent-spawn", lower_code="failed")
@@ -260,8 +304,9 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
         error=error("refused", reason="not_open", tool="forgectl")
     ),
     "usage": lambda: _launch_fault(error=error("usage", "invalid arguments")),
-    "not_found": lambda: _launch_fault(error=error("not_found", tool="forgectl",
-                                                   lower_code="not_found")),  # fmt: skip
+    "not_found": lambda: _launch_fault(
+        error=error("not_found", tool="forgectl", lower_code="not_found")
+    ),  # fmt: skip
     # launch lost: the process dies (143) or the inline call would run past its timeout
     "launch_killed": lambda: _launch_fault(raw={"exit": 143}),
     "launch_hangs": lambda: _launch_fault(hang=True),

@@ -215,8 +215,11 @@ def build_job(
     elif status in ("done", "failed") and reason == "resolved":
         exit_rec = None
     ran = ran or status == "running"
-    if status in ("failed", "done") and reason in ("exit", "timeout") and exit_rec and (
-        exit_rec["code"] is not None
+    if (
+        status in ("failed", "done")
+        and reason in ("exit", "timeout")
+        and exit_rec
+        and (exit_rec["code"] is not None)
     ):
         ran = True
     claimed = created_at if live or (ended and attempt > 0) else None
@@ -310,7 +313,9 @@ def attempts_for(job: dict[str, Any]) -> list[dict[str, Any]]:
                 "ended_at": ended,
                 "exit": rec,
                 "leftovers": (job["leftovers"] if last else 0),
-                "resolved_path": (job["resolved_path"] if last else "/usr/bin/job") if started else None,
+                "resolved_path": (
+                    (job["resolved_path"] if last else "/usr/bin/job") if started else None
+                ),
                 "effective": (job["effective"] if last else base_eff) if started else None,
                 "escalated_hooks": ["pre-start:0"] if hold == "escalated" else [],
                 "vetoed_by": None,
@@ -357,7 +362,10 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "list": ("--all",),
     "show": ("--no-output",),
     "move": ("--top", "--bottom", *_MUT_FLAGS),
-    "pin": _MUT_FLAGS, "unpin": _MUT_FLAGS, "priority": _MUT_FLAGS, "hold": _MUT_FLAGS,
+    "pin": _MUT_FLAGS,
+    "unpin": _MUT_FLAGS,
+    "priority": _MUT_FLAGS,
+    "hold": _MUT_FLAGS,
     "release": ("--override-escalation", *_MUT_FLAGS),
     "resolve": _MUT_FLAGS,
     "cancel": ("--all", "--force", *_MUT_FLAGS),
@@ -556,7 +564,9 @@ def check_add_values(args: Args) -> None:
         number(v["--priority"], -1000, 1000, "--priority")
     if "--max-retries" in v:
         number(v["--max-retries"], 0, 100, "--max-retries")
-    if "--cwd" in v and ("\x00" in v["--cwd"] or "\n" in v["--cwd"] or not v["--cwd"].startswith("/")):
+    if "--cwd" in v and (
+        "\x00" in v["--cwd"] or "\n" in v["--cwd"] or not v["--cwd"].startswith("/")
+    ):
         raise usage("argument --cwd: must be an absolute path")
     for name in ("--kill-grace", "--wait-timeout"):
         if name in v:
@@ -584,7 +594,10 @@ def check_add_values(args: Args) -> None:
         raise usage("an argv element contains a NUL byte")
     if sum(len(a.encode("utf-8", "surrogateescape")) for a in argv) > MAX_ARGV_BYTES:
         raise usage("argv is larger than 1 MiB in total")
-    if len(args.multi.get("--env", ())) > MAX_ENTRIES or len(args.multi.get("--pass-env", ())) > MAX_ENTRIES:
+    if (
+        len(args.multi.get("--env", ())) > MAX_ENTRIES
+        or len(args.multi.get("--pass-env", ())) > MAX_ENTRIES
+    ):
         raise usage("more than 256 --env or --pass-env entries")
     names = [x.partition("=")[0] for x in args.multi.get("--env", ())]
     if len(set(names)) != len(names):
@@ -625,7 +638,9 @@ class World:
     def resolve(self, text: str) -> dict[str, Any]:
         body = text[3:] if text.startswith("jb-") else text
         if not _JOB_BODY.fullmatch(body):
-            raise usage("invalid job id: a job id is jb- plus 8 characters of a-z2-7, or a prefix of at least 4")
+            raise usage(
+                "invalid job id: a job id is jb- plus 8 characters of a-z2-7, or a prefix of 4+"
+            )
         jobs = self.jobs()
         matches = sorted(j for j in jobs if j[3:].startswith(body))
         if not matches:
@@ -683,7 +698,9 @@ def capacity_doc(world: World, queue: str | None) -> dict[str, Any]:
         mine = [j for j in jobs if j["queue"] == name]
         running = sum(1 for j in mine if j["status"] in ("starting", "running"))
         queued = [j for j in mine if j["status"] == "queued"]
-        ready = sum(1 for j in queued if not j["not_before"] or parse_ts(j["not_before"]) <= world.now)
+        ready = sum(
+            1 for j in queued if not j["not_before"] or parse_ts(j["not_before"]) <= world.now
+        )
         return running, len(queued), ready
 
     total_running = 0
@@ -739,14 +756,18 @@ def cmd_add(world: World, args: Args) -> tuple[str, str]:
     held = None
     if key is not None:
         held = next(
-            (j for j in world.jobs().values() if j["unique_key"] == key and j["status"] in NON_TERMINAL),
+            (
+                j
+                for j in world.jobs().values()
+                if j["unique_key"] == key and j["status"] in NON_TERMINAL
+            ),
             None,
         )
     warnings: list[dict[str, Any]] = []
     if held is not None:
         if held["status"] == "held":
-            warnings.append({"code": "existing_job_held", "message": f"{held['id']} holds the key and is held",
-                             "job_id": held["id"]})  # fmt: skip
+            message = f"{held['id']} holds the key and is held"
+            warnings.append({"code": "existing_job_held", "message": message, "job_id": held["id"]})
         return render_add(args, False, False, dry, warnings, public(held))
     cwd = v.get("--cwd")
     if cwd is None:
@@ -769,14 +790,16 @@ def cmd_add(world: World, args: Args) -> tuple[str, str]:
         overrides["max_retries"] = int(v["--max-retries"])
     if "--kill-grace" in v:
         overrides["kill_grace"] = duration(v["--kill-grace"], "")
-    queued_here = sum(1 for j in world.jobs().values() if j["queue"] == queue and j["status"] == "queued")
+    queued_here = sum(
+        1 for j in world.jobs().values() if j["queue"] == queue and j["status"] == "queued"
+    )
     created_at = world.clock()
     job = build_job(
         world.next_id(),
         queue=queue,
         argv=args.argv,
         cwd=cwd,
-        env=dict(x.partition("=")[::2] for x in args.multi.get("--env", ())),
+        env={x.partition("=")[0]: x.partition("=")[2] for x in args.multi.get("--env", ())},
         pass_env=list(dict.fromkeys(args.multi.get("--pass-env", ()))),
         labels=[x for x in args.multi.get("--label", ())],
         unique_key=key,
@@ -802,7 +825,8 @@ def render_add(
     err = ""
     if "--quiet" not in args.flags:
         if queue_created:
-            err += f"jobsctl: warning: the queue {job['queue'] if job else ''} was created on first use\n"
+            name = job["queue"] if job else ""
+            err += f"jobsctl: warning: the queue {name} was created on first use\n"
         for w in warnings:
             err += f"jobsctl: warning: {w['message']}\n"
     return (job["id"] + "\n" if job else ""), err
@@ -816,7 +840,10 @@ def cmd_show(world: World, args: Args, target: dict[str, Any]) -> str:
     detail = job_detail(target, world.scenario, output="--no-output" not in args.flags)
     if args.json:
         return dumps(detail)
-    return "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in detail.items()) + "\n"
+    return (
+        "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in detail.items())
+        + "\n"
+    )
 
 
 def human_only(args: Args) -> bool:
@@ -824,7 +851,9 @@ def human_only(args: Args) -> bool:
     return actor.startswith("human:") if actor else stdin_is_tty()
 
 
-def end_job(world: World, job: dict[str, Any], status: str, reason: str, **fields: Any) -> dict[str, Any]:
+def end_job(
+    world: World, job: dict[str, Any], status: str, reason: str, **fields: Any
+) -> dict[str, Any]:
     now = timestamp(world.now)
     return {
         **job,
@@ -896,10 +925,7 @@ def cmd_resolve(
 ) -> tuple[str, int]:
     dry = "--dry-run" in args.flags
     as_ = args.values.get("--as", "done")
-    if (
-        target["status"] == as_
-        and target["reason"] == "resolved"
-    ):
+    if target["status"] == as_ and target["reason"] == "resolved":
         job, changed = target, False
     elif target["status"] != "held":
         raise Fail("refused", f"the job is {target['status']}, not held", reason="not_held",
@@ -1033,7 +1059,9 @@ def run_main(argv: list[str]) -> int:
             fault = run.matching_fault(command="--version")
             if fault is not None and (code := apply_fault(run, fault)) is not None:
                 return code
-            fakecommon.write_text(sys.stdout, f"{PROG} {scenario.get('version', DEFAULT_VERSION)}\n")
+            fakecommon.write_text(
+                sys.stdout, f"{PROG} {scenario.get('version', DEFAULT_VERSION)}\n"
+            )
             return 0
         if args.help:
             run.record(command=args.command)
@@ -1052,7 +1080,9 @@ def run_main(argv: list[str]) -> int:
             extra["note"] = note
         run.record(stdin=stdin_text, command=cmd, **facts, **extra)
         if "--config" in args.values and not os.path.exists(args.values["--config"]):
-            raise Fail("config_invalid", f"the config file does not exist: {args.values['--config']}")
+            raise Fail(
+                "config_invalid", f"the config file does not exist: {args.values['--config']}"
+            )
         if cmd not in MODELED:
             return not_modeled(f"command {cmd}")
         if cmd == "add" and "--wait" in args.flags:
@@ -1062,7 +1092,9 @@ def run_main(argv: list[str]) -> int:
         target_id = None
         with run.state() as st:
             world = World(scenario, st)
-            if cmd in ("show", "cancel", "resolve") and (args.positional or "--unique-key" in args.values):
+            if cmd in ("show", "cancel", "resolve") and (
+                args.positional or "--unique-key" in args.values
+            ):
                 if args.positional:
                     target_id = world.resolve(args.positional[0])["id"]
                 elif cmd == "show":

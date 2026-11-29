@@ -138,7 +138,7 @@ class FakeRun:
         """The fake's own mutable state (``<state_dir>/state.json``), for fakes that must remember
         what an earlier call did (a created run or job). A read-modify-write under its own
         ``flock``: the dict is loaded on entry and saved on a normal exit, so a call that fails
-        with an exception changes nothing. The scenario file stays the test's, never written here."""
+        with an exception changes nothing. The scenario file stays the test's, never written."""
         fd = os.open(os.path.join(self.state_dir, "state.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)

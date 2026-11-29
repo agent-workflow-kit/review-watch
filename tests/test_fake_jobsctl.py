@@ -115,9 +115,13 @@ def test_usage_errors_exit_2_with_the_envelope(tool: FakeTool, args: list[str]) 
     assert [r["queued"] for r in doc(jc("capacity", "--json"))["queues"]] == [0]  # nothing added
 
 
-def test_verbose_and_quiet_conflict_and_a_usage_error_never_echoes_the_input(tool: FakeTool) -> None:
+def test_verbose_and_quiet_conflict_and_a_usage_error_never_echoes_the_input(
+    tool: FakeTool,
+) -> None:
     assert jc("capacity", "--verbose", "--quiet").returncode == 2
-    result = gateway.run(["jobsctl", "--json", "add", "--label", "hunter2-secret", "--", "x"], timeout=30)
+    result = gateway.run(
+        ["jobsctl", "--json", "add", "--label", "hunter2-secret", "--", "x"], timeout=30
+    )
     assert "hunter2" not in result.stdout + result.stderr
 
 
@@ -175,9 +179,7 @@ def test_add_as_review_watch_submits_a_round(tool: FakeTool) -> None:
     assert job["unique_key"] == fj.UNIQUE_KEY and job["cwd"] == "/state/jobs"
     assert job["argv"] == ["/usr/bin/review-run", "run", PR, "--json", "--mode", "headless",
                            "--actor", "auto:review-watch"]  # fmt: skip
-    assert job["labels"] == sorted(
-        ["owner=review-watch", "rw-item=it-1", "rw-round=1", f"pr={PR}"]
-    )
+    assert job["labels"] == sorted(["owner=review-watch", "rw-item=it-1", "rw-round=1", f"pr={PR}"])
     assert job["overrides"] == {"max_retries": 0, "kill_grace": 125}
     assert job["effective"] == {"timeout": None, "max_retries": 0, "kill_grace": 125}
     assert job["actor"] == "auto:unknown" and job["attempt"] == 0 and job["rank"] == 1
@@ -194,7 +196,9 @@ def test_the_first_add_to_an_unknown_queue_creates_it(fake_tools: Toolbox) -> No
 
 def test_a_unique_key_held_by_a_live_job_returns_that_job(tool: FakeTool) -> None:
     first = doc(submit())
-    second = doc(jc("add", "--unique-key", fj.UNIQUE_KEY, "--label", "x=1", "--json", "--", "other"))
+    second = doc(
+        jc("add", "--unique-key", fj.UNIQUE_KEY, "--label", "x=1", "--json", "--", "other")
+    )
     assert_valid(second, "jobsctl", "cli/add")
     assert second["created"] is False and second["queue_created"] is False
     assert second["job"]["id"] == first["job"]["id"]
@@ -302,11 +306,17 @@ def test_show_errors(fake_tools: Toolbox) -> None:
 
 
 def test_show_unique_key_prefers_a_live_job_then_the_newest(fake_tools: Toolbox) -> None:
-    old = fj.job("jb-aaaaaa22", status="done", unique_key="k", created_at="2026-03-10T09:00:00.000Z")
-    new = fj.job("jb-aaaaaa23", status="failed", unique_key="k", created_at="2026-03-10T10:00:00.000Z")
+    old = fj.job(
+        "jb-aaaaaa22", status="done", unique_key="k", created_at="2026-03-10T09:00:00.000Z"
+    )
+    new = fj.job(
+        "jb-aaaaaa23", status="failed", unique_key="k", created_at="2026-03-10T10:00:00.000Z"
+    )
     tool = fj.install(fake_tools, fj.world([old, new]))
     assert doc(jc("show", "--unique-key", "k", "--json"))["id"] == "jb-aaaaaa23"
-    live = fj.job("jb-aaaaaa24", status="running", unique_key="k", created_at="2026-03-10T08:00:00.000Z")
+    live = fj.job(
+        "jb-aaaaaa24", status="running", unique_key="k", created_at="2026-03-10T08:00:00.000Z"
+    )
     tool.set_scenario(fj.world([old, new, live]))
     assert doc(jc("show", "--unique-key", "k", "--json"))["id"] == "jb-aaaaaa24"
 
@@ -379,7 +389,10 @@ def test_cancel_force_is_human_only(fake_tools: Toolbox) -> None:
     assert ok.returncode == 0
     out = doc(ok)
     assert_valid(out, "jobsctl", "cli/cancel")
-    assert (out["jobs"][0]["reason"], out["jobs"][0]["force_requested_by"]) == ("forced", "human:jake")
+    assert (out["jobs"][0]["reason"], out["jobs"][0]["force_requested_by"]) == (
+        "forced",
+        "human:jake",
+    )
 
 
 def test_cancel_force_on_a_job_that_is_not_running_is_a_plain_cancel(fake_tools: Toolbox) -> None:
@@ -432,7 +445,10 @@ def test_resolve_of_a_job_that_is_not_held_is_refused_with_its_status(
     fj.install(fake_tools, world)
     result = jc("resolve", fj.JOB, "--json")
     assert (result.returncode, doc(result)["error"]["reason"]) == (20, "not_held")
-    assert doc(result)["error"]["details"] == {"job_id": fj.JOB, "status": world["jobs"][0]["status"]}
+    assert doc(result)["error"]["details"] == {
+        "job_id": fj.JOB,
+        "status": world["jobs"][0]["status"],
+    }
     assert problems(doc(result), "jobsctl", "cli/error") == []
 
 
@@ -527,7 +543,9 @@ def test_queued_jobs_waiting_for_not_before_do_not_count_against_the_global_cap(
 
 
 def test_capacity_lists_every_known_queue_sorted(fake_tools: Toolbox) -> None:
-    fj.install(fake_tools, fj.world([fj.job("jb-aaaaaa23", queue="zeta")], queues={"alpha": {"cap": 1}}))
+    fj.install(
+        fake_tools, fj.world([fj.job("jb-aaaaaa23", queue="zeta")], queues={"alpha": {"cap": 1}})
+    )
     assert [r["queue"] for r in cap()["queues"]] == ["alpha", "zeta"]
 
 
