@@ -635,9 +635,10 @@
             "enforced",
             "shadow",
             "off",
-            "not_applicable"
+            "not_applicable",
+            null
           ],
-          "description": "What the gate call reported. shadow, off and not_applicable are stored with enforced false (and decision null for off)."
+          "description": "What the gate call reported; null for a gate_error (nothing was reported). shadow, off and not_applicable are stored with enforced false (and decision null for off)."
         },
         "warnings": {
           "type": "array",

@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-watch/gate-input.json",
+  "title": "gatectl check input (stdin)",
+  "description": "The declared fields review-watch pipes to `gatectl check <policy> --input -`, nothing else. Every value is an identifier, an enum, a count or a bounded token; no PR text and no model text. A gate runs once per round and policy at the draft's head.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "$ref": "defs.json#/$defs/repo_id"
+    },
+    "object_type": {
+      "const": "pr"
+    },
+    "object_id": {
+      "$ref": "defs.json#/$defs/pr"
+    },
+    "action": {
+      "enum": [
+        "review",
+        "approve"
+      ],
+      "description": "review for the post gate, approve for the approve gate."
+    },
+    "head_sha": {
+      "$ref": "defs.json#/$defs/sha",
+      "description": "The draft's anchor head."
+    },
+    "base_ref": {
+      "$ref": "defs.json#/$defs/base_ref"
+    },
+    "risk_tier": {
+      "$ref": "defs.json#/$defs/tier",
+      "description": "The tier bound to the anchor head."
+    },
+    "tier_reasons": {
+      "type": "array",
+      "items": {
+        "$ref": "defs.json#/$defs/tier_reason"
+      }
+    },
+    "event": {
+      "enum": [
+        "comment",
+        "request_changes",
+        "approve"
+      ]
+    },
+    "verdict": {
+      "$ref": "defs.json#/$defs/verdict"
+    },
+    "severity_counts": {
+      "$ref": "defs.json#/$defs/severity_counts"
+    },
+    "coverage_status": {
+      "$ref": "defs.json#/$defs/coverage_status"
+    },
+    "additions": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "deletions": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "changed_files": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "author_association": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]{1,64}$"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "GitHub's value, validated to a short token; null on GitLab."
+    },
+    "ci_state": {
+      "enum": [
+        "passing",
+        "failing",
+        "pending",
+        "none"
+      ]
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 999999999
+    },
+    "edited": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "repo",
+    "object_type",
+    "object_id",
+    "action",
+    "head_sha",
+    "base_ref",
+    "risk_tier",
+    "tier_reasons",
+    "event",
+    "verdict",
+    "severity_counts",
+    "coverage_status",
+    "additions",
+    "deletions",
+    "changed_files",
+    "author_association",
+    "ci_state",
+    "round",
+    "edited"
+  ]
+}

@@ -925,6 +925,15 @@ class PrRead:
     # an unknown fact never marks a round stale, restores one or closes anything.
     head_sha: str | None = None
     base_ref: str | None = None
+    # Fact binding (gate, #33) also reads these two; None when absent or not a boolean.
+    base_is_default: bool | None = None
+    head_is_fork: bool | None = None
+
+
+def _bool_at(doc: Mapping[str, Any], key: str, leaf: str) -> bool | None:
+    node = doc.get(key)
+    value = node.get(leaf) if isinstance(node, dict) else None
+    return value if isinstance(value, bool) else None
 
 
 def _read_head(doc: Mapping[str, Any]) -> str | None:
@@ -979,6 +988,8 @@ def fetch_pr_read(
             state=state,
             head_sha=_read_head(doc),
             base_ref=_read_base(doc),
+            base_is_default=_bool_at(doc, "base", "is_default"),
+            head_is_fork=_bool_at(doc, "head", "is_fork"),
         )
     except LowerContractMismatch as exc:
         return _failure(host, CONTRACT_MISMATCH, str(exc), health)
