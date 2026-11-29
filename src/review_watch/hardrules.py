@@ -96,7 +96,7 @@ def canonical_codes(codes: Iterable[str]) -> tuple[str, ...]:
 
 
 def _tier_limit(name: str, v: object) -> int:
-    if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 3:
+    if type(v) is not int or not 0 <= v <= 3:
         raise ValueError(f"{name} must be an integer from 0 to 3: {v!r}")
     return v
 

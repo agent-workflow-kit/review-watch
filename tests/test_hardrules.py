@@ -610,6 +610,21 @@ def test_gate_codes_are_not_computed_here_but_canonical() -> None:
         h.canonical_codes(["nope"])
 
 
+def test_int_subclass_tier_limit_is_rejected_on_direct_construction() -> None:
+    class MyInt(int):
+        pass
+
+    good = cfg()
+    with pytest.raises(ValueError):
+        HardRuleConfig(
+            tiers=good.tiers,
+            max_post_tier=MyInt(1),
+            max_approve_tier=0,
+            approve_paths=good.approve_paths,
+            trusted_author_ids=good.trusted_author_ids,
+        )
+
+
 # --- caps and bounded time ---------------------------------------------------------------------
 
 

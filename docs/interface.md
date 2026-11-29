@@ -29,7 +29,7 @@ Human-only commands are `accept`, `edit`, `reject`, `rerun`, `resume`, and the f
 
 One matcher serves every path glob (`off_limits`, `tiers.sensitive_globs`, `auto_approve.paths`). It is not `fnmatch`.
 
-- Patterns are split on `/`. `*` and `?` match within one segment and never cross `/`. A `**` segment matches zero or more whole path segments wherever it stands, so `.github/**` matches `.github/workflows/ci.yml` and also a file named `.github`, which over-matches harmlessly.
+- Patterns are split on `/`. `*` and `?` match within one segment and never cross `/`. A `**` segment matches zero or more whole path segments wherever it stands (except in `auto_approve.paths`, see below), so `.github/**` matches `.github/workflows/ci.yml` and also a file named `.github`, which over-matches harmlessly.
 - A pattern without `/` matches the last path segment at any depth. A pattern with `/` is anchored at the repo root.
 - The vetoes (`off_limits`, `tiers.sensitive_globs`) compare after ASCII case folding. `auto_approve.paths` compares exactly (no folding) and every entry must contain a `/`. In an `auto_approve.paths` entry every `**` segment matches one or more whole segments (not zero), so `docs/**` does not cover a file named `docs` and `x/**/y` does not cover `x/y`; the vetoes keep the zero-segment rule. Every changed file's `path` and, for a rename, its `previous_path` are tested.
 - Repo-id globs (Scope) use the same segment rules without the any-depth rule, and compare after ASCII case folding.
@@ -55,6 +55,7 @@ One matcher serves every path glob (`off_limits`, `tiers.sensitive_globs`, `auto
 | `a/**` | `a/b` | yes |
 | `a/**` | `a` | veto: yes; `auto_approve.paths`: no (a `**` there needs at least one segment) |
 | `a/**/b.txt` | `a/b.txt` | veto: yes; `auto_approve.paths`: no |
+| `**/docs/*.md` | `docs/a.md` | veto: yes; `auto_approve.paths`: no (the leading `**` needs at least one segment) |
 
 ### Untrusted text
 
