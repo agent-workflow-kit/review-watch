@@ -624,7 +624,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Notification templates (global only; not in repos.<id>, flags or the environment): a post hook name to a template of literal text and {{field}} tokens, rendered at delivery into the optional text field of that hook's stdin payload. pre-round has none. The token rules (closed field names per hook, at most 32 tokens, no refused characters) are loader checks; docs/interface.md, Hooks."
+      "description": "Notification templates (global only; not in repos.<id>, flags or the environment): a post hook name to a template of literal text and {{field}} tokens, rendered at delivery into the optional text field of that hook's stdin payload. pre-round has none. The token rules (closed field names per hook, at most 32 tokens, no refused characters) are loader checks; docs/interface.md, Notification templates."
     },
     "authors": {
       "type": "object",

@@ -67,7 +67,6 @@ FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
 _NOT_ADDRESSABLE: Final = {
     "labels": "a list",
     "decision_ids": "a list",
-    "tier_reasons": "a list",
     "severity_counts": "an object",
     "details": "an object",
 }

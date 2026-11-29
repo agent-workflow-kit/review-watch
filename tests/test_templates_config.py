@@ -73,6 +73,19 @@ def test_the_example_file_has_no_active_templates(tmp_path: Path) -> None:
     assert load_config(ROOT / "config.example.yaml").settings.templates.by_hook() == {}
 
 
+def test_the_example_files_templates_block_compiles_when_uncommented(tmp_path: Path) -> None:
+    lines = (ROOT / "config.example.yaml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("# templates:")
+    block = ["templates:"]
+    for ln in lines[start + 1 :]:
+        if not ln.startswith("#   post-"):
+            break
+        block.append(ln[1:])
+    assert len(block) == 4, block
+    loaded = load_text(tmp_path, MINIMAL + "\n".join(block) + "\n")
+    assert set(loaded.settings.templates.by_hook()) == {"post-draft", "post-attention", "post-post"}
+
+
 @pytest.mark.parametrize(
     "bad",
     [

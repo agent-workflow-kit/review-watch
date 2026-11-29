@@ -140,6 +140,7 @@ def test_the_golden_payloads_have_exactly_the_stored_keys() -> None:
         ("{{pr}} {{", "unterminated"),
         ("{{labels}}", "list"),
         ("{{decision_ids}}", "list"),
+        ("{{tier_reasons}}", "unknown field"),
         ("{{severity_counts}}", "object"),
         ("{{reason}}", "another hook"),
         ("{{details.waiting}}", "another hook"),
@@ -248,15 +249,12 @@ def test_null_and_a_null_object_render_empty() -> None:
 
 def test_a_value_is_never_rescanned_for_tokens() -> None:
     payload = copy.deepcopy(POST_PAYLOAD)
-    payload["review_id"] = "{{actor}}"  # not in the charset: a failure, never an expansion
-    with pytest.raises(RenderFailure):
-        rendered("post-post", "{{review_id}}", payload)
-    # A value with brace-free text that merely looks like a name stays literal.
+    # A value that merely looks like a field name stays literal.
     payload["review_id"] = "actor"
     assert rendered("post-post", "{{review_id}} {{actor}}", payload) == "actor human:alice"
 
 
-def test_single_pass_even_when_a_value_contains_braces_inside_the_charset_gap() -> None:
+def test_a_value_with_braces_is_a_charset_failure_never_an_expansion() -> None:
     payload = copy.deepcopy(POST_PAYLOAD)
     payload["review_id"] = "a}}b"
     with pytest.raises(RenderFailure) as err:
