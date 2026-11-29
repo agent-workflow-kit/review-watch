@@ -4,7 +4,9 @@ subprocess found on PATH; nothing here touches a real forge."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import math
 import random
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -142,6 +144,90 @@ def test_recheck_class_is_oldest_last_snapshot_first_and_never_snapshotted_first
     assert prs(plan([a, b, c], known)) == [c.pr, b.pr, a.pr]
 
 
+def test_changed_class_is_oldest_last_snapshot_first_not_newest_updated_first() -> None:
+    a = cand(1, head=SHA_B, updated="2026-10-09T00:00:00Z")  # bumped updated_at must not lead
+    b = cand(2, head=SHA_B, updated="2026-10-01T00:00:00Z")
+    c = cand(3, head=SHA_B, updated="2026-10-05T00:00:00Z")
+    known = {
+        a.pr_id: stored(a, item(last_snapshot_at=NOW - 1 * HOUR), listed_head=SHA_A),
+        b.pr_id: stored(b, item(last_snapshot_at=NOW - 9 * HOUR), listed_head=SHA_A),
+        c.pr_id: stored(c, item(last_snapshot_at=None), listed_head=SHA_A),
+    }
+    assert prs(plan([a, b, c], known)) == [c.pr, b.pr, a.pr]
+
+
+def test_changed_class_ties_on_last_snapshot_are_ordered_by_pr() -> None:
+    xs = [cand(n, head=SHA_B) for n in (10, 9, 2)]
+    known = {c.pr_id: stored(c, item(last_snapshot_at=NOW - HOUR), listed_head=SHA_A) for c in xs}
+    assert prs(plan(xs, known)) == sorted(c.pr for c in xs)
+
+
+@pytest.mark.parametrize("klass", ["new", "changed", "recheck"])
+def test_a_failed_pr_sorts_after_the_never_failed_oldest_failure_first(klass: str) -> None:
+    cands = [cand(n, head=SHA_B, updated=f"2026-10-0{n}T00:00:00Z") for n in (1, 2, 3, 4)]
+    failed_at = {cands[3].pr_id: NOW - 10, cands[1].pr_id: NOW - 500}  # n=2 failed longer ago
+    known: dict[str, KnownPr] = {}
+    for c in cands:
+        over: dict[str, Any] = {"last_failed_at": failed_at.get(c.pr_id)}
+        if klass == "new":
+            known[c.pr_id] = stored(c, **over)
+        elif klass == "changed":
+            known[c.pr_id] = stored(c, item(last_snapshot_at=fresh()), listed_head=SHA_A, **over)
+        else:
+            known[c.pr_id] = stored(c, item(last_snapshot_at=old()), listed_head=SHA_B, **over)
+    sel = plan(cands, known)
+    assert {p.klass for p in sel.selected} == {klass}
+    # never failed first (class order of that class), then failed, oldest failure first
+    never = [c for c in cands if c.pr_id not in failed_at]
+    assert prs(sel)[2:] == [cands[1].pr, cands[3].pr]
+    assert sorted(prs(sel)[:2]) == sorted(c.pr for c in never)
+
+
+def test_a_failed_pr_that_always_fails_does_not_starve_the_others_across_cycles() -> None:
+    cands = [cand(n, updated=f"2026-10-0{n}T00:00:00Z") for n in (1, 2, 3, 4)]
+    known: dict[str, KnownPr] = {}
+    taken: set[str] = set()
+    bad = cands[3]  # the newest, so it would lead every cycle
+    for cycle in range(4):
+        sel = plan(cands, known, budget=1)
+        (pick,) = sel.selected
+        if pick.candidate.pr == bad.pr:
+            known[bad.pr_id] = stored(bad, last_failed_at=NOW + cycle)
+        else:
+            taken.add(pick.candidate.pr)
+            known[pick.candidate.pr_id] = stored(pick.candidate, item(last_snapshot_at=NOW))
+    assert taken == {c.pr for c in cands[:3]}
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_a_non_finite_last_snapshot_counts_as_unknown_and_is_due(bad: float) -> None:
+    a, b = cand(1), cand(2)
+    known = {
+        a.pr_id: stored(a, item(last_snapshot_at=bad)),
+        b.pr_id: stored(b, item(last_snapshot_at=NOW - 9 * HOUR)),
+    }
+    sel = plan([b, a], known)
+    assert prs(sel) == [a.pr, b.pr]  # unknown first, then oldest; no NaN reaches the sort
+    assert plan([a, b], known) == sel
+
+
+def test_a_non_finite_last_snapshot_in_the_changed_class_does_not_break_order() -> None:
+    xs = [cand(n, head=SHA_B) for n in (1, 2, 3)]
+    lasts = [math.nan, NOW - 5 * HOUR, None]
+    known = {
+        c.pr_id: stored(c, item(last_snapshot_at=last), listed_head=SHA_A)
+        for c, last in zip(xs, lasts, strict=True)
+    }
+    assert prs(plan(xs, known)) == [xs[0].pr, xs[2].pr, xs[1].pr]
+    assert prs(plan(list(reversed(xs)), known)) == prs(plan(xs, known))
+
+
+def test_a_non_finite_last_failed_at_is_a_failure_not_a_free_pass() -> None:
+    a, b = cand(1, updated="2026-10-09T00:00:00Z"), cand(2, updated="2026-10-01T00:00:00Z")
+    known = {a.pr_id: stored(a, last_failed_at=math.nan), b.pr_id: stored(b)}
+    assert prs(plan([a, b], known)) == [b.pr, a.pr]
+
+
 # --- what makes a stored candidate due ------------------------------------------------------
 
 
@@ -153,6 +239,42 @@ def test_a_changed_listing_value_makes_the_pr_changed(over: dict[str, Any]) -> N
     c = cand(1)
     sel = plan([c], {c.pr_id: stored(c, item(last_snapshot_at=fresh()), **over)})
     assert [(p.klass) for p in sel.selected] == ["changed"]
+
+
+@pytest.mark.parametrize(
+    ("stored_at", "listed_at", "changed"),
+    [
+        ("2026-10-02T10:00:00+00:00", "2026-10-02T10:00:00Z", False),
+        ("2026-10-02T10:00:00z", "2026-10-02T10:00:00+00:00", False),
+        ("2026-10-02T12:00:00+02:00", "2026-10-02T10:00:00Z", False),
+        ("2026-10-02T10:00:00.000Z", "2026-10-02T10:00:00Z", False),
+        ("2026-10-02T10:00:01Z", "2026-10-02T10:00:00Z", True),
+        ("yesterday", "2026-10-02T10:00:00Z", True),
+        ("2026-10-02T10:00:00", "2026-10-02T10:00:00Z", True),  # no offset: not an instant
+        ("", "2026-10-02T10:00:00Z", True),
+    ],
+)
+def test_updated_at_is_compared_as_an_instant(
+    stored_at: str, listed_at: str, changed: bool
+) -> None:
+    c = cand(1, updated=listed_at)
+    known = {c.pr_id: stored(c, item(last_snapshot_at=fresh()), listed_updated_at=stored_at)}
+    assert [p.klass for p in plan([c], known).selected] == (["changed"] if changed else [])
+
+
+def test_listed_head_is_compared_exactly() -> None:
+    c = cand(1)
+    known = {c.pr_id: stored(c, item(last_snapshot_at=fresh()), listed_head=SHA_A.upper())}
+    assert [p.klass for p in plan([c], known).selected] == ["changed"]
+
+
+def test_a_draft_skip_whose_listing_says_ready_is_due_whatever_the_snapshot_age() -> None:
+    c = cand(1, draft=False)  # the stored listing value agrees: only the item says draft
+    known = {c.pr_id: stored(c, item("skipped", "draft", last_snapshot_at=fresh()))}
+    assert [p.klass for p in plan([c], known).selected] == ["recheck"]
+    still = cand(2, draft=True)
+    known = {still.pr_id: stored(still, item("skipped", "draft", last_snapshot_at=old()))}
+    assert plan([still], known).selected == ()
 
 
 def test_an_unchanged_fresh_open_item_is_not_due() -> None:
@@ -433,6 +555,10 @@ def test_property_selection_is_deterministic_and_independent_of_input_order(seed
     assert ranks == sorted(ranks)
 
 
+def cleared(i: KnownItem, p: snapshots.Pick) -> bool:
+    return i.skip_reason == "draft" and not p.candidate.draft
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_property_no_due_candidate_starves_across_cycles(seed: int) -> None:
     rng = random.Random(5000 + seed)
@@ -449,8 +575,10 @@ def test_property_no_due_candidate_starves_across_cycles(seed: int) -> None:
             known[p.candidate.pr_id] = KnownPr(
                 items=tuple(
                     KnownItem(
-                        state="open" if i.state == "closed" else i.state,  # a reopen
-                        skip_reason=i.skip_reason, has_open_round=i.has_open_round,
+                        # a reopen; a draft skip of a PR now listed ready is cleared by the read
+                        state="open" if i.state == "closed" or cleared(i, p) else i.state,
+                        skip_reason=None if cleared(i, p) else i.skip_reason,
+                        has_open_round=i.has_open_round,
                         last_snapshot_at=NOW,
                     )
                     for i in (known.get(p.candidate.pr_id) or KnownPr()).items
@@ -514,6 +642,133 @@ def test_a_snapshot_with_another_pr_id_is_a_contract_mismatch(fake_tools: Toolbo
     install(fake_tools, asked, faults=[raw("snapshot", answered)])
     got = discover.fetch_snapshot(CMD, cand_of(asked))
     assert isinstance(got, discover.HostFailure) and got.code == "lower_contract_mismatch"
+
+
+def test_ascii_lower_is_public_and_folds_ascii_only() -> None:
+    assert discover.ascii_lower("Github.COM/Acme#7") == "github.com/acme#7"
+    assert discover.ascii_lower("\u0130\u00c9") == "\u0130\u00c9"
+
+
+@pytest.mark.parametrize("ref", ["-x", "--help", "github.com/acme/widgets#0", "", "x" * 2000])
+def test_a_bad_pr_reference_is_an_invalid_pr_failure_with_no_call(
+    fake_tools: Toolbox, ref: str
+) -> None:
+    doc = gh_doc(7)
+    tool = install(fake_tools, doc)
+    bad = dataclasses.replace(cand_of(doc), pr=ref)
+    got = discover.fetch_snapshot(CMD, bad)
+    assert isinstance(got, discover.HostFailure) and got.code == "invalid_pr"
+    assert tool.calls == []
+
+
+def test_a_bad_pr_reference_fails_that_pr_in_take_and_the_rest_continue(
+    fake_tools: Toolbox,
+) -> None:
+    docs = [gh_doc(n, updated_at=f"2026-10-02T10:{n:02d}:00Z") for n in (1, 2)]
+    tool = install(fake_tools, *docs)
+    bad = dataclasses.replace(cand_of(docs[1]), pr="-x")
+    host = run([sel_for(GH, [cand_of(docs[0]), bad])]).hosts[0]
+    assert [f.code for f in host.failed] == ["invalid_pr"] and len(host.taken) == 1
+    assert len(tool.calls) == 1
+
+
+def test_a_renamed_repo_with_the_same_pr_id_and_number_is_accepted(fake_tools: Toolbox) -> None:
+    asked = gh_doc(7)
+    answered = mutate(asked, repo="github.com/acme/renamed", pr="github.com/acme/renamed#7")
+    install(fake_tools, asked, faults=[raw("snapshot", answered)])
+    got = discover.fetch_snapshot(CMD, cand_of(asked))
+    assert isinstance(got, discover.Snapshot)
+    assert got.pr == "github.com/acme/renamed#7" and got.repo == "github.com/acme/renamed"
+    assert got.pr_id == asked["pr_id"] and got.number == 7
+
+
+def test_a_rename_is_visible_on_the_taken_snapshot(fake_tools: Toolbox) -> None:
+    asked = gh_doc(7)
+    answered = mutate(asked, repo="github.com/acme/renamed", pr="github.com/acme/renamed#7")
+    install(fake_tools, asked, faults=[raw("snapshot", answered)])
+    (taken,) = run([sel_for(GH, [cand_of(asked)])]).hosts[0].taken
+    assert taken.renamed and taken.snapshot.pr == "github.com/acme/renamed#7"
+    install(fake_tools, asked)
+    (same,) = run([sel_for(GH, [cand_of(asked)])]).hosts[0].taken
+    assert not same.renamed
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"repo": "github.com/acme/renamed"},  # pr no longer equals repo#number
+        {"repo": "github.com/acme/renamed", "pr": "github.com/acme/renamed#8"},
+        {"repo": "gitlab.com/acme/widgets", "pr": "gitlab.com/acme/widgets#7"},  # another host
+        {"repo": "github.com/ac me", "pr": "github.com/ac me#7"},
+        {"repo": "github.com/acme/../x", "pr": "github.com/acme/../x#7"},
+        {"pr_id": "PR_someone_else", "repo": "github.com/acme/renamed",
+         "pr": "github.com/acme/renamed#7"},
+        {"number": 7.0}, {"number": True}, {"number": "7"},
+    ],
+)  # fmt: skip
+def test_a_rename_that_breaks_the_grammar_host_or_pr_id_is_refused(
+    fake_tools: Toolbox, over: dict[str, Any]
+) -> None:
+    asked = gh_doc(7)
+    install(fake_tools, asked, faults=[raw("snapshot", mutate(asked, **over))])
+    got = discover.fetch_snapshot(CMD, cand_of(asked))
+    assert isinstance(got, discover.HostFailure) and got.code == "lower_contract_mismatch"
+
+
+def deep(doc: Mapping[str, Any], path: Sequence[Any], value: Any) -> dict[str, Any]:
+    out = json.loads(json.dumps(doc))
+    node: Any = out
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    return out
+
+
+HOSTILE = [
+    (("author",), "x"), (("author", "is_bot"), "no"), (("author", "login"), 7),
+    (("author", "id"), {"a": 1}),
+    (("labels",), "bug"), (("labels",), [1]), (("labels",), None),
+    (("author_association",), 5), (("author_association",), ["MEMBER"]),
+    (("head", "is_fork"), "false"), (("head", "is_fork"), 0),
+    (("blocked_by",), {}), (("blocked_by",), ["draft"]), (("blocked_by",), [{"code": 5}]),
+    (("additions",), "3"), (("additions",), True), (("additions",), -1), (("additions",), 1.5),
+    (("deletions",), []), (("changed_files",), "1"),
+    (("reviews",), {}), (("reviews",), [1]),
+    (("ci",), []), (("ci", "state"), "great"), (("ci", "state"), None),
+    (("ci", "for_current_head"), "yes"), (("ci", "complete"), 1), (("ci", "checks"), {}),
+    (("review_requests", 0, "state"), "maybe"), (("review_requests", 0, "state"), 3),
+    (("review_requests", 0, "reviewer"), "me"), (("review_requests", 0, "reviewer", "kind"), "bot"),
+    (("review_requests", 0, "reviewer", "login"), None),
+    (("review_requests", 0, "reviewer", "id"), 1001),
+    (("review_requests", 0, "code_owner"), "true"),
+    (("review_requests", 0, "instance"), 12), (("review_requests", 0, "requested_at"), 5),
+    (("review_requests", 0, "reviewer", "id"), ["x"]),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("path", "value"), HOSTILE)
+def test_wrongly_typed_fields_that_poll_reads_fail_that_pr_only(
+    fake_tools: Toolbox, path: tuple[Any, ...], value: Any
+) -> None:
+    doc = gh_doc(7)
+    install(fake_tools, doc, faults=[raw("snapshot", deep(doc, path, value))])
+    got = discover.fetch_snapshot(CMD, cand_of(doc))
+    assert isinstance(got, discover.HostFailure) and got.code == "lower_contract_mismatch"
+
+
+def test_null_values_the_schema_allows_are_accepted(fake_tools: Toolbox) -> None:
+    doc = gh_doc(7)
+    for path, value in [
+        (("author", "is_bot"), None), (("author", "login"), None), (("author", "id"), None),
+        (("author_association",), None), (("head", "is_fork"), None), (("additions",), None),
+        (("deletions",), None), (("changed_files",), None),
+        (("review_requests", 0, "instance"), None), (("review_requests", 0, "code_owner"), None),
+        (("review_requests", 0, "requested_at"), None),
+        (("review_requests", 0, "reviewer", "id"), None),
+    ]:  # fmt: skip
+        doc = deep(doc, path, value)
+    install(fake_tools, gh_doc(7), faults=[raw("snapshot", doc)])
+    assert isinstance(discover.fetch_snapshot(CMD, cand_of(gh_doc(7))), discover.Snapshot)
 
 
 def raw(command: str, doc: Any, exit_code: int = 0, **when: Any) -> dict[str, Any]:
@@ -643,6 +898,25 @@ def test_a_merged_snapshot_is_never_current(fake_tools: Toolbox) -> None:
     assert not taken.current and not taken.head_moved
 
 
+def test_a_snapshot_older_than_the_listing_is_not_current(fake_tools: Toolbox) -> None:
+    lagging = gh_doc(7, updated_at="2026-10-02T10:00:00Z")
+    listed = dataclasses.replace(cand_of(lagging), updated_at="2026-10-02T10:00:05Z")
+    install(fake_tools, lagging)
+    (taken,) = run([sel_for(GH, [listed])]).hosts[0].taken
+    assert not taken.head_moved and not taken.current
+
+
+@pytest.mark.parametrize(
+    "listed_at", ["2026-10-02T10:00:00Z", "2026-10-02T12:00:00+02:00", "2026-10-02T09:59:59Z"]
+)
+def test_a_snapshot_as_new_as_the_listing_is_current(fake_tools: Toolbox, listed_at: str) -> None:
+    doc = gh_doc(7, updated_at="2026-10-02T10:00:00+00:00")
+    listed = dataclasses.replace(cand_of(doc), updated_at=listed_at)
+    install(fake_tools, doc)
+    (taken,) = run([sel_for(GH, [listed])]).hosts[0].taken
+    assert taken.current
+
+
 def test_one_bad_snapshot_fails_that_pr_and_the_rest_continue(fake_tools: Toolbox) -> None:
     docs = [gh_doc(n, updated_at=f"2026-10-02T10:{n:02d}:00Z") for n in (1, 2, 3)]
     install(fake_tools, *docs, faults=[raw("snapshot", {"pr": 5}, pr=docs[1]["pr"])])
@@ -757,16 +1031,45 @@ def test_two_timeouts_pause_the_host(fake_tools: Toolbox) -> None:
     assert len(host.unattempted) == 2 and {u.reason for u in host.unattempted} == {"host_paused"}
 
 
-def test_three_failures_in_a_row_pause_the_host_but_a_success_resets(fake_tools: Toolbox) -> None:
-    docs = [gh_doc(n, updated_at=f"2026-10-02T10:{n:02d}:00Z") for n in range(1, 9)]
+@pytest.mark.parametrize("code", ["not_found", "permission_denied", "invalid_pr"])
+def test_three_always_failing_newest_prs_do_not_stop_the_rest(
+    fake_tools: Toolbox, code: str
+) -> None:
+    docs = [gh_doc(n, updated_at=f"2026-10-02T10:{n:02d}:00Z") for n in range(1, 8)]
     order = [d["pr"] for d in reversed(docs)]  # the selection order, newest first
-    bad = {order[0], order[1], order[3], order[4], order[5]}
-    faults = [ff.fault(command="snapshot", pr=p, error=ff.error("upstream_error")) for p in bad]
+    faults = [ff.fault(command="snapshot", pr=p, error=ff.error(code)) for p in order[:3]]
     install(fake_tools, *docs, faults=faults)
     host = run([sel_for(GH, [cand_of(d) for d in docs])]).hosts[0]
-    # fail, fail, ok, fail, fail, fail -> paused; the last two are never tried
-    assert [f.pick.candidate.pr for f in host.failed] == [order[i] for i in (0, 1, 3, 4, 5)]
-    assert [u.pick.candidate.pr for u in host.unattempted] == [order[6], order[7]]
+    assert [f.pick.candidate.pr for f in host.failed] == order[:3]
+    assert [t.pick.candidate.pr for t in host.taken] == order[3:] and host.unattempted == ()
+
+
+def test_three_always_off_contract_newest_prs_do_not_stop_the_rest(fake_tools: Toolbox) -> None:
+    docs = [gh_doc(n, updated_at=f"2026-10-02T10:{n:02d}:00Z") for n in range(1, 6)]
+    order = [d["pr"] for d in reversed(docs)]
+    faults = [raw("snapshot", {"pr": 5}, pr=p) for p in order[:3]]
+    install(fake_tools, *docs, faults=faults)
+    host = run([sel_for(GH, [cand_of(d) for d in docs])]).hosts[0]
+    assert {f.code for f in host.failed} == {"lower_contract_mismatch"} and len(host.failed) == 3
+    assert len(host.taken) == 2 and host.unattempted == ()
+
+
+@pytest.mark.parametrize("code", ["auth_required", "upstream_error", "network_error"])
+def test_a_host_level_failure_pauses_that_host_for_the_cycle(
+    fake_tools: Toolbox, code: str
+) -> None:
+    gh = [gh_doc(n, updated_at=f"2026-10-02T10:{n:02d}:00Z") for n in (1, 2, 3, 4)]
+    gl = [ff.snapshot(f"gitlab.com/grp/proj#{n}") for n in (1, 2)]
+    fault = ff.fault(command="snapshot", host=GH, error=ff.error(code))
+    tool = install(fake_tools, *gh, *gl, faults=[fault])
+    ghr, glr = run([
+        sel_for(GH, [cand_of(d) for d in gh]),
+        sel_for(GL, [cand_of(d) for d in gl]),
+    ]).hosts  # fmt: skip
+    assert [f.code for f in ghr.failed] == [code]
+    assert len(ghr.unattempted) == 3 and {u.reason for u in ghr.unattempted} == {"host_paused"}
+    assert len(glr.taken) == 2
+    assert sum(1 for c in tool.calls if "github.com/acme/widgets" in c.argv[-1]) == 1
 
 
 def test_cancellation_stops_everything_and_is_not_a_failure(fake_tools: Toolbox) -> None:

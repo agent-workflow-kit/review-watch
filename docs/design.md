@@ -79,6 +79,7 @@ No third-party behavior is wrapped directly: git-host behavior is forgectl's, an
 | `store` | SQLite access, migrations, the state directory, revisions, events and the outbox |
 | `leases` | leases with a heartbeat, fencing tokens, the compare-and-set round commit (on `store`) |
 | `discover` | host listing, snapshots, scope, identity, skip rules, item matching |
+| `snapshots` | snapshot selection, the per-host budget, the deadline and the snapshot calls (on `discover`) |
 | `pathmatch` | the one path matcher and glob validator: `compile_veto`, `compile_allowlist`, `compile_repo_id`, `matches_any`, `all_match`, `check_path` |
 | `tiers` | deterministic risk tiers, fact binding and the hard rules |
 | `rounds` | the state machine, caps, the daily limit, retries, staleness |

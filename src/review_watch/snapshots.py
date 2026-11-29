@@ -12,8 +12,14 @@ that (``HostListing``).
 :func:`take` then makes the calls through the gateway: one candidate per host in turn (so a cut by
 the deadline, a rate limit or a failing host is shared fairly), the deadline checked before every
 call (the call in flight finishes), a host paused for the rest of the cycle after a rate limit,
-two timeouts or three failures in a row. A snapshot that fails fails that pull request only. What
-the call did not reach is returned as ``unattempted`` and counted as deferred.
+two timeouts or a host-level failure (``HOST_PAUSE_CODES``). A snapshot that fails fails that
+pull request only, whatever the count: a failed pull request still used its budget slot and is
+reported in ``failed``, and it sorts after the ones that never failed so it cannot hold the front
+of the queue. What the call did not reach is returned as ``unattempted`` and counted as
+deferred.
+
+Two clocks: ``now`` (and ``last_snapshot_at``, ``last_failed_at``) is wall-clock epoch seconds;
+the deadline is the monotonic clock of ``CycleHealth``.
 
 It reads and writes no state. The stored view (:class:`KnownPr`, :class:`KnownItem`) is built by
 the caller from the store (todo(#15)); skip rules read the returned snapshots (todo(#14)); the
@@ -27,8 +33,8 @@ import threading
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from typing import Final
+from datetime import datetime
+from typing import Any, Final
 
 from . import discover
 from .discover import Candidate, CycleHealth, HostListing, Snapshot
@@ -39,7 +45,11 @@ SKIP_REASONS: Final = frozenset(
      "hook_veto"}
 )  # fmt: skip
 PERMANENT_SKIPS: Final = frozenset({"bot_author", "bot_unknown", "own_pr"})
-FAILURES_TO_PAUSE: Final = 3  # consecutive failed snapshots that pause a host for the cycle
+# A failure code that says the host, not the one pull request, cannot be read: the host is paused
+# for the cycle. ``rate_limited`` and the second ``timeout`` pause it through ``CycleHealth``. Any
+# other code (not_found, permission_denied, invalid_pr, lower_contract_mismatch, lower_failed, ...)
+# fails that pull request only.
+HOST_PAUSE_CODES: Final = frozenset({"auth_required", "upstream_error", "network_error"})
 
 _RANK: Final = {"new": 0, "changed": 1, "recheck": 2}
 
@@ -74,6 +84,10 @@ class KnownPr:
     listed_head: str | None = None
     listed_draft: bool | None = None
     listed_updated_at: str | None = None
+    # When a snapshot of this pull request last failed (epoch seconds, ``now`` clock), else None.
+    # A candidate that failed sorts after those that did not, oldest failure first, within its
+    # class, so one pull request that always fails cannot starve the rest.
+    last_failed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -97,14 +111,46 @@ class Selection:
 # --- selection --------------------------------------------------------------------------------
 
 
-def _epoch(text: str) -> float:
+def _instant(text: object) -> datetime | None:
+    """A timestamp with an offset as an aware datetime, else None (unparseable, or no offset)."""
+    if not isinstance(text, str) or len(text) > 64:
+        return None
     try:
         parsed = datetime.fromisoformat(text.replace("t", "T").replace("z", "Z"))
     except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _epoch(text: str) -> float:
+    parsed = _instant(text)
+    if parsed is None:
         return 0.0
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.timestamp()
+    try:
+        return parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return 0.0
+
+
+def _same_instant(stored: str | None, listed: str) -> bool:
+    """Equal as instants (``Z`` and ``+00:00`` of one moment are equal); a NULL, unparseable or
+    offset-less stored value is different."""
+    a, b = _instant(stored), _instant(listed)
+    return a is not None and b is not None and a == b
+
+
+def _last(item: KnownItem) -> float:
+    """The item's last snapshot time; never, or not a finite number: ``-inf`` (unknown, due)."""
+    last = item.last_snapshot_at
+    return -math.inf if last is None or not math.isfinite(last) else last
+
+
+def _failure_key(known: KnownPr | None) -> tuple[int, float]:
+    """Never failed (0) before failed (1), oldest failure first; a non-finite time is the oldest."""
+    failed = None if known is None else known.last_failed_at
+    if failed is None:
+        return (0, 0.0)
+    return (1, failed if math.isfinite(failed) else -math.inf)
 
 
 def _recheck_due(item: KnownItem, cand: Candidate, now: float, interval: float) -> float | None:
@@ -114,15 +160,15 @@ def _recheck_due(item: KnownItem, cand: Candidate, now: float, interval: float) 
         return None
     if item.state == "skipped":
         if item.skip_reason == "draft":
-            if cand.draft:
-                return None
+            # Listed ready now: due whatever the age of the last snapshot.
+            return -math.inf if not cand.draft else None
         elif item.skip_reason not in {"already_reviewed", "hook_veto"}:
             return None  # author_external is never rechecked by age
     elif item.state not in {"open", "posted"}:
         return None
-    last = item.last_snapshot_at
-    if last is None:
-        return -math.inf
+    last = _last(item)
+    if last == -math.inf:
+        return last
     if last > now or now - last > interval:
         return last  # a last snapshot in the future (a clock that moved) is due, not forever new
     return None
@@ -131,7 +177,8 @@ def _recheck_due(item: KnownItem, cand: Candidate, now: float, interval: float) 
 def _classify(
     cand: Candidate, known: KnownPr | None, now: float, interval: float
 ) -> tuple[str, float]:
-    """``(class, recheck key)``: new, changed, recheck, not_due or permanent."""
+    """``(class, key)``: new, changed, recheck, not_due or permanent. The key is the oldest last
+    snapshot time of the live items (``-inf`` unknown) for changed and recheck."""
     if known is None or not known.items:
         return "new", 0.0
     live = [
@@ -142,10 +189,10 @@ def _classify(
     if (
         known.listed_head != cand.head_sha
         or known.listed_draft != cand.draft
-        or known.listed_updated_at != cand.updated_at
+        or not _same_instant(known.listed_updated_at, cand.updated_at)
         or any(i.state == "closed" or i.posted_since_snapshot or i.needs_snapshot for i in live)
     ):
-        return "changed", 0.0
+        return "changed", min(_last(i) for i in live)
     keys = [k for i in live if (k := _recheck_due(i, cand, now, interval)) is not None]
     if keys:
         return "recheck", min(keys)
@@ -179,22 +226,30 @@ def select(
     for c in candidates:
         if c.repo.split("/", 1)[0] != host:
             raise ValueError(f"candidate {c.pr} is not on host {host}")
-        folded = c.pr.translate(discover._LOWER)
+        folded = discover.ascii_lower(c.pr)
         if folded in seen_pr or c.pr_id in seen_id:
             raise ValueError(f"duplicate candidate {c.pr}")
         seen_pr.add(folded)
         seen_id.add(c.pr_id)
-    buckets: dict[str, list[tuple[tuple[float, float, str], Candidate]]] = {
+    buckets: dict[str, list[tuple[tuple[Any, ...], Candidate]]] = {
         k: [] for k in ("new", "changed", "recheck", "not_due", "permanent")
     }
     for c in candidates:
-        klass, last = _classify(c, known.get(c.pr_id), now, recheck_interval)
-        # Newest update first, then the pull request reference (code point order, no locale).
-        key = (
-            (last, -_epoch(c.updated_at), c.pr)
-            if klass == "recheck"
-            else (0.0, -_epoch(c.updated_at), c.pr)
-        )
+        pr_known = known.get(c.pr_id)
+        klass, last = _classify(c, pr_known, now, recheck_interval)
+        failed = _failure_key(pr_known)
+        # Never failed before failed (oldest failure first), then: new, newest update first;
+        # changed, oldest last snapshot first (a bumped updated_at must not hold the front);
+        # recheck, oldest last snapshot first then newest update. The pull request reference
+        # (code point order, no locale) ends every key.
+        if klass == "new":
+            key: tuple[Any, ...] = (*failed, -_epoch(c.updated_at), c.pr)
+        elif klass == "changed":
+            key = (*failed, last, c.pr)
+        elif klass == "recheck":
+            key = (*failed, last, -_epoch(c.updated_at), c.pr)
+        else:
+            key = (-_epoch(c.updated_at), c.pr)
         buckets[klass].append((key, c))
     ordered = {
         k: tuple(Pick(c, k) for _, c in sorted(v, key=lambda t: t[0])) for k, v in buckets.items()
@@ -247,9 +302,21 @@ class Taken:
         return self.snapshot.head_sha != self.pick.candidate.head_sha
 
     @property
+    def renamed(self) -> bool:
+        """The snapshot names the pull request differently than the listing did (the repo was
+        renamed or moved on the host; the ``pr_id`` and number are the same)."""
+        return self.snapshot.pr != self.pick.candidate.pr
+
+    @property
     def current(self) -> bool:
-        """An open pull request at the listed head. A snapshot at another head, or of a closed
-        or merged one, is never treated as the listing's current state."""
+        """An open pull request at the listed head, at least as new as the listing. A snapshot at
+        another head, of a closed or merged one, or older than the listing's ``updated_at`` (a
+        lagging replica) is never treated as the listing's current state. Read the snapshot's
+        ``doc`` as the pull request's current state only when this is true."""
+        listed = _instant(self.pick.candidate.updated_at)
+        seen = _instant(self.snapshot.updated_at)
+        if listed is None or seen is None or seen < listed:
+            return False
         return self.snapshot.state == "open" and not self.head_moved
 
 
@@ -322,7 +389,6 @@ class _Host:
     taken: list[Taken] = field(default_factory=list)
     failed: list[Failed] = field(default_factory=list)
     unattempted: list[Unattempted] = field(default_factory=list)
-    streak: int = 0
     paused: bool = False
 
     def flush(self, reason: str) -> None:
@@ -366,16 +432,13 @@ def take(
             got = discover.fetch_snapshot(cmd, pick.candidate, health=health, cancel=cancel)
             if isinstance(got, Snapshot):
                 st.taken.append(Taken(pick, got))
-                st.streak = 0
-
                 continue
             if got.cancelled:
                 st.unattempted.append(Unattempted(pick, "cancelled"))
                 stop = "cancelled"
                 break
             st.failed.append(Failed(pick, got.code, got.message, got.retry_after))
-            st.streak += 1
-            if st.streak >= FAILURES_TO_PAUSE:
+            if got.code in HOST_PAUSE_CODES:
                 st.paused = True
     if stop is not None:
         for st in hosts.values():
