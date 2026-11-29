@@ -23,6 +23,19 @@ SCHEMA = json.loads((ROOT / "schemas" / "config.json").read_text(encoding="utf-8
 MINIMAL = "hosts: [git.example.com]\n"
 
 
+@pytest.fixture(autouse=True)
+def _no_review_watch_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A developer's REVIEW_WATCH_* variables must never change a result."""
+    for name in list(os.environ):
+        if name.startswith("REVIEW_WATCH_"):
+            monkeypatch.delenv(name)
+
+
+def base_env() -> dict[str, str]:
+    """The minimal environment the loader needs to find the default config directory."""
+    return {k: os.environ[k] for k in ("HOME", "XDG_CONFIG_HOME") if k in os.environ}
+
+
 @pytest.fixture
 def confdir(isolated_home: Path) -> Path:
     """The private default config dir (XDG_CONFIG_HOME/review-watch), mode 0700."""
@@ -197,7 +210,8 @@ def test_dropin_alone_can_supply_hosts(confdir: Path) -> None:
 def test_missing_explicit_config_is_an_error(tmp_path: Path) -> None:
     with pytest.raises(ConfigError) as exc:
         load_config(tmp_path / "nope.yaml")
-    assert exc.value.key == "--config"
+    assert exc.value.key == "" and exc.value.path == str(tmp_path / "nope.yaml")
+    assert "key" not in exc.value.details()
 
 
 def test_explicit_config_reads_no_dropins(tmp_path: Path) -> None:
@@ -268,7 +282,7 @@ def test_precedence_flags_repo_env_global_defaults(main_file: Path, confdir: Pat
     rid = "git.example.com/t/s"
     main_file.write_text(body(f"max_rounds: 4\nrepos:\n  {rid}:\n    max_rounds: 2\n"))
     dropin(confdir, "10.yaml", "max_rounds: 5\nmax_attempts: 6\n")
-    env = {**os.environ, "REVIEW_WATCH_MAX_ROUNDS": "8", "REVIEW_WATCH_MAX_CONCURRENT": "9"}
+    env = {**base_env(), "REVIEW_WATCH_MAX_ROUNDS": "8", "REVIEW_WATCH_MAX_CONCURRENT": "9"}
     c = load_config(env=env)
     assert c.settings.max_rounds == 8  # env beats drop-in beats file
     assert c.settings.max_attempts == 6  # drop-in beats default
@@ -535,6 +549,13 @@ BAD_VALUES = [
     ("gate.timeout", "gate: {timeout: 11m}\n"),
     ("gate.timeout", "gate: {timeout: 60}\n"),
     ("gate.timeout", "gate: {timeout: 1h}\n"),
+    ("gate.timeout", "gate: {timeout: 1000ms}\n"),
+    ("gate.timeout", "gate: {timeout: 060s}\n"),
+    ("gate.timeout", "gate: {timeout: 01m}\n"),
+    ("gate.timeout", "gate: {timeout: 0m}\n"),
+    ("poll.deadline", "poll: {deadline: 300000ms}\n"),
+    ("poll.deadline", "poll: {deadline: 0300s}\n"),
+    ("poll.deadline", "poll: {deadline: 05m}\n"),
     ("gate.timeout", "gate: {timeout: -5s}\n"),
     ("gate.timeout", "gate: {timeout: 99999999999999999999s}\n"),
     ("limits.rounds_per_day", "limits: {rounds_per_day: 0}\n"),
@@ -612,7 +633,7 @@ def test_invalid_values_name_the_key(tmp_path: Path, key: str, text: str) -> Non
         "gate: {timeout: 1s}\n",
         "gate: {timeout: 600s}\n",
         "gate: {timeout: 10m}\n",
-        "gate: {timeout: 1000ms}\n",
+        "gate: {timeout: 1m}\n",
         "limits: {rounds_per_day: null, timezone: UTC}\n",
         "limits: {timezone: America/New_York}\n",
         "poll: {deadline: 5m}\n",
@@ -640,7 +661,8 @@ def test_error_message_has_source_file_and_value(main_file: Path, confdir: Path)
     with pytest.raises(ConfigError) as exc:
         load_config()
     text = str(exc.value)
-    assert "max_rounds" in text and "50-bad.yaml" in text and "0" in text
+    assert "max_rounds" in text and "50-bad.yaml" in text
+    assert "got" not in text  # the key and the problem, never the value
 
 
 def test_multiple_problems_are_all_listed(tmp_path: Path) -> None:
@@ -887,7 +909,7 @@ def test_per_repo_compares_against_the_global_value_after_dropins(
 
 def test_env_cannot_loosen_what_a_repo_tightens(main_file: Path) -> None:
     main_file.write_text(body(f"repos:\n  {RID}:\n    max_rounds: 1\n"))
-    env = {**os.environ, "REVIEW_WATCH_MAX_ROUNDS": "50"}
+    env = {**base_env(), "REVIEW_WATCH_MAX_ROUNDS": "50"}
     assert load_config(env=env).for_repo(RID).max_rounds == 1
 
 
@@ -925,7 +947,7 @@ def test_unknown_repo_key_names_the_key(tmp_path: Path) -> None:
 
 
 def env_with(**extra: str) -> dict[str, str]:
-    return {**os.environ, **extra}
+    return {**base_env(), **extra}
 
 
 def test_env_sets_scalar_keys_with_types(main_file: Path) -> None:
@@ -1062,13 +1084,12 @@ def test_other_variables_are_ignored(main_file: Path, var: str) -> None:
     assert load_config(env=env_with(**{var: "99"})).settings.max_rounds == 3
 
 
-def test_env_never_reads_the_real_environment_when_passed(main_file: Path) -> None:
-    env = {k: v for k, v in os.environ.items() if k != "REVIEW_WATCH_MAX_ROUNDS"}
-    os.environ["REVIEW_WATCH_MAX_ROUNDS"] = "11"
-    try:
-        assert load_config(env=env).settings.max_rounds == 3
-    finally:
-        del os.environ["REVIEW_WATCH_MAX_ROUNDS"]
+def test_env_never_reads_the_real_environment_when_passed(
+    main_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REVIEW_WATCH_MAX_ROUNDS", "11")
+    assert load_config(env=base_env()).settings.max_rounds == 3
+    assert load_config().settings.max_rounds == 11
 
 
 # --- digest ----------------------------------------------------------------------------
@@ -1090,3 +1111,278 @@ def test_loaded_settings_are_immutable(tmp_path: Path) -> None:
 
 def test_file_modes_in_this_test_module_are_private(main_file: Path) -> None:
     assert stat.S_IMODE(main_file.stat().st_mode) == 0o600
+
+
+# --- review round 1 --------------------------------------------------------------------
+
+SECRET = "SENTINEL-s3cr3t-value"
+
+
+def _write_default(confdir: Path, text: str) -> None:
+    put(confdir / "config.yaml", text)
+
+
+def test_host_and_repo_id_caps(tmp_path: Path) -> None:
+    for host in ("a" * 254, "h.example.com:0", "h.example.com:65536", "h.example.com:99999"):
+        assert fails(tmp_path, f"hosts: ['{host}']\n").key == "hosts[0]"
+    load_text(tmp_path, f"hosts: ['{'a' * 253}', 'h.example.com:65535', 'h.example.com:1']\n")
+    long_id = "git.example.com/" + "a" * 520
+    e = fails(tmp_path, body(f"repos:\n  {long_id}: {{max_rounds: 2}}\n"))
+    assert e.key.startswith("repos[") and "512" in e.message
+    bad_port = "git.example.com:0/t/s"
+    assert fails(tmp_path, body(f"repos:\n  {bad_port}: {{max_rounds: 2}}\n")).key.startswith(
+        "repos["
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x: 2023-02-30\n",
+        "x: " + "9" * 5000 + "\n",
+        "x: !!int abc\n",
+    ],
+    ids=["invalid-date", "huge-int", "bad-int-tag"],
+)
+def test_yaml_construction_errors_are_config_errors(tmp_path: Path, text: str) -> None:
+    e = fails(tmp_path, MINIMAL + text)
+    assert e.path is not None and e.path.endswith("config.yaml")
+    assert "invalid YAML" in str(e)
+
+
+@pytest.mark.parametrize("exc", [ValueError("x"), OverflowError("x"), TypeError("x")])
+def test_yaml_load_exceptions_are_config_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise exc
+
+    monkeypatch.setattr(cfg.yaml, "load", boom)
+    e = fails(tmp_path, MINIMAL)
+    assert e.path is not None and "invalid YAML" in e.message
+
+
+def test_unreadable_dropin_directory_is_a_config_error(main_file: Path, confdir: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can list any directory")
+    dropin(confdir, "a.yaml", "max_rounds: 4\n")
+    d = confdir / "config.d"
+    d.chmod(0)
+    try:
+        with pytest.raises(ConfigError) as exc:
+            load_config()
+    finally:
+        d.chmod(0o700)
+    assert exc.value.path == str(d) and "cannot list" in exc.value.message
+
+
+def test_missing_passwd_entry_is_a_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def nobody(_uid: int) -> Any:
+        raise KeyError("uid")
+
+    monkeypatch.setattr(cfg.pwd, "getpwuid", nobody)
+    with pytest.raises(ConfigError) as exc:
+        cfg.default_config_dir({})
+    assert exc.value.key == "HOME"
+
+
+def test_errors_never_quote_values(tmp_path: Path) -> None:
+    secret_cases = [
+        f"max_rounds: {SECRET}\n",
+        f"jobs: {{queue: '{SECRET} bad'}}\n",
+        f'cron: {{env_file: "/x/{SECRET}\'"}}\n',
+        f"hooks: {{post-draft: [{{cmd: x, timeout: {SECRET}}}]}}\n",
+        f"hooks: {{post-draft: [{{cmd: x, timeout: '{SECRET}'}}]}}\n",
+        f"gate: {{timeout: '{SECRET}'}}\n",
+        f"tiers: {{lines: [{SECRET}, 2]}}\n",
+        f"forgectl_cmd: [{SECRET}, '']\n",
+        f"limits: {{timezone: '{SECRET}'}}\n",
+        f"start: {{external_authors: {SECRET}}}\n",
+    ]
+    for text in secret_cases:
+        e = fails(tmp_path, body(text))
+        assert SECRET not in str(e), text
+        assert SECRET not in json.dumps(e.details()), text
+
+
+def test_hook_cmd_value_is_not_in_errors(tmp_path: Path) -> None:
+    e = fails(tmp_path, body(f"hooks: {{post-draft: [{{cmd: 'run {SECRET}', timeout: 0}}]}}\n"))
+    assert e.key == "hooks.post-draft[0].timeout" and SECRET not in str(e)
+
+
+def test_env_values_are_not_in_errors(main_file: Path) -> None:
+    for var in (
+        "REVIEW_WATCH_MAX_ROUNDS",
+        "REVIEW_WATCH_JOBS__QUEUE",
+        "REVIEW_WATCH_POLL__DEADLINE",
+    ):
+        with pytest.raises(ConfigError) as exc:
+            load_config(env={**base_env(), var: SECRET + " bad"})
+        assert SECRET not in str(exc.value) and var in str(exc.value)
+
+
+def test_yaml_syntax_error_has_position_but_no_source(tmp_path: Path) -> None:
+    e = fails(tmp_path, MINIMAL + f"x: [{SECRET}\ny: 1\n")
+    text = str(e)
+    assert SECRET not in text and "line" in text and "column" in text
+    e = fails(tmp_path, MINIMAL + f'x: "{SECRET} \\q"\n')
+    assert SECRET not in str(e) and "line" in str(e)
+    e = fails(tmp_path, MINIMAL + f"{SECRET}: [\n")
+    assert SECRET not in str(e)
+
+
+def test_flags_on_global_only_keys_are_refused_at_load(main_file: Path) -> None:
+    for key, value in (
+        ("tiers.trusted_authors", ["alice"]),
+        ("auto_approve.trusted_author_ids", ["git.example.com:1"]),
+    ):
+        with pytest.raises(ConfigError) as exc:
+            load_config(flags={key: value})
+        assert exc.value.key == key and "global only" in exc.value.message
+    with pytest.raises(ConfigError) as exc2:
+        load_config(flags={"tiers": {"lines": [1, 2]}})
+    assert exc2.value.key == "tiers"
+
+
+def test_flags_cannot_leave_auto_approve_on_without_auto_post(main_file: Path) -> None:
+    main_file.write_text(
+        body(
+            f"repos:\n  {RID}:\n    auto_post: {{enabled: true}}\n"
+            "    auto_approve: {enabled: true}\n"
+        )
+    )
+    assert load_config().for_repo(RID).auto_approve.enabled
+    with pytest.raises(ConfigError) as exc:
+        load_config(flags={"auto_post.enabled": False})
+    assert exc.value.key == "auto_post.enabled" and "flag auto_post.enabled" in str(exc.value)
+
+
+def test_flag_lists_set_the_base_and_repo_additions_still_add(main_file: Path) -> None:
+    main_file.write_text(
+        body(
+            "off_limits: [a/**]\n"
+            f"repos:\n  {RID}:\n    off_limits: [r/**]\n    tiers: {{sensitive_globs: [rs/**]}}\n"
+        )
+    )
+    c = load_config(flags={"off_limits": ["f/**"], "tiers.sensitive_globs": ["fs/**"]})
+    r = c.for_repo(RID)
+    assert r.off_limits == ["f/**", "r/**"]
+    assert r.tiers.sensitive_globs == ["fs/**", "rs/**"]
+    other = c.for_repo("git.example.com/o/o")
+    assert other.off_limits == ["f/**"] and other.tiers.sensitive_globs == ["fs/**"]
+
+
+def test_env_cannot_replace_a_non_mapping_parent(main_file: Path) -> None:
+    main_file.write_text(body("jobs: 5\n"))
+    with pytest.raises(ConfigError) as exc:
+        load_config(env=env_with(REVIEW_WATCH_JOBS__QUEUE="q"))
+    assert exc.value.key == "jobs" and "REVIEW_WATCH_JOBS__QUEUE" in str(exc.value)
+    main_file.write_text(body("poll: [1]\n"))
+    with pytest.raises(ConfigError) as exc2:
+        load_config(env=env_with(REVIEW_WATCH_POLL__DEADLINE="30m"))
+    assert exc2.value.key == "poll"
+
+
+def test_flag_cannot_replace_a_non_mapping_parent(main_file: Path) -> None:
+    main_file.write_text(body("tiers: 7\n"))
+    with pytest.raises(ConfigError) as exc:
+        load_config(flags={"tiers.lines": [1, 2]})
+    assert exc.value.key == "tiers" and "flag tiers.lines" in str(exc.value)
+
+
+def test_file_problems_use_path_not_key(main_file: Path) -> None:
+    main_file.chmod(0o666)
+    with pytest.raises(ConfigError) as exc:
+        load_config()
+    d = exc.value.details()
+    assert d["path"] == str(main_file) and "key" not in d
+    assert d["problems"][0]["path"] == str(main_file) and "key" not in d["problems"][0]
+
+
+def test_config_key_problems_keep_key_and_have_no_path(tmp_path: Path) -> None:
+    d = fails(tmp_path, body("max_rounds: 0\n")).details()
+    assert d["key"] == "max_rounds" and "path" not in d
+
+
+def test_directory_world_writable_target_is_refused(confdir: Path, tmp_path: Path) -> None:
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    target = put(wide / "cfg.yaml", MINIMAL)
+    (confdir / "config.yaml").symlink_to(target)
+    assert load_config().settings.hosts == ["git.example.com"]
+    wide.chmod(0o777)
+    try:
+        with pytest.raises(ConfigError, match="directory that holds the file"):
+            load_config()
+        wide.chmod(0o1777)  # sticky: allowed
+        assert load_config().settings.hosts == ["git.example.com"]
+    finally:
+        wide.chmod(0o700)
+
+
+def test_hook_errors_blame_the_file_that_holds_the_entry(main_file: Path, confdir: Path) -> None:
+    bad = "hooks: {post-draft: [{cmd: x, timeout: 0}]}\n"
+    good = "hooks: {post-draft: [{cmd: y, timeout: 5}]}\n"
+    main_file.write_text(MINIMAL + bad)
+    dropin(confdir, "50-good.yaml", good)
+    with pytest.raises(ConfigError) as exc:
+        load_config()
+    assert exc.value.problems[0].source == str(main_file)
+    main_file.write_text(MINIMAL + good)
+    p = dropin(confdir, "50-good.yaml", bad)
+    with pytest.raises(ConfigError) as exc2:
+        load_config()
+    assert exc2.value.problems[0].source == str(p)
+    assert exc2.value.key == "hooks.post-draft[1].timeout"
+
+
+def test_auto_approve_error_blames_the_explicit_auto_post_source(
+    main_file: Path, confdir: Path
+) -> None:
+    main_file.write_text(MINIMAL + "auto_post: {enabled: false}\n")
+    dropin(confdir, "50-x.yaml", "auto_approve: {enabled: true}\n")
+    with pytest.raises(ConfigError) as exc:
+        load_config()
+    assert exc.value.key == "auto_approve.enabled"
+    assert exc.value.problems[0].source == str(main_file)
+    main_file.write_text(MINIMAL)
+    with pytest.raises(ConfigError) as exc2:
+        load_config()
+    assert exc2.value.problems[0].source is not None
+    assert exc2.value.problems[0].source.endswith("50-x.yaml")
+
+
+def test_sha256_tells_repo_null_skill_from_inherit(tmp_path: Path) -> None:
+    inherit = load_text(tmp_path, body(f"repos:\n  {RID}: {{max_rounds: 2}}\n"))
+    null = load_text(
+        tmp_path, body(f"repos:\n  {RID}:\n    max_rounds: 2\n    review: {{skill: null}}\n")
+    )
+    assert inherit.sha256 != null.sha256
+    assert inherit.for_repo(RID).review_skill == null.for_repo(RID).review_skill
+
+
+def test_paths_in_messages_are_escaped(main_file: Path, confdir: Path) -> None:
+    dropin(confdir, "a\nb.yaml", "max_rounds: 0\n")
+    with pytest.raises(ConfigError) as exc:
+        load_config()
+    text = str(exc.value)
+    assert "\n" not in text and "a\\nb.yaml" in text
+    (confdir / "config.d" / "a\nb.yaml").chmod(0o666)
+    with pytest.raises(ConfigError) as exc2:
+        load_config()
+    assert "\n" not in str(exc2.value) and "a\\nb.yaml" in str(exc2.value)
+
+
+def test_loaded_config_does_not_alias_caller_flags(main_file: Path) -> None:
+    flags: dict[str, Any] = {"tiers.lines": [1, 2]}
+    c = load_config(flags=flags)
+    flags["tiers.lines"].append(99)
+    flags["x"] = 1
+    assert c.flags == {"tiers.lines": [1, 2]}
+    assert c.for_repo(None).tiers.lines == [1, 2]
+
+
+def test_empty_config_path_is_refused_with_a_sensible_message() -> None:
+    with pytest.raises(ConfigError) as exc:
+        load_config("")
+    assert exc.value.key == "--config" and "empty" in exc.value.message

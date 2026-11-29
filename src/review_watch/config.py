@@ -33,6 +33,8 @@ from pydantic import (
     field_validator,
 )
 
+from review_watch.sanitize import GRAMMARS
+
 TOOL = "review-watch"
 ENV_PREFIX = "REVIEW_WATCH_"
 MAX_FILE_BYTES = 1024 * 1024
@@ -84,13 +86,20 @@ DEFAULT_OFF_LIMITS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class Problem:
+    """One problem: a config ``key`` or, for a file or directory, a ``path`` (never both).
+
+    Messages never quote a config or environment value; paths are shown escaped (``ascii``).
+    """
+
     key: str
     message: str
     source: str | None = None
+    path: str | None = None
 
     def __str__(self) -> str:
-        where = f" (in {self.source})" if self.source else ""
-        return f"{self.key}: {self.message}{where}"
+        label = self.key if self.key else ascii(self.path)
+        where = f" (in {ascii(self.source)})" if self.source else ""
+        return f"{label}: {self.message}{where}"
 
 
 class ConfigError(Exception):
@@ -101,8 +110,15 @@ class ConfigError(Exception):
         super().__init__("; ".join(str(p) for p in problems))
 
     @classmethod
-    def one(cls, key: str, message: str, source: str | None = None) -> ConfigError:
-        return cls([Problem(key, message, source)])
+    def one(
+        cls, key: str, message: str, source: str | None = None, path: str | None = None
+    ) -> ConfigError:
+        return cls([Problem(key, message, source, path)])
+
+    @classmethod
+    def file(cls, path: Path | str, message: str) -> ConfigError:
+        """A problem with a file or directory: ``details.path``, no ``details.key``."""
+        return cls([Problem("", message, None, str(path))])
 
     @property
     def key(self) -> str:
@@ -112,22 +128,40 @@ class ConfigError(Exception):
     def message(self) -> str:
         return self.problems[0].message
 
+    @property
+    def path(self) -> str | None:
+        return self.problems[0].path
+
     def details(self) -> dict[str, Any]:
-        return {
-            "key": self.key,
-            "problems": [
-                {"key": p.key, "message": p.message, "source": p.source} for p in self.problems
-            ],
-        }
+        out: dict[str, Any] = {}
+        if self.key:
+            out["key"] = self.key
+        if self.path is not None:
+            out["path"] = self.path
+        out["problems"] = [self._problem(p) for p in self.problems]
+        return out
+
+    @staticmethod
+    def _problem(p: Problem) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        if p.key:
+            d["key"] = p.key
+        if p.path is not None:
+            d["path"] = p.path
+        d["message"] = p.message
+        d["source"] = p.source
+        return d
 
 
 # --- value grammars --------------------------------------------------------------------
-# TODO(#4): the host, repo id, login, policy name and account id grammars below are local
-# stand-ins copied from schemas/defs.json; replace them with the identifier grammars of #4.
-
-_HOST_RE = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
-_HOST = re.compile(_HOST_RE)
-_REPO_ID = re.compile(_HOST_RE + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
+# The host grammar is sanitize.GRAMMARS["host"] (equal to schemas/defs.json); the repo id grammar
+# is that host grammar plus the path part of defs.json repo_id.
+# todo(#4): sanitize.GRAMMARS has no repo id, login, policy name, host account id, queue, skill or
+# env name grammar; these local copies match schemas/defs.json and move there when it grows them.
+_HOST = GRAMMARS["host"]
+_REPO_ID = re.compile(_HOST.pattern + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
+MAX_HOST_CHARS = 253
+MAX_REPO_ID_CHARS = 512
 _LOGIN = re.compile(r"[A-Za-z0-9._@-]{1,256}")
 _POLICY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ACCOUNT_ID = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:[A-Za-z0-9][A-Za-z0-9:/_=.+-]{0,127}")
@@ -137,14 +171,16 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _ACTOR_NAME = re.compile(r"[A-Za-z0-9._@-]{1,64}")
 _CRON = re.compile(r"[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}")
 _TZ = re.compile(r"[A-Za-z0-9._/+-]{1,64}")
+# todo(#6): defs.json duration allows any number of digits; the loader caps them at 9.
 _DURATION = re.compile(r"([0-9]{1,9})(ms|s|m|h|d)")
+# schemas/config.json gate.timeout and poll.deadline patterns, verbatim.
+_GATE_TIMEOUT = re.compile(r"(?:[1-9]|[1-9][0-9]|[1-5][0-9]{2}|600)s|(?:[1-9]|10)m")
+_POLL_DEADLINE = re.compile(
+    r"(?:[5-9]|[1-9][0-9]|1[01][0-9]|120)m|[12]h|"
+    r"(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s"
+)
 _GLOB_CHARS = re.compile(r"[A-Za-z0-9._*?/:@+-]+")
 _UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
-
-
-def _short(value: object) -> str:
-    text = repr(value)
-    return text if len(text) <= 60 else text[:57] + "..."
 
 
 def _matcher(regex: re.Pattern[str], what: str) -> Callable[[str], str]:
@@ -211,13 +247,10 @@ def _duration(value: str) -> str:
     return value
 
 
-def _bounded_duration(low: float, high: float, whole_seconds: bool) -> Callable[[str], str]:
+def _duration_form(regex: re.Pattern[str], what: str) -> Callable[[str], str]:
     def check(value: str) -> str:
-        seconds = parse_duration(value)
-        if not low <= seconds <= high:
-            raise ValueError(f"must be between {low:g}s and {high:g}s")
-        if whole_seconds and seconds != int(seconds):
-            raise ValueError("must be a whole number of seconds")
+        if not regex.fullmatch(value):
+            raise ValueError(f"must be {what}")
         return value
 
     return check
@@ -263,10 +296,33 @@ def _timezone(value: str) -> str:
     return value
 
 
-Host = Annotated[str, AfterValidator(_matcher(_HOST, "a lowercase host name, optional :port"))]
-RepoId = Annotated[
-    str, AfterValidator(_matcher(_REPO_ID, "a repo id: host/<full project path>, host lowercase"))
-]
+def _host_limits(host: str) -> None:
+    """Name at most 253 characters, port 1 to 65535 (the grammar allows 1 to 5 digits)."""
+    name, _, port = host.partition(":")
+    if len(name) > MAX_HOST_CHARS:
+        raise ValueError(f"the host name must be at most {MAX_HOST_CHARS} characters")
+    if port and not 1 <= int(port) <= 65535:
+        raise ValueError("the port must be 1 to 65535")
+
+
+def _host(value: str) -> str:
+    _matcher(_HOST, "a lowercase host name, optional :port")(value)
+    _host_limits(value)
+    return value
+
+
+def _repo_id(value: str) -> str:
+    if len(value) > MAX_REPO_ID_CHARS:
+        raise ValueError(f"must be at most {MAX_REPO_ID_CHARS} characters")
+    _matcher(_REPO_ID, "a repo id: host/<full project path>, host lowercase")(value)
+    _host_limits(value.split("/", 1)[0])
+    return value
+
+
+# todo(#6): the schema must cap hosts at 253 name characters with a port of 1 to 65535, and repo
+# ids at 512 characters (the loader enforces both; defs.json host and repo_id have no caps).
+Host = Annotated[str, AfterValidator(_host)]
+RepoId = Annotated[str, AfterValidator(_repo_id)]
 Glob = Annotated[str, AfterValidator(validate_glob)]
 Globs = Annotated[list[Glob], AfterValidator(_unique)]
 Login = Annotated[str, AfterValidator(_matcher(_LOGIN, "an account login"))]
@@ -303,6 +359,8 @@ def _refuse(message: str) -> Callable[[Any], Any]:
 
 
 class Me(_Model):
+    # todo(#6): the schema must allow name: null (the loader fills the OS username) and cap the
+    # name at 64 characters of A-Za-z0-9._@- (the loader's actor grammar; the schema says 128).
     name: (
         Annotated[str, AfterValidator(_matcher(_ACTOR_NAME, "1 to 64 of A-Za-z0-9._@-"))] | None
     ) = None
@@ -360,7 +418,10 @@ class AutoApprove(_Model):
 
 
 class Gate(_Model):
-    timeout: Annotated[str, AfterValidator(_bounded_duration(1, 600, True))] = "60s"
+    timeout: Annotated[
+        str,
+        AfterValidator(_duration_form(_GATE_TIMEOUT, "Ns (1 to 600) or Nm (1 to 10), no 0 lead")),
+    ] = "60s"
 
 
 class Limits(_Model):
@@ -372,7 +433,12 @@ class Poll(_Model):
     max_snapshots: Annotated[int, Field(ge=1, le=1000)] = 30
     failure_alert_after: Annotated[int, Field(ge=1, le=1000)] = 3
     recheck_interval: Duration = "1h"
-    deadline: Annotated[str, AfterValidator(_bounded_duration(300, 7200, False))] = "20m"
+    deadline: Annotated[
+        str,
+        AfterValidator(
+            _duration_form(_POLL_DEADLINE, "5m to 120m, 1h or 2h, or 300s to 7200s (no leading 0)")
+        ),
+    ] = "20m"
 
 
 class Retention(_Model):
@@ -391,6 +457,8 @@ class Cron(_Model):
     ) = None
 
 
+# todo(#6): the schema's hook timeout takes any duration; the loader requires more than 0 and at
+# most 600 seconds (a zero must be the string "0" and is refused), and integer 1 to 600.
 def _hook_timeout(value: Any) -> Any:
     if isinstance(value, bool):
         raise ValueError("must be an integer of seconds (1 to 600) or a duration")
@@ -439,6 +507,8 @@ class Hooks(_Model):
 
 # Per-repo overrides. A key that exists only globally is declared as a placeholder that always
 # refuses, so the error names the key instead of saying "unknown key".
+# todo(#6): a null per-repo value means "inherit" in the loader (review.skill null overrides);
+# the schema must allow null for every per-repo key except review.skill's special meaning.
 
 
 class RepoTiers(_Model):
@@ -619,14 +689,53 @@ def _effective(s: Settings, repo_id: str | None) -> dict[str, Any]:
     return d
 
 
-def _set_path(target: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
-    for part in path[:-1]:
-        nxt = target.get(part)
+def _set_path(
+    target: dict[str, Any], path: tuple[str, ...], value: Any, source: str | None = None
+) -> None:
+    """Set a dotted path, creating missing parents; never replace an existing non-mapping."""
+    for i, part in enumerate(path[:-1]):
+        if part not in target:
+            target[part] = {}
+        nxt = target[part]
         if not isinstance(nxt, dict):
-            nxt = {}
-            target[part] = nxt
+            parent = ".".join(path[: i + 1])
+            raise ConfigError.one(
+                parent,
+                f"is not a mapping, so {'.'.join(path)} cannot be set inside it",
+                source,
+            )
         target = nxt
     target[path[-1]] = value
+
+
+# Flags on these lists set the global base (already merged into the settings); the repo's own
+# additions still add on top, so for_repo must not overlay them again.
+_FLAG_BASE_LISTS = {("off_limits",), ("tiers", "sensitive_globs")}
+
+
+def _flag_target(d: Mapping[str, Any], path: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Where a flag lands in a per-repo view; None when the view has no such key."""
+    if path == ("review", "skill"):
+        return ("review_skill",)
+    if path[0] not in d:
+        return None
+    head = d[path[0]]
+    if not isinstance(head, dict):
+        return path if len(path) == 1 else None
+    if len(path) == 2 and path[1] in head:
+        return path
+    return None
+
+
+def _repo_view(settings: Settings, flags: Mapping[str, Any], repo_id: str | None) -> dict[str, Any]:
+    d = _effective(settings, repo_id)
+    for key, value in flags.items():
+        path = tuple(key.split("."))
+        if path in _FLAG_BASE_LISTS:
+            continue
+        if (target := _flag_target(d, path)) is not None:
+            _set_path(d, target, copy.deepcopy(value))
+    return d
 
 
 @dataclass(frozen=True)
@@ -638,14 +747,7 @@ class LoadedConfig:
 
     def for_repo(self, repo_id: str | None) -> RepoSettings:
         """Settings for ``repo_id`` (exact canonical id; unknown ids get the global values)."""
-        d = _effective(self.settings, repo_id)
-        for key, value in self.flags.items():
-            path = tuple(key.split("."))
-            if path == ("review", "skill"):
-                path = ("review_skill",)
-            if path[0] in d and (len(path) == 1 or isinstance(d[path[0]], dict)):
-                _set_path(d, path, copy.deepcopy(value))
-        return RepoSettings.model_validate(d)
+        return RepoSettings.model_validate(_repo_view(self.settings, self.flags, repo_id))
 
 
 # --- environment layer -----------------------------------------------------------------
@@ -739,9 +841,9 @@ def _os_username() -> str:
 
 def _check_owner_and_mode(st: os.stat_result, what: str, path: Path) -> None:
     if st.st_uid != _euid():
-        raise ConfigError.one(str(path), f"{what} is not owned by the current user")
+        raise ConfigError.file(path, f"{what} is not owned by the current user")
     if st.st_mode & stat.S_IWOTH:
-        raise ConfigError.one(str(path), f"{what} is writable by other users; refusing to read it")
+        raise ConfigError.file(path, f"{what} is writable by other users; refusing to read it")
 
 
 def _check_dir(path: Path) -> bool:
@@ -751,9 +853,9 @@ def _check_dir(path: Path) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        raise ConfigError.one(str(path), f"cannot read the directory: {exc.strerror}") from None
+        raise ConfigError.file(path, f"cannot read the directory: {exc.strerror}") from None
     if not stat.S_ISDIR(st.st_mode):
-        raise ConfigError.one(str(path), "is not a directory")
+        raise ConfigError.file(path, "is not a directory")
     _check_owner_and_mode(st, "the directory", path)
     return True
 
@@ -765,20 +867,29 @@ def _read_file(path: Path) -> str:
         pre = os.stat(real)
     except (OSError, RuntimeError) as exc:
         reason = getattr(exc, "strerror", None) or str(exc)
-        raise ConfigError.one(str(path), f"cannot read the file: {reason}") from None
+        raise ConfigError.file(path, f"cannot read the file: {reason}") from None
     if not stat.S_ISREG(pre.st_mode):
-        raise ConfigError.one(str(path), "is not a regular file")
+        raise ConfigError.file(path, "is not a regular file")
+    try:
+        parent = os.stat(real.parent)
+    except OSError as exc:
+        raise ConfigError.file(path, f"cannot read the file's directory: {exc.strerror}") from None
+    if parent.st_mode & stat.S_IWOTH and not parent.st_mode & stat.S_ISVTX:
+        raise ConfigError.file(
+            path,
+            "the directory that holds the file is writable by other users; refusing to read it",
+        )
     try:
         fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as exc:
-        raise ConfigError.one(str(path), f"cannot read the file: {exc.strerror}") from None
+        raise ConfigError.file(path, f"cannot read the file: {exc.strerror}") from None
     try:
         st = os.fstat(fd)
         if (st.st_dev, st.st_ino) != (pre.st_dev, pre.st_ino) or not stat.S_ISREG(st.st_mode):
-            raise ConfigError.one(str(path), "changed while it was being opened")
+            raise ConfigError.file(path, "changed while it was being opened")
         _check_owner_and_mode(st, "the file", path)
         if st.st_size > MAX_FILE_BYTES:
-            raise ConfigError.one(str(path), f"is larger than {MAX_FILE_BYTES} bytes")
+            raise ConfigError.file(path, f"is larger than {MAX_FILE_BYTES} bytes")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -787,14 +898,14 @@ def _read_file(path: Path) -> str:
                 break
             total += len(chunk)
             if total > MAX_FILE_BYTES:
-                raise ConfigError.one(str(path), f"is larger than {MAX_FILE_BYTES} bytes")
+                raise ConfigError.file(path, f"is larger than {MAX_FILE_BYTES} bytes")
             chunks.append(chunk)
     finally:
         os.close(fd)
     try:
         return b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError:
-        raise ConfigError.one(str(path), "is not valid UTF-8") from None
+        raise ConfigError.file(path, "is not valid UTF-8") from None
 
 
 class _YamlRefusal(yaml.YAMLError):
@@ -827,19 +938,33 @@ class _Loader(yaml.SafeLoader):
         return super().construct_mapping(node, deep)
 
 
+def _yaml_problem(exc: yaml.YAMLError) -> str:
+    """The problem text and position of a YAML error, never the source snippet."""
+    if isinstance(exc, yaml.MarkedYAMLError):
+        parts = [exc.context, exc.problem or "invalid syntax"]
+        text = " ".join(" ".join(str(x) for x in parts if x).split())
+        mark = exc.problem_mark
+        if mark is not None:
+            text += f" (line {mark.line + 1}, column {mark.column + 1})"
+        return text
+    return " ".join(str(exc).split())
+
+
 def _parse_file(path: Path) -> dict[str, Any]:
     text = _read_file(path)
     try:
         doc = yaml.load(text, Loader=_Loader)  # noqa: S506 - restricted SafeLoader subclass
     except RecursionError:
-        raise ConfigError.one(str(path), "is nested too deeply") from None
+        raise ConfigError.file(path, "is nested too deeply") from None
     except yaml.YAMLError as exc:
-        detail = " ".join(str(exc).split())
-        raise ConfigError.one(str(path), f"invalid YAML: {detail}") from None
+        raise ConfigError.file(path, f"invalid YAML: {_yaml_problem(exc)}") from None
+    except (ValueError, OverflowError, TypeError):
+        # An invalid date, an oversized integer, a bad !!int: the text is not echoed.
+        raise ConfigError.file(path, "invalid YAML: a value cannot be constructed") from None
     if doc is None:
         return {}
     if not isinstance(doc, dict):
-        raise ConfigError.one(str(path), "the top level must be a mapping")
+        raise ConfigError.file(path, "the top level must be a mapping")
     return doc
 
 
@@ -851,7 +976,12 @@ def default_config_dir(env: Mapping[str, str]) -> Path:
     else:
         home = env.get("HOME")
         if not home or not os.path.isabs(home):
-            home = pwd.getpwuid(_euid()).pw_dir
+            try:
+                home = pwd.getpwuid(_euid()).pw_dir
+            except KeyError:
+                raise ConfigError.one(
+                    "HOME", "is unset and the current user has no home directory entry"
+                ) from None
         base = Path(home) / ".config"
     return base / TOOL
 
@@ -859,17 +989,19 @@ def default_config_dir(env: Mapping[str, str]) -> Path:
 def _dropins(directory: Path) -> list[Path]:
     if not _check_dir(directory):
         return []
-    names = sorted(
-        n for n in os.listdir(directory) if n.endswith(".yaml") and not n.startswith(".")
-    )
+    try:
+        listing = os.listdir(directory)
+    except OSError as exc:
+        raise ConfigError.file(directory, f"cannot list the directory: {exc.strerror}") from None
+    names = sorted(n for n in listing if n.endswith(".yaml") and not n.startswith("."))
     if len(names) > MAX_DROPINS:
-        raise ConfigError.one(str(directory), f"too many drop-ins (more than {MAX_DROPINS})")
+        raise ConfigError.file(directory, f"too many drop-ins (more than {MAX_DROPINS})")
     return [directory / n for n in names]
 
 
 # --- merge and validation --------------------------------------------------------------
 
-Provenance = dict[tuple[str, ...], str]
+Provenance = dict[tuple[Any, ...], str]
 
 
 def _merge(
@@ -885,6 +1017,11 @@ def _merge(
         if isinstance(value, dict) and isinstance(current, dict):
             _merge(current, value, source, prov, here)
         elif path == ("hooks",) and isinstance(value, list) and isinstance(current, list):
+            # Hooks append: remember which file holds each entry so an error blames that file.
+            for i in range(len(current)):
+                prov.setdefault((*here, i), _source(prov, (*here, i)) or source)
+            for j in range(len(value)):
+                prov[(*here, len(current) + j)] = source
             base[key] = current + copy.deepcopy(value)
             prov[here] = source
         else:
@@ -919,20 +1056,31 @@ def _describe(err: Mapping[str, Any]) -> str:
     if kind == "extra_forbidden":
         return "unknown key"
     if kind == "value_error":
-        msg = str(err["ctx"]["error"])
-    else:
-        msg = str(err["msg"])
-    return f"{msg} (got {_short(err.get('input'))})"
+        return str(err["ctx"]["error"])
+    return str(err["msg"])
 
 
-def _cross_check(s: Settings) -> list[tuple[tuple[Any, ...], str]]:
-    """Cross-field and per-repo rules of docs/interface.md, Config validation."""
-    out: list[tuple[tuple[Any, ...], str]] = []
+def _cross_check(s: Settings) -> list[tuple[tuple[Any, ...], str, tuple[Any, ...]]]:
+    """Cross-field and per-repo rules of docs/interface.md, Config validation.
+
+    Each result is (key location, message, location whose source is blamed).
+    """
+    out: list[tuple[tuple[Any, ...], str, tuple[Any, ...]]] = []
+
+    def add(loc: tuple[Any, ...], msg: str, blame: tuple[Any, ...] | None = None) -> None:
+        out.append((loc, msg, loc if blame is None else blame))
+
     for name, pair in (("lines", s.tiers.lines), ("files", s.tiers.files)):
         if pair[0] > pair[1]:
-            out.append((("tiers", name), f"[0] may not exceed [1] (got {pair})"))
+            add(("tiers", name), "[0] may not exceed [1]")
     if s.auto_approve.enabled and not s.auto_post.enabled:
-        out.append((("auto_approve", "enabled"), "needs auto_post.enabled"))
+        # The cause is usually the explicit auto_post.enabled: blame the file that sets it.
+        explicit = "enabled" in s.auto_post.model_fields_set
+        add(
+            ("auto_approve", "enabled"),
+            "needs auto_post.enabled",
+            ("auto_post", "enabled") if explicit else None,
+        )
     for rid, r in s.repos.items():
         base = ("repos", rid)
         if (t := r.tiers) is not None:
@@ -941,41 +1089,30 @@ def _cross_check(s: Settings) -> list[tuple[tuple[Any, ...], str]]:
                 if pair is None:
                     continue
                 if pair[0] > pair[1]:
-                    out.append(((*base, "tiers", name), f"[0] may not exceed [1] (got {pair})"))
+                    add((*base, "tiers", name), "[0] may not exceed [1]")
                     continue
                 limit = getattr(s.tiers, name)
                 for i in (0, 1):
                     if pair[i] > limit[i]:
-                        out.append(
-                            (
-                                (*base, "tiers", name, i),
-                                f"{pair[i]} is looser than the global {limit[i]}; "
-                                "a per-repo value may only be lower or equal",
-                            )
+                        add(
+                            (*base, "tiers", name, i),
+                            f"is looser than the global value {limit[i]}; "
+                            "a per-repo value may only be lower or equal",
                         )
         for name in ("max_post_tier", "max_approve_tier"):
             v = getattr(r, name)
             if v is not None and v > getattr(s, name):
-                out.append(
-                    (
-                        (*base, name),
-                        f"{v} is looser than the global {getattr(s, name)}; "
-                        "a per-repo value may only be lower or equal",
-                    )
+                add(
+                    (*base, name),
+                    f"is looser than the global value {getattr(s, name)}; "
+                    "a per-repo value may only be lower or equal",
                 )
         eff = _effective(s, rid)
         if eff["auto_approve"]["enabled"] and not eff["auto_post"]["enabled"]:
             if r.auto_approve is not None and r.auto_approve.enabled:
-                out.append(
-                    ((*base, "auto_approve", "enabled"), "needs auto_post.enabled for this repo")
-                )
+                add((*base, "auto_approve", "enabled"), "needs auto_post.enabled for this repo")
             elif r.auto_post is not None and r.auto_post.enabled is not None:
-                out.append(
-                    (
-                        (*base, "auto_post", "enabled"),
-                        "auto_approve.enabled needs auto_post.enabled",
-                    )
-                )
+                add((*base, "auto_post", "enabled"), "auto_approve.enabled needs auto_post.enabled")
     return out
 
 
@@ -988,12 +1125,14 @@ def _validate(raw: dict[str, Any], prov: Provenance, hint: str) -> Settings:
             loc = tuple(err["loc"])
             msg = _describe(err)
             if err["type"] == "missing" and loc == ("hosts",):
-                msg += f" (list the hosts to poll in {hint})"
+                msg += f" (list the hosts to poll in {ascii(hint)})"
             problems.append(Problem(_key(loc), msg, _source(prov, loc)))
         raise ConfigError(problems) from None
     found = _cross_check(settings)
     if found:
-        raise ConfigError([Problem(_key(loc), msg, _source(prov, loc)) for loc, msg in found])
+        raise ConfigError(
+            [Problem(_key(loc), msg, _source(prov, blame)) for loc, msg, blame in found]
+        )
     if settings.me.name is None:
         name = _os_username()
         if not _ACTOR_NAME.fullmatch(name):
@@ -1004,6 +1143,58 @@ def _validate(raw: dict[str, Any], prov: Provenance, hint: str) -> Settings:
             )
         settings = settings.model_copy(update={"me": Me(name=name)})
     return settings
+
+
+def _check_flags(settings: Settings, flags: Mapping[str, Any]) -> None:
+    """Refuse flags a per-repo view cannot take, and flags that break a repo's effective state."""
+    base = _effective(settings, None)
+    for key in flags:
+        path = tuple(key.split("."))
+        if path in _FLAG_BASE_LISTS or path == ("review", "skill"):
+            continue
+        if path[0] in base and _flag_target(base, path) is None:
+            what = (
+                "a whole section cannot be set by a flag; set its keys one by one"
+                if len(path) == 1
+                else "is global only and cannot be set by a flag"
+            )
+            raise ConfigError.one(key, what, f"flag {key}")
+    for rid in [None, *settings.repos]:
+        view = _repo_view(settings, flags, rid)
+        if view["auto_approve"]["enabled"] and not view["auto_post"]["enabled"]:
+            # The flags changed the repo's effective state; blame the flag that did it.
+            blame = next(
+                (k for k in ("auto_post.enabled", "auto_approve.enabled") if k in flags),
+                "auto_approve.enabled",
+            )
+            where = "" if rid is None else " for repo " + ascii(rid)
+            raise ConfigError.one(
+                blame,
+                f"leaves auto_approve.enabled on without auto_post.enabled{where}",
+                f"flag {blame}",
+            )
+        try:
+            RepoSettings.model_validate(view)
+        except ValidationError:
+            raise ConfigError.one(
+                "(flags)", "the flags leave a repo with invalid effective settings"
+            ) from None
+
+
+def _digest(settings: Settings) -> str:
+    """SHA-256 of the merged global settings (me.name filled in) and which repo fields are set."""
+    canonical = json.dumps(
+        {
+            "settings": settings.model_dump(mode="json"),
+            "repos_set": {
+                rid: r.model_dump(mode="json", exclude_unset=True)
+                for rid, r in settings.repos.items()
+            },
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def load_config(
@@ -1021,9 +1212,11 @@ def load_config(
     environ: Mapping[str, str] = os.environ if env is None else env
     files: list[Path] = []
     if path is not None:
+        if str(path) == "":
+            raise ConfigError.one("--config", "must not be empty")
         explicit = Path(path)
         if not os.path.lexists(explicit):
-            raise ConfigError.one("--config", f"{explicit} does not exist")
+            raise ConfigError.file(explicit, "the --config file does not exist")
         files = [explicit]
         hint = str(explicit)
     else:
@@ -1039,14 +1232,13 @@ def load_config(
     for f in files:
         _merge(raw, _parse_file(f), str(f), prov)
     for parts, value, source in _env_layer(environ):
-        _set_path(raw, parts, value)
+        _set_path(raw, parts, value, source)
         prov[parts] = source
-    flag_map = dict(flags or {})
+    flag_map = copy.deepcopy(dict(flags or {}))
     for key, value in flag_map.items():
         parts = tuple(key.split("."))
-        _set_path(raw, parts, copy.deepcopy(value))
+        _set_path(raw, parts, copy.deepcopy(value), f"flag {key}")
         prov[parts] = f"flag {key}"
     settings = _validate(raw, prov, hint)
-    canonical = json.dumps(settings.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return LoadedConfig(settings, tuple(files), digest, flag_map)
+    _check_flags(settings, flag_map)
+    return LoadedConfig(settings, tuple(files), _digest(settings), flag_map)
