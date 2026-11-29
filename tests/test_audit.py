@@ -180,7 +180,7 @@ def test_invalid_attempt_is_refused_and_nothing_written(
         ({"status": "ok", "reason": ["x"]}, {"status": "ok", "reason": None}),
         ({"status": "ok", "reason": {"a": 1}}, {"status": "ok", "reason": None}),
         ({"status": "ok", "reason": 7}, {"status": "ok", "reason": None}),
-        ({"status": "ok", "reason": "log_io"}, {"status": "ok", "reason": None}),
+        ({"status": "ok", "reason": "log_io"}, {"status": "ok", "reason": "log_io"}),
         ({"status": "ok", "lower_code": "Not-Valid"}, {"status": "ok", "lower_code": None}),
         ({"status": "ok", "lower_reason": "x" * 70}, {"status": "ok", "lower_reason": None}),
         ({"status": "ok", "plan_sha256": "nope"}, {"status": "ok", "plan_sha256": None}),
@@ -206,12 +206,12 @@ def test_finish_is_total_each_bad_field_is_coerced_on_its_own(
     assert errors(records(root)[1], "audit") == []
 
 
-def test_store_reason_is_kept_and_log_reason_is_coerced_in_an_outcome(
+def test_listed_reason_is_kept_and_unlisted_reason_is_coerced_in_an_outcome(
     root: Path, audit: au.AuditWriter
 ) -> None:
     kept = begin(audit).finish({"status": "failed", "reason": "store_busy"})
     assert kept["result"]["reason"] == "store_busy"
-    coerced = begin(audit).finish({"status": "failed", "reason": "log_busy"})
+    coerced = begin(audit).finish({"status": "failed", "reason": "made_up"})
     assert coerced["result"]["reason"] is None
     outcomes = [r for r in records(root) if r["phase"] == "outcome"]
     assert [r["result"]["reason"] for r in outcomes] == ["store_busy", None]
