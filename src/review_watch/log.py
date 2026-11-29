@@ -377,6 +377,7 @@ EVENT_SPECS: Final[Mapping[str, Mapping[str, Spec]]] = {
         "item": ITEM_SPEC,
         "pr": PR_SPEC,
         "reason": enum_spec("round_limit", "hook_veto", "author_rule"),
+        "decision_ids": DECISION_IDS_SPEC,
     },
     "gate_call": {
         "round": ROUND_SPEC,

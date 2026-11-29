@@ -109,6 +109,7 @@ __all__ = [
     "Rename",
     "SnapshotOutcome",
     "TRANSITIONS",
+    "VETO_KEY_PREFIX",
     "choose_item",
     "invariant_violations",
     "my_requests",
@@ -309,6 +310,7 @@ _ITEM_RESKIP: Final = (
     " AND rev = ?"
 )
 _ITEM_FLAG_POSTED: Final = "UPDATE items SET posted_since_snapshot = 1 WHERE id = ?"
+_ITEM_DECISIONS: Final = "UPDATE items SET hook_decision_ids = ? WHERE id = ?"
 _ITEM_ADOPT: Final = (
     "UPDATE items SET instance = ?, rev = rev + 1, updated_at = max(updated_at, ?)"
     " WHERE id = ? AND instance IS NULL AND rev = ?"
@@ -397,7 +399,11 @@ _META_PUT: Final = (
     " ON CONFLICT (key) DO UPDATE SET value = excluded.value,"
     " updated_at = max(meta.updated_at, excluded.updated_at)"
 )
+_META_DEL: Final = "DELETE FROM meta WHERE key = ?"
 _FINGERPRINT_KEY: Final = "trust_fingerprint"
+# The ``pre-round`` veto memory of one item (kept by :mod:`rounds`, forgotten here when the item
+# reaches a terminal state, in the moving transaction).
+VETO_KEY_PREFIX: Final = "veto:"
 _V_SKIPPED_ROUND: Final = (
     "SELECT i.id FROM items i WHERE i.state = 'skipped'"
     " AND EXISTS (SELECT 1 FROM rounds r WHERE r.item_id = i.id)"
@@ -822,6 +828,8 @@ class Items:
         )
         if done.rowcount != 1:
             raise ItemCasLost(f"item {row.id} changed concurrently", details={"item": row.id})
+        if to in ("closed", "rejected"):
+            self.conn.execute(_META_DEL, (VETO_KEY_PREFIX + row.id,))
         if to == "posted":
             self.conn.execute(_ITEM_FLAG_POSTED, (row.id,))
         if (row.state, to, cause) == ("posted", "open", "re_request"):
@@ -851,6 +859,14 @@ class Items:
             )
             out.append(ClosedRound(round_id, state, job_id, run_id))
         return tuple(out)
+
+    def record_hook_decisions(self, item_id: str, decision_ids: Sequence[str]) -> None:
+        """Store the ``pre-round`` hook's decision ids on the item (a veto; ids are validated)."""
+        ids = list(decision_ids)
+        if len(ids) > 32 or not all(is_valid_id("decision_id", d) for d in ids):
+            raise StoreInputError("decision ids must be a short list of valid ids")
+        self.get(item_id)
+        self.conn.execute(_ITEM_DECISIONS, (json.dumps(ids) if ids else None, item_id))
 
     def mark_posted(self, item_id: str, *, expect_state: str, expect_rev: int) -> Change:
         """``open -> posted`` once the latest round is ``posted`` (flags a snapshot); a
