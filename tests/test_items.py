@@ -41,6 +41,7 @@ from tests.items_fixtures import (
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKER = Path(__file__).parent / "items_worker.py"
+RACE_WORKER = Path(__file__).parent / "items_race_worker.py"
 ME = identity()
 GLME = identity(GL, "11")
 EPOCH0 = 1_800_000_000.0
@@ -96,6 +97,19 @@ def add_round(db: Store, item_id: str, n: int = 1, state: str = "queued", **cols
         (rid, item_id, n, state, T0, T0, cols.get("posted_at")),
     )
     return rid
+
+
+def go(book: it.Items, item_id: str, to: str, cause: str, **kw: Any) -> it.Change:
+    """``transition`` with the compare-and-set read just now (the keywords are required)."""
+    row = book.get(item_id)
+    kw.setdefault("expect_state", row.state)
+    kw.setdefault("expect_rev", row.rev)
+    return book.transition(item_id, to, cause, **kw)
+
+
+def post(book: it.Items, item_id: str) -> it.Change:
+    row = book.get(item_id)
+    return book.mark_posted(item_id, expect_state=row.state, expect_rev=row.rev)
 
 
 def apply(book: it.Items, t: Any = None, who: Any = ME, cfg: Any = None, **kw: Any):
@@ -317,11 +331,11 @@ def test_every_state_pair_is_allowed_or_refused(
         before = book.get(item)
         if frm == to or cause not in allowed:
             with pytest.raises(it.IllegalTransition):
-                book.transition(item, to, cause, **extra(to, cause, db, item))
+                go(book, item, to, cause, **extra(to, cause, db, item))
             assert book.get(item) == before  # nothing changed
             continue
         prepare_preconditions(db, item, frm, to, cause)
-        change = book.transition(item, to, cause, **extra(to, cause, db, item))
+        change = go(book, item, to, cause, **extra(to, cause, db, item))
         got = book.get(item)
         assert (change.from_state, change.to_state, change.cause) == (frm, to, cause)
         assert got.state == to and got.rev == before.rev + 1
@@ -343,11 +357,11 @@ def test_terminal_closed_is_immutable_except_reopen(book: it.Items, db: Store) -
     item = make_item(book, db, "closed")
     for to in ("skipped", "posted", "rejected", "closed"):
         with pytest.raises(it.IllegalTransition):
-            book.transition(item, to, "reopened", reason="draft")
+            go(book, item, to, "reopened", reason="draft")
     for cause in ("rerun", "skip_cleared", "re_request", "pr_closed"):
         with pytest.raises(it.IllegalTransition):
-            book.transition(item, "open", cause)
-    book.transition(item, "open", "reopened")
+            go(book, item, "open", cause)
+    go(book, item, "open", "reopened")
     assert book.get(item).state == "open"
 
 
@@ -358,18 +372,18 @@ def test_permanent_skip_cannot_be_cleared_rejected_or_rerun(
     item = make_item(book, db, "skipped", reason=reason)
     for to, cause in (("open", "skip_cleared"), ("open", "rerun"), ("rejected", "reject")):
         with pytest.raises(it.IllegalTransition):
-            book.transition(item, to, cause)
-    book.transition(item, "closed", "pr_closed")  # closing is always allowed
+            go(book, item, to, cause)
+    go(book, item, "closed", "pr_closed")  # closing is always allowed
 
 
 def test_unknown_skip_reason_is_refused(book: it.Items, db: Store) -> None:
     item = make_item(book, db, "open")
     with pytest.raises(it.IllegalTransition):
-        book.transition(item, "skipped", "skip_rule", reason="nonsense")
+        go(book, item, "skipped", "skip_rule", reason="nonsense")
     with pytest.raises(it.IllegalTransition):
-        book.transition(item, "skipped", "skip_rule")  # reason required
+        go(book, item, "skipped", "skip_rule")  # reason required
     with pytest.raises(it.IllegalTransition):
-        book.transition(item, "open", "skip_cleared", reason="draft")  # reason only for skipped
+        go(book, item, "open", "skip_cleared", reason="draft")  # reason only for skipped
 
 
 def test_skip_requires_no_round_and_reject_requires_no_active_round(
@@ -378,34 +392,34 @@ def test_skip_requires_no_round_and_reject_requires_no_active_round(
     item = make_item(book, db, "open")
     add_round(db, item, 1, "failed")
     with pytest.raises(it.IllegalTransition):
-        book.transition(item, "skipped", "skip_rule", reason="draft")
+        go(book, item, "skipped", "skip_rule", reason="draft")
     other = make_item(book, db, "open")
     add_round(db, other, 1, "drafted")
     with pytest.raises(it.ActiveRound):
-        book.transition(other, "rejected", "reject")
+        go(book, other, "rejected", "reject")
     assert book.get(other).state == "open"
 
 
 def test_posted_needs_a_posted_latest_round_and_no_active_round(book: it.Items, db: Store) -> None:
     item = make_item(book, db, "open")
     with pytest.raises(it.IllegalTransition):
-        book.transition(item, "posted", "round_posted")  # no round at all
+        go(book, item, "posted", "round_posted")  # no round at all
     add_round(db, item, 1, "posted")
-    book.transition(item, "posted", "round_posted")
+    go(book, item, "posted", "round_posted")
     assert book.get(item).posted_since_snapshot is True
     other = make_item(book, db, "open")
     add_round(db, other, 1, "posted")
     add_round(db, other, 2, "drafted")
     with pytest.raises(it.IllegalTransition):
-        book.transition(other, "posted", "round_posted")
+        go(book, other, "posted", "round_posted")
 
 
 def test_posted_to_open_needs_the_new_round_first(book: it.Items, db: Store) -> None:
     item = make_item(book, db, "posted")
     with pytest.raises(it.IllegalTransition):
-        book.transition(item, "open", "re_request")
+        go(book, item, "open", "re_request")
     add_round(db, item, 2, "queued")
-    book.transition(item, "open", "re_request")
+    go(book, item, "open", "re_request")
 
 
 def test_closing_closes_non_terminal_rounds_and_keeps_terminal_ones(
@@ -414,7 +428,7 @@ def test_closing_closes_non_terminal_rounds_and_keeps_terminal_ones(
     item = make_item(book, db, "open")
     add_round(db, item, 1, "failed")
     rid = add_round(db, item, 2, "posting")
-    change = book.transition(item, "closed", "pr_merged")
+    change = go(book, item, "closed", "pr_merged")
     assert [(c.round_id, c.from_state) for c in change.closed_rounds] == [(rid, "posting")]
     r1, r2 = (
         tuple(r)
@@ -430,9 +444,9 @@ def test_expected_state_and_rev_are_compare_and_set(book: it.Items, db: Store) -
     item = make_item(book, db, "open")
     row = book.get(item)
     with pytest.raises(it.ItemCasLost):
-        book.transition(item, "closed", "pr_closed", expect_state="posted")
+        book.transition(item, "closed", "pr_closed", expect_state="posted", expect_rev=row.rev)
     with pytest.raises(it.ItemCasLost):
-        book.transition(item, "closed", "pr_closed", expect_rev=row.rev + 5)
+        book.transition(item, "closed", "pr_closed", expect_state="open", expect_rev=row.rev + 5)
     book.transition(item, "closed", "pr_closed", expect_state="open", expect_rev=row.rev)
     with pytest.raises(it.ItemCasLost):  # the loser of a race re-reads and loses
         book.transition(item, "rejected", "reject", expect_state="open", expect_rev=row.rev)
@@ -440,9 +454,9 @@ def test_expected_state_and_rev_are_compare_and_set(book: it.Items, db: Store) -
 
 def test_transition_of_a_missing_item_is_not_found(book: it.Items) -> None:
     with pytest.raises(st.RefNotFound):
-        book.transition("rw-zzzzzzzz", "closed", "pr_closed")
+        go(book, "rw-zzzzzzzz", "closed", "pr_closed", expect_state="open", expect_rev=0)
     with pytest.raises(st.StoreInputError):
-        book.transition("nonsense", "closed", "pr_closed")
+        go(book, "nonsense", "closed", "pr_closed", expect_state="open", expect_rev=0)
 
 
 def test_unknown_state_in_the_store_fails_closed(book: it.Items, db: Store) -> None:
@@ -451,7 +465,7 @@ def test_unknown_state_in_the_store_fails_closed(book: it.Items, db: Store) -> N
     with pytest.raises(it.ItemStateUnknown):
         book.get(item)
     with pytest.raises(it.ItemStateUnknown):
-        book.transition(item, "closed", "pr_closed")
+        go(book, item, "closed", "pr_closed")
     pr_id = db.conn.execute("SELECT pr_id FROM items").fetchone()[0]
     with pytest.raises(it.ItemStateUnknown):
         book.known_prs(ME, [pr_id])
@@ -463,7 +477,7 @@ def test_transition_writes_item_state_event_and_bumps_time_monotonically(
     book: it.Items, db: Store, clock: Clock
 ) -> None:
     item = make_item(book, db, "open")
-    book.transition(item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
+    go(book, item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
     ev = db.list_events(item)[-1]
     assert ev.kind == "item_state"
     assert ev.data["from"] == "open" and ev.data["to"] == "skipped"
@@ -471,7 +485,7 @@ def test_transition_writes_item_state_event_and_bumps_time_monotonically(
     assert book.get(item).vetoed_head == SHA
     stamp = book.get(item).updated_at
     clock.tick(-3600)  # the clock stepped back
-    book.transition(item, "open", "skip_cleared")
+    go(book, item, "open", "rerun")
     got = book.get(item)
     assert got.updated_at >= stamp and got.vetoed_head is None
 
@@ -580,19 +594,11 @@ def test_item_with_a_round_is_never_skipped(book: it.Items, db: Store) -> None:
 def test_hook_veto_survives_open_until_a_new_head(book: it.Items, db: Store) -> None:
     apply(book)
     item = only(book).id
-    book.transition(item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
+    go(book, item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
     apply(book, taken(doc(), candidate(updated_at=T1), updated=T1))
     assert only(book).skip_reason == "hook_veto"  # open never clears a veto
     apply(book, taken(doc(), candidate(head_sha=SHA2, updated_at=T2), head=SHA2, updated=T2))
     assert only(book).state == "open"  # a push re-asks
-
-
-def test_hook_veto_replaced_by_a_decided_skip(book: it.Items) -> None:
-    apply(book)
-    item = only(book).id
-    book.transition(item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
-    apply(book, taken(doc(draft=True), candidate(draft=True, updated_at=T1), draft=True))
-    assert only(book).skip_reason == "draft"
 
 
 def test_permanent_skip_is_never_changed_by_a_later_decision(book: it.Items) -> None:
@@ -607,7 +613,7 @@ def test_rejected_and_posted_items_ignore_open_and_skip_decisions(
 ) -> None:
     apply(book)
     item = only(book).id
-    book.transition(item, "rejected", "reject")
+    go(book, item, "rejected", "reject")
     apply(book, taken(doc(draft=True), candidate(draft=True, updated_at=T1), draft=True))
     assert only(book).state == "rejected"
 
@@ -643,16 +649,26 @@ def test_snapshot_clears_bookkeeping_flags_and_records_time(
 
 
 def test_renamed_repo_updates_items_and_logs_item_renamed(book: it.Items, db: Store) -> None:
+    from review_watch.discover import Scope
+
     apply(book)
     item = only(book).id
     new_repo = f"{GH}/acme/gadgets"
     t = taken(doc(), candidate(), pr=f"{new_repo}#7", repo=new_repo)
-    out = apply(book, t)
+    out = apply(book, t, scope=Scope.from_globs(["github.com/acme/*"], []))
     row = book.get(item)
     assert (row.repo, row.pr) == (new_repo, f"{new_repo}#7")
     assert [r.previous_repo for r in out.renames] == [f"{GH}/acme/widgets"]
     ev = [e for e in db.list_events(item) if e.kind == "item_renamed"]
     assert ev[0].data["repo"] == new_repo and ev[0].data["previous_repo"] == f"{GH}/acme/widgets"
+
+
+def test_renamed_snapshot_without_a_scope_is_refused(book: it.Items) -> None:
+    apply(book)
+    new_repo = f"{GH}/acme/gadgets"
+    with pytest.raises(st.StoreInputError):
+        apply(book, taken(doc(), candidate(), pr=f"{new_repo}#7", repo=new_repo))
+    assert only(book).repo == f"{GH}/acme/widgets"
 
 
 def test_renamed_out_of_scope_is_filtered(book: it.Items) -> None:
@@ -872,7 +888,7 @@ def test_unlisted_checks_follow_the_documented_intervals(
         apply(book, taken(doc(), candidate(n=n)))
     ids = {r.pr_id: r.id for r in rows(book)}
     add_round(db, ids["PR_2"], 1, "drafted")  # a round in flight: read by step 8, not here
-    book.transition(ids["PR_3"], "rejected", "reject")
+    go(book, ids["PR_3"], "rejected", "reject")
     clock.tick(25 * 3600)
     due = {pr for pr, _ in book.unlisted_checks(ME, listed={"PR_4"}, recheck_interval=3600)}
     assert due == {"PR_1", "PR_3"}  # never checked: both due
@@ -947,7 +963,7 @@ def test_selection_classes_follow_the_stored_flags(book: it.Items, db: Store, cl
     db.conn.execute("UPDATE items SET posted_since_snapshot = 0")
     clock.tick(3601)
     assert klass() == "recheck"
-    book.transition(item, "closed", "pr_closed")
+    go(book, item, "closed", "pr_closed")
     assert klass() == "changed"
 
 
@@ -973,7 +989,7 @@ def test_mark_posted_sets_the_flag_the_snapshot_clears(book: it.Items, db: Store
     apply(book)
     item = only(book).id
     add_round(db, item, 1, "posted", posted_at="2026-10-02T09:00:00.000000Z")
-    book.mark_posted(item)
+    post(book, item)
     assert book.known_prs(ME, ["PR_7"])["PR_7"].items[0].posted_since_snapshot
     assert only(book).state == "posted"
     apply(book)
@@ -1078,9 +1094,9 @@ def run_random(seed: int, db: Store, book: it.Items, clock: Clock, steps: int = 
                     state = rnd.choice(choices)
                     add_round(db, row.id, nxt, state, posted_at=clock.ts())
                     if state == "posted":
-                        book.mark_posted(row.id)
+                        post(book, row.id)
                     elif row.state == "posted":
-                        book.transition(row.id, "open", "re_request")
+                        go(book, row.id, "open", "re_request")
         else:
             row = rnd.choice(book.all_rows() or [None])
             if row is not None:
@@ -1094,9 +1110,7 @@ def run_random(seed: int, db: Store, book: it.Items, clock: Clock, steps: int = 
                     ]
                 )
                 try:
-                    book.transition(
-                        row.id, to, cause, reason="hook_veto" if to == "skipped" else None
-                    )
+                    go(book, row.id, to, cause, reason="hook_veto" if to == "skipped" else None)
                 except (it.IllegalTransition, it.ActiveRound):
                     pass
         assert invariants(db) == [], (seed, invariants(db))
@@ -1177,23 +1191,68 @@ def test_concurrent_pollers_create_one_item_per_key(tmp_path: Path) -> None:
 # --- module hygiene ---------------------------------------------------------------------------
 
 
+def _constant_definitions(tree: ast.Module) -> dict[str, ast.expr]:
+    """Module-level ``NAME = <expr>`` (and ``NAME: T = <expr>``) definitions."""
+    out: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        else:
+            continue
+        if isinstance(target, ast.Name):
+            out[target.id] = value
+    return out
+
+
+def _is_constant_sql(node: ast.expr, defs: dict[str, ast.expr], seen: frozenset[str]) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _is_constant_sql(node.left, defs, seen) and _is_constant_sql(node.right, defs, seen)
+    if isinstance(node, ast.Name):
+        return (
+            node.id.isupper()
+            and node.id in defs
+            and node.id not in seen
+            and _is_constant_sql(defs[node.id], defs, seen | {node.id})
+        )
+    return False
+
+
 def test_every_sql_statement_in_items_is_a_constant() -> None:
     source = (Path(it.__file__)).read_text()
     tree = ast.parse(source)
+    defs = _constant_definitions(tree)
+    names = {"execute", "executemany", "executescript"}
+    called: set[int] = set()
     seen = 0
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"execute", "executemany", "executescript"}
+            and node.func.attr in names
         ):
+            called.add(id(node.func))
             seen += 1
-            first = node.args[0]
-            ok = isinstance(first, ast.Constant) or (
-                isinstance(first, ast.Name) and first.id.isupper()
+            assert _is_constant_sql(node.args[0], defs, frozenset()), ast.get_source_segment(
+                source, node
             )
-            assert ok, ast.get_source_segment(source, node)
     assert seen > 10
+    for node in ast.walk(tree):  # `run = conn.execute; run(sql)` and friends are refused
+        if isinstance(node, ast.Attribute) and node.attr in names:
+            assert id(node) in called, ast.get_source_segment(source, node)
+
+
+def test_the_constant_sql_check_resolves_names_and_rejects_aliases() -> None:
+    tree = ast.parse('A = "x"\nB = A + "y"\nC = f"x{1}"\n')
+    defs = _constant_definitions(tree)
+    parse = lambda text: ast.parse(text, mode="eval").body  # noqa: E731
+    assert _is_constant_sql(parse("B"), defs, frozenset())
+    assert not _is_constant_sql(parse("C"), defs, frozenset())
+    assert not _is_constant_sql(parse("D"), defs, frozenset())
+    assert not _is_constant_sql(parse("sql"), defs, frozenset())
 
 
 def test_items_module_does_not_import_subprocess() -> None:
@@ -1212,6 +1271,242 @@ def test_open_without_round_lists_the_start_candidates(book: it.Items, db: Store
         apply(book, taken(doc(), candidate(n=n)))
     by_pr = {r.pr_id: r.id for r in rows(book)}
     add_round(db, by_pr["PR_2"], 1, "queued")
-    book.transition(by_pr["PR_3"], "rejected", "reject")
+    go(book, by_pr["PR_3"], "rejected", "reject")
     got = book.open_without_round(ME, ["PR_1", "PR_2", "PR_3", "PR_9"])
     assert [r.pr_id for r in got] == ["PR_1"]
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+
+def closed_item(book: it.Items, **kw: Any) -> str:
+    apply(book, taken(doc(requests=[request(None)]), **kw))
+    item = only(book).id
+    book.close_pr("PR_7", "closed")
+    assert book.get(item).state == "closed"
+    return item
+
+
+@pytest.mark.parametrize(
+    "variant,reason",
+    [
+        ("bot", "bot_author"),
+        ("own", "own_pr"),
+        ("draft", "draft"),
+    ],
+)
+def test_reopen_applies_a_skip_decision_in_the_same_transaction(
+    book: it.Items, db: Store, variant: str, reason: str
+) -> None:
+    item = closed_item(book)
+    reqs = [request(None)]
+    if variant == "bot":
+        t = taken(doc(requests=reqs), candidate(author_is_bot=True, updated_at=T1), updated=T1)
+    elif variant == "own":
+        own = doc(requests=reqs)
+        own["author"] = {"id": ME.account_id, "login": "someone", "is_bot": False}
+        t = taken(own, candidate(author_id=ME.account_id, updated_at=T1), updated=T1)
+    else:
+        t = taken(
+            doc(requests=reqs, draft=True), candidate(draft=True, updated_at=T1), updated=T1,
+            draft=True,
+        )  # fmt: skip
+    out = apply(book, t)
+    got = book.get(item)
+    assert (got.state, got.skip_reason) == ("skipped", reason)
+    assert book.open_without_round(ME, ["PR_7"]) == []
+    steps = [(c.from_state, c.to_state) for c in out.results[0].changes]
+    assert steps == [("closed", "open"), ("open", "skipped")]
+
+
+def test_undecided_snapshot_does_not_reopen_a_closed_item(book: it.Items, clock: Clock) -> None:
+    item = closed_item(book)
+    clock.tick(5)
+    t = taken(
+        doc(requests=[request(None)]), candidate(updated_at=T1), updated=T1,
+        incomplete=("review_requests",),
+    )  # fmt: skip
+    out = apply(book, t)
+    got = book.get(item)
+    assert got.state == "closed" and got.last_snapshot_at == clock.epoch()
+    assert out.results[0].decision.outcome == "undecided" and not out.results[0].reopened
+    assert book.open_without_round(ME, ["PR_7"]) == []
+
+
+def test_no_request_of_mine_matches_no_item(book: it.Items) -> None:
+    apply(book, taken(doc(requests=[request("i1")])))
+    item = only(book).id
+    book.close_pr("PR_7", "closed")
+    for reqs in ([], [request("i1", account_id="1234")], [request("i1", kind="team")]):
+        out = apply(book, taken(doc(requests=reqs), candidate(updated_at=T1), updated=T1))
+        assert out.results == ()
+        assert [(r.id, r.state) for r in rows(book)] == [(item, "closed")]
+
+
+def test_withdrawn_request_leaves_an_open_item_unstarted(book: it.Items, db: Store) -> None:
+    """Acceptance: a withdrawn request at the round cap starts nothing once the cap is raised.
+
+    This layer pins its half: the item stays ``open`` without a round, the withdrawn snapshot
+    creates no round and re-requests nothing, and the start candidates are only the listed items,
+    so a withdrawn request (not returned by the listing) is never one of them.
+    """
+    apply(book)
+    item = only(book).id
+    out = apply(book, taken(doc(requests=[]), candidate(updated_at=T1), updated=T1))
+    assert out.results == ()
+    assert book.get(item).state == "open"
+    assert db.conn.execute("SELECT count(*) FROM rounds").fetchone()[0] == 0
+    assert book.open_without_round(ME, []) == []  # not listed this cycle
+    assert [r.id for r in book.open_without_round(ME, ["PR_7"])] == [item]  # listed again
+
+
+def test_gitlab_re_request_is_detected_by_every_snapshot_until_the_move(
+    book: it.Items, db: Store
+) -> None:
+    item = posted_item(
+        book, db, GLME, posted_at="2026-10-02T09:00:00.000000Z", instance="i1",
+        request_state="reviewed", request_seen_at="2026-10-02T09:10:00.000000Z",
+    )  # fmt: skip
+    again = doc("gitlab", [request("i1", account_id="11", requested_at=None)])
+    for n in range(2):
+        t = taken(again, candidate(host=GL, updated_at=f"2026-10-02T1{n}:00:00Z"), host=GL)
+        out = apply(book, t, who=GLME)
+        assert out.results[0].re_request is True, n
+        assert book.get(item).request_state == "reviewed"
+    add_round(db, item, 2, "queued")
+    go(book, item, "open", "re_request")
+    assert book.get(item).request_state == "outstanding"
+
+
+def test_hook_veto_survives_another_skip_at_the_same_head(book: it.Items) -> None:
+    apply(book)
+    item = only(book).id
+    go(book, item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
+    apply(book, taken(doc(draft=True), candidate(draft=True, updated_at=T1), draft=True))
+    got = book.get(item)
+    assert (got.skip_reason, got.vetoed_head) == ("hook_veto", SHA)
+    apply(book, taken(doc(), candidate(updated_at=T2), updated=T2))
+    got = book.get(item)
+    assert (got.state, got.skip_reason, got.vetoed_head) == ("skipped", "hook_veto", SHA)
+
+
+def test_hook_veto_is_replaced_by_a_skip_at_a_new_head(book: it.Items) -> None:
+    apply(book)
+    item = only(book).id
+    go(book, item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
+    t = taken(
+        doc(draft=True), candidate(draft=True, head_sha=SHA2, updated_at=T1), head=SHA2,
+        draft=True,
+    )  # fmt: skip
+    apply(book, t)
+    assert book.get(item).skip_reason == "draft"
+
+
+def test_skip_cleared_never_clears_a_veto_directly(book: it.Items) -> None:
+    apply(book)
+    item = only(book).id
+    go(book, item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=SHA)
+    with pytest.raises(it.IllegalTransition):
+        go(book, item, "open", "skip_cleared")
+    assert book.get(item).skip_reason == "hook_veto"
+    go(book, item, "open", "rerun")
+    assert book.get(item).state == "open"
+
+
+def test_expectations_are_required_keywords(book: it.Items, db: Store) -> None:
+    item = make_item(book, db, "open")
+    with pytest.raises(TypeError):
+        book.transition(item, "closed", "pr_closed")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        book.transition(item, "closed", "pr_closed", expect_state="open")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        book.mark_posted(item)  # type: ignore[call-arg]
+    assert book.get(item).state == "open"
+
+
+def test_a_successful_read_resets_unreachable_for_closed_items_too(book: it.Items) -> None:
+    apply(book)
+    for _ in range(3):
+        book.record_pr_read_failure("PR_7", "not_found")
+    assert only(book).unreachable
+    book.conn.execute("UPDATE items SET state = 'closed'")  # a closed item that stayed flagged
+    book.conn.execute("UPDATE items SET unreachable = 1, not_found_count = 3")
+    book.record_pr_read("PR_7", "merged")
+    row = only(book)
+    assert (row.unreachable, row.not_found_count) == (False, 0)
+
+
+@pytest.mark.parametrize("bad", ["", "not-a-sha", "A" * 40, "a" * 39, "a" * 41, "a" * 40 + "\n"])
+def test_vetoed_head_must_be_a_head_sha(book: it.Items, bad: str) -> None:
+    apply(book)
+    item = only(book).id
+    with pytest.raises(st.StoreInputError):
+        go(book, item, "skipped", "skip_rule", reason="hook_veto", vetoed_head=bad)
+    assert book.get(item).state == "open"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1, -0.5, "3600", None, True])
+def test_recheck_interval_must_be_a_finite_non_negative_number(book: it.Items, bad: Any) -> None:
+    with pytest.raises(st.StoreInputError):
+        book.unlisted_checks(ME, listed=set(), recheck_interval=bad)
+
+
+def test_recheck_interval_zero_is_due_at_once(book: it.Items) -> None:
+    apply(book)
+    due = book.unlisted_checks(ME, listed=set(), recheck_interval=0)
+    assert [pr for pr, _ in due] == ["PR_7"]
+
+
+def test_concurrent_transitions_have_exactly_one_winner(tmp_path: Path) -> None:
+    root = tmp_path / "shared" / "review-watch"
+    with Store.open(root) as store:
+        item = insert_item(
+            store.conn, pr_id="PR_7", pr=f"{GH}/acme/widgets#7", repo=f"{GH}/acme/widgets",
+            reviewer=ME.key, state="open",
+        )  # fmt: skip
+        rev = it.Items(store).get(item).rev
+    go_file = tmp_path / "go"
+    outs = [tmp_path / f"race{i}.json" for i in range(5)]
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-I", str(RACE_WORKER), str(root), str(go_file), str(o), item,
+             str(rev)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=clean_env(),
+        )
+        for o in outs
+    ]  # fmt: skip
+    try:
+        go_file.write_text("1")
+        for p in procs:
+            assert p.wait(timeout=120) == 0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            p.wait(timeout=10)
+    results = sorted(json.loads(o.read_text())["outcome"] for o in outs)
+    assert results == ["cas_lost"] * 4 + ["won"]
+    with Store.open(root, readonly=True) as store:
+        assert it.Items(store).get(item).state == "closed"
+        events = [e for e in store.list_events(item) if e.kind == "item_state"]
+        assert len(events) == 1
+
+
+def test_close_pr_beats_a_round_holder_with_a_stale_rev(book: it.Items, db: Store) -> None:
+    from review_watch import leases as lz
+
+    apply(book)
+    item = only(book).id
+    rid = add_round(db, item, 1, "queued")
+    book.close_pr("PR_7", "closed")
+    assert (
+        db.conn.execute("SELECT state FROM rounds WHERE id = ?", (rid,)).fetchone()[0] == "closed"
+    )
+    with pytest.raises(lz.CasLost):
+        lz.Leases(db).commit_round(
+            rid, expected_rev=0, expected_state="queued", updates={"phase": "late"}
+        )

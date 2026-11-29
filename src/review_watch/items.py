@@ -38,19 +38,27 @@ Decisions that deserve a note (conservative readings of the interface):
 * A snapshot that says ``closed`` or ``merged`` closes nothing: it is not proof (a lagging
   replica), and a closed round is terminal. Only a ``forgectl show`` read does
   (:meth:`Items.record_pr_read`). A listed, open PR reopens a ``closed`` item when its snapshot
-  says ``open`` (no round is created).
+  is current, says ``open`` and the decision is ``open`` or ``skip`` (a ``skip`` is applied in the
+  same transaction, so the item never shows up as an open item without a round); an
+  ``undecided`` decision leaves it ``closed`` and only records the attempt (no round is created).
+* A snapshot with no request entry of mine decides nothing for any instance: it reopens, creates
+  and re-requests nothing (a withdrawn request leaves the item as it is).
 * GitHub re-request: the item is ``posted``, the snapshot is current, the entry for the instance
   is ``outstanding`` and its ``requested_at`` is an instant later than the latest ``posted_at``
   (null or unreadable is not a re-request). GitLab: the stored request state was ``reviewed``,
   observed after ``posted_at``, and is ``outstanding`` now. Both only set
   :attr:`InstanceResult.re_request`; the round and the ``posted -> open`` move belong to #21.
+  Detection is durable: while a GitLab item is ``posted`` and the re-request is detected, the
+  stored ``reviewed`` state is kept, so every snapshot detects it again until the
+  ``posted -> open`` move (``re_request``), which stores ``outstanding``.
 * Adoption of a real instance by a null-instance item uses ``requested_at`` null or not later
   than the item's ``first_seen_at``; an unparseable time is a new request.
 * One snapshot can carry several of my requests (several instances): each is matched and decided
   on its own; non-null instances first, then a null one, which then matches the pair's newest.
 * Not implemented (optional hardening): pinning a trusted login to its author id at first sight.
   The match happens inside the pure ``skiprules`` function, which has no store; the store-side
-  half (a pin table) is only useful with that change and belongs with the per-author rules (#46).
+  half (a pin table) is only useful with that change and belongs with the per-author rules
+  (issue #46).
 
 Logging: item transitions and renames are appended to the store's ``events`` table as
 ``item_state``, ``round_state`` and ``item_renamed`` records (the ``log.jsonl`` fields); the
@@ -112,6 +120,7 @@ UNREACHABLE_AFTER: Final = 3
 _ITEM_ALPHABET: Final = "abcdefghijklmnopqrstuvwxyz234567"
 _ID_ATTEMPTS: Final = 20
 _FINGERPRINT_RE: Final = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
 _REQUEST_STATES: Final = frozenset({"outstanding", "reviewed"})
 _CLOSE_CAUSES: Final = {"closed": "pr_closed", "merged": "pr_merged"}
 
@@ -317,8 +326,11 @@ _ITEMS_LISTED: Final = (
     " WHERE pr_id = ? AND reviewer = ?"
 )
 _ITEMS_PR_OK: Final = (
-    "UPDATE items SET unreachable = 0, not_found_count = 0, last_checked_at = ?"
-    " WHERE pr_id = ? AND state != 'closed'"
+    "UPDATE items SET unreachable = 0, not_found_count = 0, last_checked_at = ? WHERE pr_id = ?"
+)
+_ITEM_REREQUESTED: Final = (
+    "UPDATE items SET request_state = 'outstanding', request_seen_at = ?"
+    " WHERE id = ? AND request_state = 'reviewed'"
 )
 _ITEMS_PR_MISS: Final = (
     "UPDATE items SET not_found_count = min(not_found_count + 1, 1000000), last_checked_at = ?,"
@@ -653,6 +665,13 @@ class Items:
         """``(pr_id, pr)`` of pull requests the listing did not return that are due one
         ``forgectl show``: an open item with no round every ``recheck_interval``, any other item
         without a round in progress every 24 hours. A closed item is never checked."""
+        if (
+            isinstance(recheck_interval, bool)
+            or not isinstance(recheck_interval, int | float)
+            or not math.isfinite(recheck_interval)
+            or recheck_interval < 0
+        ):
+            raise StoreInputError("recheck_interval must be a finite number of seconds >= 0")
         reviewer, now = _check_reviewer(who), _instant(self._ts())
         assert now is not None
         skip = set(listed)
@@ -697,16 +716,17 @@ class Items:
         to: str,
         cause: str,
         *,
+        expect_state: str,
+        expect_rev: int,
         reason: str | None = None,
         vetoed_head: str | None = None,
-        expect_state: str | None = None,
-        expect_rev: int | None = None,
     ) -> Change:
         """Move one item along the interface's table, or raise without changing anything.
 
         ``reason`` is the skip reason (required for ``skipped``, refused otherwise);
-        ``vetoed_head`` is stored with a ``hook_veto``. ``expect_state`` and ``expect_rev`` make
-        it a compare-and-set against what the caller read (:class:`ItemCasLost`).
+        ``vetoed_head`` is stored with a ``hook_veto``. ``expect_state`` and ``expect_rev`` are
+        required: the move is a compare-and-set against what the caller read
+        (:class:`ItemCasLost`), checked before the transition table.
         """
         with self.store.transaction():
             row = self.get(item_id)
@@ -736,6 +756,7 @@ class Items:
         *,
         expect_state: str | None = None,
         expect_rev: int | None = None,
+        clear_veto: bool = False,
     ) -> Change:
         if (expect_state is not None and expect_state != row.state) or (
             expect_rev is not None and expect_rev != row.rev
@@ -752,8 +773,17 @@ class Items:
             raise self._refuse(row, to, cause, "skip reason")
         if vetoed_head is not None and reason != "hook_veto":
             raise self._refuse(row, to, cause, "vetoed_head without hook_veto")
-        if vetoed_head is not None and not is_valid_id("review_id", vetoed_head):
-            raise StoreInputError("vetoed_head is not a valid sha")
+        if vetoed_head is not None and not (
+            isinstance(vetoed_head, str) and _SHA_RE.fullmatch(vetoed_head)
+        ):
+            raise StoreInputError("vetoed_head is not a valid head sha")
+        if (row.state, row.skip_reason, to, cause) == (
+            "skipped",
+            "hook_veto",
+            "open",
+            "skip_cleared",
+        ) and not clear_veto:
+            raise self._refuse(row, to, cause, "a veto is cleared by a new head or rerun only")
         if row.state == "skipped" and row.skip_reason in PERMANENT_SKIPS and to != "closed":
             raise self._refuse(row, to, cause, "permanent skip")
         closed: tuple[ClosedRound, ...] = ()
@@ -791,6 +821,8 @@ class Items:
             raise ItemCasLost(f"item {row.id} changed concurrently", details={"item": row.id})
         if to == "posted":
             self.conn.execute(_ITEM_FLAG_POSTED, (row.id,))
+        if (row.state, to, cause) == ("posted", "open", "re_request"):
+            self.conn.execute(_ITEM_REREQUESTED, (stamp, row.id))
         change = Change(row.id, row.pr, row.state, to, cause, reason, closed_rounds=closed)
         self._event(row, change)
         return change
@@ -817,9 +849,12 @@ class Items:
             out.append(ClosedRound(round_id, state, job_id, run_id))
         return tuple(out)
 
-    def mark_posted(self, item_id: str) -> Change:
-        """``open -> posted`` once the latest round is ``posted`` (flags a snapshot)."""
-        return self.transition(item_id, "posted", "round_posted")
+    def mark_posted(self, item_id: str, *, expect_state: str, expect_rev: int) -> Change:
+        """``open -> posted`` once the latest round is ``posted`` (flags a snapshot); a
+        compare-and-set like :meth:`transition`."""
+        return self.transition(
+            item_id, "posted", "round_posted", expect_state=expect_state, expect_rev=expect_rev
+        )
 
     def _reskip(self, row: ItemRow, reason: str) -> Change:
         """``skipped`` stays ``skipped`` with another non-permanent-to-any reason (draft cleared
@@ -839,7 +874,11 @@ class Items:
 
     def close_pr(self, pr_id: str, how: str) -> list[Change]:
         """Close every not-yet-closed item of the pull request (``how``: ``closed`` or
-        ``merged``), ending their non-terminal rounds. Idempotent."""
+        ``merged``), ending their non-terminal rounds. Idempotent.
+
+        Deliberately unconditional (no compare-and-set): it records a fact about the pull
+        request, not a decision about one item read earlier, so it wins over any item state. A
+        round-lease holder committing with a stale ``rev`` then loses (``CasLost``)."""
         if how not in _CLOSE_CAUSES:
             raise StoreInputError("how must be closed or merged")
         out: list[Change] = []
@@ -856,9 +895,9 @@ class Items:
             raise StoreInputError("state must be open, closed or merged")
         _check_pr_id(pr_id)
         with self.store.transaction():
+            self.conn.execute(_ITEMS_PR_OK, (self._ts(), pr_id))  # closed items included
             if state != "open":
                 return self.close_pr(pr_id, state)
-            self.conn.execute(_ITEMS_PR_OK, (self._ts(), pr_id))
             return []
 
     def record_pr_read_failure(self, pr_id: str, code: str) -> None:
@@ -951,6 +990,8 @@ class Items:
             raise StoreInputError("the candidate is not on the identity's host")
         if snap.pr_id != cand.pr_id:
             raise LowerContractMismatch("forgectl", "pr_id", "pr_id", snap.pr_id)
+        if taken.renamed and scope is None:
+            raise StoreInputError("a renamed snapshot needs the scope to re-apply")
         mine = my_requests(snap.doc, who)  # may raise before anything is written
         with self.store.transaction():
             stamp, epoch = self._ts(), self._now_epoch()
@@ -967,7 +1008,7 @@ class Items:
                 wanted = sorted(
                     (r for r in mine if r.instance is not None), key=lambda r: str(r.instance)
                 ) + [r for r in mine if r.instance is None]
-                for entry in wanted or [None]:
+                for entry in wanted:  # no entry of mine: nothing is matched, nothing changes
                     results.append(self._apply_instance(taken, who, config, reviewer, entry, stamp))
             self._record_attempt(pr_id, reviewer, cand, stamp, epoch)
             return SnapshotOutcome(pr_id, results=tuple(results), renames=renames)
@@ -1043,14 +1084,20 @@ class Items:
                         f"item {item.id} changed concurrently", details={"item": item.id}
                     )
                 item = self.get(item.id)
-            if item.state == "closed" and snap.state == "open":
+            if (
+                item.state == "closed"
+                and snap.state == "open"
+                and taken.current
+                and decision.outcome in {"open", "skip"}
+            ):
                 changes.append(self._move(item, "open", "reopened"))
                 item, reopened = self.get(item.id), True
             re_request = self._is_re_request(item, entry, who, taken)
             for change in self._decide_on(item, decision, taken, has_round):
                 changes.append(change)
                 skip_cleared = skip_cleared or change.cause == "skip_cleared"
-        if entry is not None and not entry.duplicate and taken.current:
+        keep_reviewed = re_request and who.backend == "gitlab"  # detect again until the move
+        if entry is not None and not entry.duplicate and taken.current and not keep_reviewed:
             self.conn.execute(_ITEM_REQUEST, (entry.state, entry.requested_at, stamp, item.id))
         return InstanceResult(
             instance, item.id, decision, created, tuple(changes), re_request, skip_cleared, reopened
@@ -1065,17 +1112,20 @@ class Items:
             if decision.outcome == "skip" and not has_round and decision.reason is not None:
                 return [self._move(item, "skipped", "skip_rule", decision.reason)]
         elif item.state == "skipped" and item.skip_reason not in PERMANENT_SKIPS:
+            veto_holds = item.skip_reason == "hook_veto" and not (
+                taken.current
+                and item.vetoed_head is not None
+                and taken.snapshot.head_sha != item.vetoed_head
+            )
             if decision.outcome == "skip" and decision.reason not in {None, item.skip_reason}:
                 assert decision.reason is not None
+                if veto_holds:
+                    return []  # another skip reason never displaces a veto at the same head
                 return [self._reskip(item, decision.reason)]
             if decision.outcome == "open":
-                if item.skip_reason == "hook_veto" and not (
-                    taken.current
-                    and item.vetoed_head is not None
-                    and taken.snapshot.head_sha != item.vetoed_head
-                ):
+                if veto_holds:
                     return []  # an open decision never clears a veto; a new head does
-                return [self._move(item, "open", "skip_cleared")]
+                return [self._move(item, "open", "skip_cleared", clear_veto=True)]
         return []
 
     def _is_re_request(
