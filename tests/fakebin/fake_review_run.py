@@ -594,6 +594,8 @@ def fail_from(spec: dict[str, Any]) -> Fail:
     extra = set(spec) - known
     if extra:
         raise ValueError(f"unknown error fields {sorted(extra)}")
+    if spec["code"] == "refused" and not spec.get("reason"):
+        raise ValueError("a refused error needs a reason")
     return Fail(
         spec["code"],
         spec.get("message", "closed message"),
