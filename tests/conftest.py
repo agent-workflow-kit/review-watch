@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from tests.faketools import Toolbox
+
 pytest_plugins = ["pytester", "tests.fakegateway"]
 
 # Variables that point real tools (tmux, git, ssh, gh, glab, gpg, editors, XDG-aware programs)
@@ -92,9 +94,29 @@ def isolated_home(
     return home
 
 
+@pytest.fixture
+def fake_tools(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Toolbox:
+    """A private bin dir for fake sibling tools, the only entry of PATH (see tests/faketools.py)."""
+    box = Toolbox(tmp_path_factory.mktemp("faketools"))
+    monkeypatch.setenv("PATH", str(box.bin_dir))
+    return box
+
+
+@pytest.fixture
+def fake_tools_with_system_path(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Toolbox:
+    """As ``fake_tools``, with the inherited PATH kept behind the fakes (tests that need git)."""
+    box = Toolbox(tmp_path_factory.mktemp("faketools"))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(box.bin_dir), os.environ.get("PATH", "")]))
+    return box
+
+
 def _program_basename(arg: object) -> str | None:
     if isinstance(arg, (str, bytes, os.PathLike)):
-        return Path(os.fsdecode(arg)).name
+        return Path(os.fsdecode(arg)).name.lower()
     return None
 
 
@@ -114,7 +136,7 @@ def _scan_text(text: str) -> str | None:
         words = text.split()
     for word in words:
         for piece in _COMMAND_SEPARATORS.split(word):
-            name = Path(piece).name if piece else None
+            name = Path(piece).name.lower() if piece else None
             if name in STATE_CHANGING_TOOLS:
                 return name
     return None
