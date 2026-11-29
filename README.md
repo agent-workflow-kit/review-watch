@@ -47,7 +47,7 @@ Every command that prints data takes `--json`. `accept`, `edit`, `reject`, `reru
 
 ## Hooks
 
-`pre-round` (may veto, which skips the request, or escalate, which holds the round until `resume`), `post-draft`, `post-attention` (one hook with a `reason`: escalated, stale, failed, round limit, daily limit, poll failed, submit failed, post failed) and `post-post`. Payloads carry ids, shas, counts and enums, never PR or model text. Post hooks are delivered at least once; deduplicate by `event_id`. Wire them to your notifier.
+`pre-round` (may veto, which skips the request, or escalate, which holds the round until `resume`), `post-draft`, `post-attention` (one hook with a `reason`: escalated, stale, failed, round limit, daily limit, poll failed, submit failed, post failed) and `post-post`. Payloads carry ids, shas, counts and enums, never PR or model text. Post hooks are delivered at least once; deduplicate by `event_id`. Wire them to your notifier. To get a ready one-line message, set a global `templates.<post hook>` in the config (for example `post-attention: "review-watch: {{reason}} on {{pr}}"`): each entry of that hook then gets an extra `text` field in its JSON on stdin (`jq -r .text`), built from the payload's own fields; treat it as plain text.
 
 ## Dependencies
 

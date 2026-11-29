@@ -199,6 +199,9 @@
         "waiting"
       ],
       "description": "Closed codes, hosts and counts; never text."
+    },
+    "text": {
+      "$ref": "../defs.json#/$defs/notice_text"
     }
   },
   "additionalProperties": false,

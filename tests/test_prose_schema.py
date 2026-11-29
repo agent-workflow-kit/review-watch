@@ -1503,7 +1503,7 @@ def test_author_entry_check_catches_a_prose_edit(schemas: Schemas) -> None:
 # Keys whose value is a structure listed elsewhere: `me` and `hooks.<name>` entries by the `me
 # fields`, `config hooks keys` and `hooks.<name> entry fields` checks, `repos` by the per-repo
 # test below. The key test compares their parents only.
-_LEAF_KEYS = {"me", "hooks", "repos"}
+_LEAF_KEYS = {"me", "hooks", "templates", "repos"}
 
 
 def _config_prose_keys(text: str = INTERFACE, only: str | None = None) -> set[str]:
@@ -1614,6 +1614,76 @@ def test_per_repo_overrides_equal_the_schema(schemas: Schemas) -> None:
     assert names == set(repo["properties"])
     for name, kids in children.items():
         assert kids == set(repo["properties"][name]["properties"]), name
+
+
+# --- notification templates (#47) ---------------------------------------------------------
+
+
+def template_field_lists(text: str = INTERFACE) -> dict[str, list[str]]:
+    """The Fields table of Notification templates: hook name -> the field names it lists."""
+    body = section(text, "### Notification templates")
+    rows = [r for r in table_rows(body) if r[0].startswith("`post-") and "{{" not in r[1]]
+    return {codes(r[0])[0]: codes(r[1]) for r in rows}
+
+
+def template_default_texts(text: str = INTERFACE) -> dict[str, str]:
+    """The default-text table of Notification templates: hook name -> its default template."""
+    body = section(text, "### Notification templates")
+    rows = [r for r in table_rows(body) if r[0].startswith("`post-") and "{{" in r[1]]
+    return {codes(r[0])[0]: re.fullmatch(r"`(.*)`", r[1]).group(1) for r in rows}  # type: ignore[union-attr]
+
+
+def template_problems(config: dict[str, Any], text: str = INTERFACE) -> str:
+    from review_watch import noticetext
+    from review_watch.noticetext import compile_template
+
+    lists = template_field_lists(text)
+    problems = []
+    for hook, names in lists.items():
+        if len(names) != len(set(names)):
+            problems.append(f"{hook} lists a field twice")
+        if names != list(noticetext.FIELDS.get(hook, ())):
+            problems.append(
+                f"{hook}: prose {names} != code {list(noticetext.FIELDS.get(hook, ()))}"
+            )
+    if set(lists) != set(noticetext.TEMPLATE_HOOKS):
+        problems.append(f"hooks: prose {sorted(lists)}, code {sorted(noticetext.TEMPLATE_HOOKS)}")
+    for hook, default in template_default_texts(text).items():
+        if compile_template(hook, default) != noticetext.DEFAULTS.get(hook):
+            problems.append(f"{hook}: the default text differs from the code's")
+    if set(template_default_texts(text)) != set(noticetext.TEMPLATE_HOOKS):
+        problems.append("the default texts do not cover the three post hooks")
+    if set(config["properties"]["templates"]["properties"]) != set(lists):
+        problems.append("the config schema's template hooks differ from the prose")
+    return "; ".join(problems)
+
+
+def test_template_fields_and_hooks_equal_code_and_schema(schemas: Schemas) -> None:
+    assert template_problems(schemas["config"]) == ""
+
+
+def test_template_check_catches_a_schema_hook(schemas: Schemas) -> None:
+    schemas["config"]["properties"]["templates"]["properties"]["pre-round"] = {"type": "string"}
+    assert "config schema" in template_problems(schemas["config"])
+
+
+def test_template_check_catches_a_prose_field_edit(schemas: Schemas) -> None:
+    body = section(INTERFACE, "### Notification templates")
+    edited = INTERFACE.replace(body, body.replace("`coverage_status`, ", "", 1))
+    assert edited != INTERFACE
+    assert "post-draft" in template_problems(schemas["config"], edited)
+
+
+def test_template_check_catches_a_default_text_edit(schemas: Schemas) -> None:
+    body = section(INTERFACE, "### Notification templates")
+    edited = INTERFACE.replace(body, body.replace("draft ready on", "draft zz on", 1))
+    assert "default text differs" in template_problems(schemas["config"], edited)
+
+
+def test_template_check_catches_a_prose_hook_edit(schemas: Schemas) -> None:
+    body = section(INTERFACE, "### Notification templates")
+    edited = INTERFACE.replace(body, body.replace("| `post-post` |", "| `post-zz` |", 1))
+    assert "hooks:" in template_problems(schemas["config"], edited)
 
 
 # --- the extractors themselves ----------------------------------------------------------
