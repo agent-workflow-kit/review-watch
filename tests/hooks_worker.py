@@ -29,6 +29,9 @@ class _NoClaim(hooks.OutboxDeliverer):
     def _keep_alive(self, lease: Lease) -> None:
         return None
 
+    def _still_ours(self, lease: Lease) -> bool:
+        return True
+
 
 def main() -> None:
     root, go, out, command = sys.argv[1:5]

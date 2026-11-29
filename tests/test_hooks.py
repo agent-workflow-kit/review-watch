@@ -31,6 +31,8 @@ from tests.items_fixtures import SHA, insert_item
 ROOT = Path(__file__).resolve().parent.parent
 WORKER = Path(__file__).parent / "hooks_worker.py"
 REPO = "github.com/acme/widgets"
+DRAFT = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+COUNTS = {"blocker": 0, "major": 1, "minor": 0, "nit": 0, "info": 0, "unspecified": 0}
 
 
 class Clock:
@@ -91,8 +93,8 @@ def mk_round(db: Store, item_id: str, n: int = 1, state: str = "drafted") -> str
     rid = f"{item_id}#{n}"
     stamp = "2026-10-02T10:00:00.000000Z"
     db.conn.execute(
-        "INSERT INTO rounds (id, item_id, n, state, created_at, updated_at, head_sha)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO rounds (id, item_id, n, state, created_at, updated_at, head_sha, tier)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
         (rid, item_id, n, state, stamp, stamp, SHA),
     )
     return rid
@@ -214,10 +216,10 @@ def test_post_draft_and_post_post_payloads_validate(db: Store) -> None:
     draft = hooks.post_draft_body(
         row,
         rnd,
-        draft_id="dr-1",
+        draft_id=DRAFT,
         verdict="comment",
-        severity_counts={"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
-        coverage_status="complete",
+        severity_counts=COUNTS,
+        coverage_status="full",
     )
     draft["event_id"] = f"{rid}-post-draft-1"
     assert schema_helpers.errors(draft, "hooks/post-draft") == [], draft
@@ -699,6 +701,7 @@ def make_capped_item(db: Store, book: rz.Rounds, cap: int = 1) -> str:
     item_id = mk_item(db)
     mk_round(db, item_id, 1, "posted")
     db.conn.execute("UPDATE items SET state = 'posted' WHERE id = ?", (item_id,))
+    db.conn.execute("UPDATE rounds SET session_launched = 1 WHERE item_id = ?", (item_id,))
     return item_id
 
 
@@ -796,7 +799,7 @@ def seed_drafts(db: Store, count: int = 1) -> list[str]:
                 db,
                 row,
                 rnd,
-                draft_id="dr-1",
+                draft_id=DRAFT,
                 verdict="comment",
                 severity_counts=None,
                 coverage_status=None,
