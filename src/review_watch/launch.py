@@ -381,7 +381,7 @@ def select_run(
         if not isinstance(labels, list) or mine not in labels or number not in labels:
             raise RunLookupError("run_lookup_invalid")
         state = r.get("state")
-        if state not in RUN_STATES:
+        if not isinstance(state, str) or state not in RUN_STATES:  # untrusted: may be a list
             raise RunLookupError("run_state_unknown")
         if state == "failed" and r["run_id"] in run_ids:
             continue

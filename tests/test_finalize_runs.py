@@ -4,6 +4,7 @@ retries and escalation, against the fake review-run, fake pr-comment and fake jo
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +201,10 @@ def test_retry_after_is_honored_and_a_retry_never_reads_the_failed_run_again(
         failure={"retryable": True, "retry_after_s": 3600},
     )  # fmt: skip
     e.fin.finalize(rid)
+    delta = datetime.strptime(e.row(rid)["not_before"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+        tzinfo=UTC
+    ) - datetime.now(UTC)
+    assert timedelta(seconds=3500) < delta <= timedelta(seconds=3605)
     assert e.launcher.launch(rid).detail == "not_due"  # poll does not submit before not_before
     e.db.conn.execute("UPDATE rounds SET not_before = NULL WHERE id = ?", (rid,))
     shows_before = len(e.runs_of(e.rr, "show"))
@@ -303,6 +308,9 @@ def test_a_retryable_failure_with_launches_used_up_fails_with_the_runs_failure(
     assert e.fin.finalize(rid).outcome == "failed"
     failure = json.loads(e.row(rid)["failure"])
     assert (failure["reason"], failure["retry_after_s"]) == ("prefetch_failed", 5)
+    assert failure["retryable"] is False  # the launches are used up: the failure is final
+    (note,) = [o for o in e.outbox("post-attention") if o.payload["reason"] == "failed"]
+    assert note.payload["details"]["retryable"] is False
 
 
 def test_a_failed_run_with_an_unknown_reason_is_a_contract_mismatch(

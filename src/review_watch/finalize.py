@@ -66,7 +66,6 @@ from .config import LoadedConfig
 from .items import ItemCasLost, ItemRow
 from .launch import (
     ACTOR,
-    FAILURE_REASONS,
     RUN_STATES,
     RunLookupError,
     Verdict,
@@ -107,15 +106,32 @@ _MAX_RETRY_AFTER: Final = 86400
 _MAX_META_BYTES: Final = 64 * 1024
 _SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
 _DRAFT_ID_RE: Final = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
-_AGENT_RE: Final = re.compile(r"ag-[a-z0-9]{1,32}")
+_AGENT_RE: Final = re.compile(r"ag-[a-z2-7]{8}")
+_FILE_RE: Final = re.compile(r"f[0-9]{4}")
+_SKIP_REASONS: Final = frozenset({"size_cap", "file_cap", "truncated", "not_reviewed"})
+_MAX_SKIPPED: Final = 9999
+_MAX_COUNT: Final = 10**9
+# review-run's pinned run schema (defs.json failed_reason): a run object may carry no other.
+RUN_FAILURE_REASONS: Final = frozenset(
+    {
+        "prefetch_failed", "stale_head", "too_large", "launch_failed", "canceled", "session_failed",
+        "unreported", "killed", "timeout", "lost", "runner_lost", "agent_gone", "expired",
+        "implicit_done", "artifact_missing", "artifact_mismatch", "skill_missing",
+        "artifact_invalid", "internal",
+    }
+)  # fmt: skip
 _SKILL_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_MODES: Final = frozenset({"headless", "interactive"})
+_RISKS: Final = frozenset({"low", "medium", "high"})
+_COVERAGE: Final = frozenset({"full", "partial"})
+_SANDBOX: Final = frozenset({"required", "preferred", "off"})
 _VERDICTS: Final = frozenset({"approve", "comment", "request_changes"})
 _SEVERITIES: Final = ("blocker", "major", "minor", "nit", "info", "unspecified")
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 _ROW_SQL: Final = (
-    "SELECT escalation_kind, run_id, run_ids, job_id, phase, session_launched, hook_decision_ids"
-    " FROM rounds WHERE id = ?"
+    "SELECT escalation_kind, run_id, run_ids, job_id, phase, session_launched, hook_decision_ids,"
+    " escalated_since FROM rounds WHERE id = ?"
 )
 _ACTIVE_SQL: Final = (
     "SELECT id FROM rounds WHERE state IN ('running', 'escalated') ORDER BY created_at, id"
@@ -209,9 +225,24 @@ def _is_int(value: object, low: int = 0) -> bool:
     return type(value) is int and value >= low
 
 
+def _in(value: object, allowed: frozenset[str]) -> bool:
+    """Membership of an untrusted value: a list or dict is not hashable and is never a member."""
+    return isinstance(value, str) and value in allowed
+
+
 def _need(ok: bool, detail: str) -> None:
     if not ok:
         raise DraftInvalid(detail)
+
+
+def _skip_entry_ok(entry: object) -> bool:
+    return (
+        isinstance(entry, dict)
+        and set(entry) == {"file", "reason"}
+        and isinstance(entry["file"], str)
+        and _FILE_RE.fullmatch(entry["file"]) is not None
+        and _in(entry["reason"], _SKIP_REASONS)
+    )
 
 
 def check_meta(meta: object, run_id: str) -> dict[str, Any]:
@@ -238,9 +269,9 @@ def check_meta(meta: object, run_id: str) -> dict[str, Any]:
     )
     _need(meta["skill_version"] is None or isinstance(meta["skill_version"], str), "skill_version")
     _need(type(meta["skill_checked"]) is bool, "skill_checked")
-    _need(meta["mode"] in ("headless", "interactive"), "mode")
-    _need(meta["verdict"] in _VERDICTS, "verdict")
-    _need(meta["risk"] in ("low", "medium", "high"), "risk")
+    _need(_in(meta["mode"], _MODES), "mode")
+    _need(_in(meta["verdict"], _VERDICTS), "verdict")
+    _need(_in(meta["risk"], _RISKS), "risk")
     reasons = meta["risk_reasons"]
     _need(
         isinstance(reasons, list)
@@ -253,15 +284,23 @@ def check_meta(meta: object, run_id: str) -> dict[str, Any]:
     _need(
         isinstance(counts, dict)
         and set(counts) == set(_SEVERITIES)
-        and all(_is_int(v) for v in counts.values()),
+        and all(_is_int(v) and v <= _MAX_COUNT for v in counts.values()),
         "severity_counts",
     )
     cov = meta["coverage"]
-    _need(isinstance(cov, dict) and cov.get("status") in ("full", "partial"), "coverage")
+    _need(isinstance(cov, dict) and _in(cov.get("status"), _COVERAGE), "coverage")
+    assert isinstance(cov, dict)
+    skipped = cov.get("skipped")
+    _need(
+        isinstance(skipped, list)
+        and len(skipped) <= _MAX_SKIPPED
+        and all(_skip_entry_ok(x) for x in skipped),
+        "coverage_skipped",
+    )
     session = meta["session"]
     _need(
         isinstance(session, dict)
-        and session.get("sandbox") in ("required", "preferred", "off")
+        and _in(session.get("sandbox"), _SANDBOX)
         and type(session.get("tools_checked")) is bool
         and _is_int(session.get("tools_unexpected")),
         "session",
@@ -334,10 +373,20 @@ def _failure(
     )
 
 
+def _later(stamp: object, since: str | None) -> bool:
+    """Is the run's ``escalated_at`` after the round's recorded ``escalated_since``?"""
+    if not isinstance(stamp, str) or since is None:
+        return False
+    try:
+        return datetime.fromisoformat(stamp) > datetime.fromisoformat(since)
+    except ValueError:
+        return False
+
+
 def _retry_after(value: object) -> int | None:
-    if type(value) is not int or not 0 <= value <= _MAX_RETRY_AFTER:
+    if type(value) is not int or value < 0:
         return None
-    return value
+    return min(value, _MAX_RETRY_AFTER)
 
 
 # --- control flow -----------------------------------------------------------------------------
@@ -349,6 +398,10 @@ class _Defer(Exception):
     def __init__(self, detail: str) -> None:
         super().__init__(detail)
         self.detail = detail
+
+
+class _TooLarge(Exception):
+    """A read the round depends on printed more than the output cap: fail closed."""
 
 
 class _LeaseGone(Exception):
@@ -382,6 +435,7 @@ class _Row:
     phase: str | None
     session_launched: bool
     hook_decision_ids: tuple[str, ...]
+    escalated_since: str | None
 
 
 def _strings(raw: object) -> tuple[str, ...]:
@@ -428,7 +482,11 @@ class Finalizer:
         for (round_id,) in self.store.conn.execute(_ACTIVE_SQL).fetchall():
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            result = self.finalize(round_id)
+            try:
+                result = self.finalize(round_id)
+            except Exception:  # one round's surprise (a hostile value) never wedges the others
+                self._warn_round(round_id, "internal_error")
+                result = FinalizeResult(round_id, "deferred", detail="internal_error")
             if result.status != "skipped":
                 results.append(result)
         return FinalizeReport(tuple(results))
@@ -517,15 +575,18 @@ class Finalizer:
     def _step(self, held: _Held, row: _Row) -> FinalizeResult:
         item = self.rounds.items.get(row.item_id)
         repo = self.loaded.for_repo(item.repo)
-        run_id = row.run_id or self._find_run(held, row)
-        if run_id is not None:
-            run = self._read_run(held, row, item, run_id)
-            if isinstance(run, str):  # "gone"
-                return self._no_run(held, row, item, repo.max_attempts, run_id)
-            if run is None:
-                return self._contract_mismatch(held, row, item, run_id)
-            return self._follow(held, row, item, repo.max_attempts, run)
-        return self._no_run(held, row, item, repo.max_attempts, None)
+        try:
+            run_id = row.run_id or self._find_run(held, row)
+            if run_id is not None:
+                run = self._read_run(held, row, item, run_id)
+                if isinstance(run, str):  # "gone"
+                    return self._no_run(held, row, item, repo.max_attempts, run_id)
+                if run is None:
+                    return self._contract_mismatch(held, row, item, run_id)
+                return self._follow(held, row, item, repo.max_attempts, run)
+            return self._no_run(held, row, item, repo.max_attempts, None)
+        except _TooLarge:  # more output than the cap is not environmental: it will recur
+            return self._contract_mismatch(held, row, item, row.run_id or "")
 
     # -- tools -----------------------------------------------------------------------------
 
@@ -578,11 +639,14 @@ class Finalizer:
             phase=found[4],
             session_launched=bool(found[5]),
             hook_decision_ids=_strings(found[6]),
+            escalated_since=found[7],
         )
 
     def _find_run(self, held: _Held, row: _Row) -> str | None:
         mine, number = f"rw-item={row.item_id}", f"rw-round={row.n}"
         res = self._rr(held, ["list", "--label", mine, "--label", number, "--json"])
+        if res.outcome is gateway.Outcome.OUTPUT_TOO_LARGE:
+            raise _TooLarge
         doc = _json_doc(res.stdout) if res.ok else None
         try:
             return select_run(doc, mine, number, row.run_ids)
@@ -596,6 +660,8 @@ class Finalizer:
         or None when the answer is a run object that is not this round's or is off contract.
         An unreadable answer or a failing call is :class:`_Defer`."""
         res = self._rr(held, ["show", run_id, "--json"])
+        if res.outcome is gateway.Outcome.OUTPUT_TOO_LARGE:
+            raise _TooLarge
         doc = _json_doc(res.stdout) if res.outcome is gateway.Outcome.EXITED else None
         if res.returncode == 10:
             error = doc.get("error") if doc is not None else None
@@ -604,7 +670,7 @@ class Finalizer:
             raise _Defer("run_read_failed")
         if not res.ok or doc is None or "error" in doc:
             raise _Defer("run_read_failed")
-        if doc.get("state") not in RUN_STATES:
+        if not _in(doc.get("state"), RUN_STATES):
             raise _Defer("run_state_unknown")
         labels = doc.get("labels")
         if (
@@ -620,10 +686,12 @@ class Finalizer:
     def _read_job(self, held: _Held, job_id: str) -> dict[str, Any] | None:
         """The job (status checked), or None when it is gone (exit 10)."""
         res = self._jc(held, ["show", job_id, "--no-output", "--json"])
+        if res.outcome is gateway.Outcome.OUTPUT_TOO_LARGE:
+            raise _TooLarge
         if res.returncode == 10:
             return None
         doc = _json_doc(res.stdout) if res.ok else None
-        if doc is None or doc.get("id") != job_id or doc.get("status") not in JOB_STATUSES:
+        if doc is None or doc.get("id") != job_id or not _in(doc.get("status"), JOB_STATUSES):
             raise _Defer("job_read_failed")
         return doc
 
@@ -669,11 +737,11 @@ class Finalizer:
             steps.append(("run_found", run_id))
         if state == "running":
             phase = run.get("phase")
-            base["phase"] = phase if phase in PHASES else None
+            base["phase"] = phase if _in(phase, PHASES) else None
             return self._on_running(held, row, base, steps)
         base["phase"] = None
         if state == "escalated":
-            return self._on_escalated(held, row, run_id, base, steps)
+            return self._on_escalated(held, row, run, run_id, base, steps)
         if state == "failed":
             return self._on_failed(held, row, item, max_attempts, run, base, steps)
         return self._on_done(held, row, item, run, base, steps)
@@ -706,11 +774,15 @@ class Finalizer:
         self,
         held: _Held,
         row: _Row,
+        run: Mapping[str, Any],
         run_id: str,
         base: dict[str, str | int | None],
         steps: list[tuple[str, str | None]],
     ) -> FinalizeResult:
-        if row.state == "escalated":  # one episode, one event: nothing fires twice
+        # One episode, one event: nothing fires twice. A run that escalated again after the
+        # round's recorded episode (the answer and the new escalation fell between two polls)
+        # is a new episode: back through ``running`` and escalated again.
+        if row.state == "escalated" and not _later(run.get("escalated_at"), row.escalated_since):
             if not self._changed(row, base):
                 return FinalizeResult(row.id, "unchanged", run_id=run_id)
             self._note(held, row, base, steps, state="escalated")
@@ -737,7 +809,7 @@ class Finalizer:
         failure = run.get("failure") if isinstance(run.get("failure"), dict) else {}
         assert isinstance(failure, dict)
         reason = run.get("reason")
-        if reason not in FAILURE_REASONS:
+        if not _in(reason, RUN_FAILURE_REASONS):
             reason = "lower_contract_mismatch"
             failure = {}
         exit_code = run.get("exit_code")
@@ -751,7 +823,7 @@ class Finalizer:
             lower_reason=_lower_reason(failure.get("lower_reason")),
         )
         resolve_as = "canceled" if reason == "canceled" else "failed"
-        if row.state == "running" and retryable and row.attempt < max_attempts:
+        if retryable and row.attempt < max_attempts:
             if self._resolve(held, row, resolve_as):
                 steps.append(("job_resolved", run_id))
             due = None if not after else format_utc(self._now() + timedelta(seconds=after))
@@ -759,8 +831,14 @@ class Finalizer:
             steps.append(("retry", run_id))
             change = self._commit(held, row, "queued", "retry", updates, steps, run_id=run_id)
             return FinalizeResult(row.id, "finalized", "retry", change=change, run_id=run_id)
+        if retryable:  # the launches are used up: this failure is final (Run outcomes)
+            obj = _failure(
+                str(reason), retryable=False, retry_after_s=after,
+                exit_code=exit_code if type(exit_code) is int else None,
+                lower_reason=_lower_reason(failure.get("lower_reason")),
+            )  # fmt: skip
         return self._fail(
-            held, row, obj, str(reason), retryable, base, steps, resolve_as=resolve_as,
+            held, row, obj, str(reason), False, base, steps, resolve_as=resolve_as,
         )  # fmt: skip
 
     def _fail(
@@ -962,7 +1040,7 @@ class Finalizer:
         event_ids: list[str] = []
         with self.store.transaction():
             expect_state, expect_rev = row.state, row.rev
-            if row.state == "escalated" and to == "drafted":
+            if row.state == "escalated" and to in ("drafted", "queued", "escalated"):
                 hop = self.rounds.transition(
                     row.id, "running", "resumed", expect_state="escalated",
                     expect_rev=expect_rev, updates={}, lease=held.lease,
@@ -1049,6 +1127,8 @@ class Finalizer:
         try:
             base = self.rounds.get(round_id)
             item = self.rounds.items.get(base.item_id)
+            if self._repeats(round_id, code):
+                return  # the same deferral again: one warning until something else happens
             self.store.append_event(
                 item.id,
                 "warning",
@@ -1058,6 +1138,25 @@ class Finalizer:
             )
         except StoreError:
             pass
+
+    def _repeats(self, round_id: str, code: str) -> bool:
+        """Is the round's newest log event already this deferral (same key)?"""
+        last = self.store.conn.execute(
+            "SELECT kind, data FROM events WHERE round_id = ? AND hook IS NULL"
+            " ORDER BY id DESC LIMIT 1",
+            (round_id,),
+        ).fetchone()
+        if last is None or last[0] != "warning":
+            return False
+        try:
+            data = json.loads(last[1])
+        except ValueError:
+            return False
+        return (
+            isinstance(data, dict)
+            and data.get("code") == "finalize_deferred"
+            and data.get("key") == code
+        )
 
 
 def _exit_code(job: Mapping[str, Any]) -> int | None:
