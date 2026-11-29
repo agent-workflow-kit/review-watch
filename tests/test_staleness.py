@@ -15,6 +15,7 @@ from review_watch.items import CLOSURE_PENDING_KEY
 from review_watch.launch import CANCEL_PENDING_KEY
 from review_watch.pollstate import get_json, put_json
 from review_watch.staleness import Closer, Decision, apply_pr_read, decide
+from review_watch.store import StoreCorrupt
 from tests import fakes_jobsctl as fj
 from tests import fakes_review_run as fr
 from tests.faketools import Toolbox
@@ -24,6 +25,12 @@ from tests.pollharness import add_round
 H1 = "a" * 40
 H2 = "b" * 40
 PR_ID = "PR_1"
+ITEM_PR = "github.com/acme/widgets#1"  # the pull request of the items the harness creates
+
+
+def rr_run(run_id: str, **kw: Any) -> dict[str, Any]:
+    """A review-run run object of the items' pull request (the closure only cancels its own)."""
+    return fr.run(run_id, **{"pr": ITEM_PR, **kw})
 
 
 def read(head: str | None = H1, base: str | None = "main", state: str = "open") -> PrRead:
@@ -150,6 +157,16 @@ def test_a_stale_round_with_unknown_facts_stays_stale(env: Env) -> None:
     assert row(env, rid)["state"] == "stale"
 
 
+def test_a_queued_round_follows_the_base_too(env: Env) -> None:
+    rid = drafted(env, state="queued", queue_reason="waiting_slot")
+    assert [a.kind for a in apply(env, read(head=H1, base="dev"))] == ["refreshed"]
+    r = row(env, rid)
+    assert (r["state"], r["head_sha"], r["base_ref"], r["rev"]) == ("queued", H1, "dev", 1)
+    assert attention_rows(env, rid) == []
+    assert apply(env, read(head=H1, base=None)) == []  # an unknown base changes nothing
+    assert row(env, rid)["base_ref"] == "dev"
+
+
 def test_a_queued_round_follows_the_head_without_changing_state(env: Env) -> None:
     rid = drafted(env, state="queued", queue_reason="waiting_slot")
     assert [a.kind for a in apply(env, read(head=H2))] == ["refreshed"]
@@ -204,9 +221,23 @@ def test_a_failed_attention_rolls_the_transition_back(
         raise staleness.StoreError("outbox down")
 
     monkeypatch.setattr(staleness, "enqueue_attention", boom)
-    with pytest.raises(staleness.StoreError):
-        apply(env, read(head=H2))
+    out = apply(env, read(head=H2))  # a store failure is this round's, never the whole read's
+    assert [(a.round_id, a.kind, a.reason) for a in out] == [(rid, "busy", "store_error")]
     assert row(env, rid)["state"] == "drafted"  # the move and its event are one transaction
+
+
+def test_a_store_failure_on_a_round_is_reported_as_busy_not_raised(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rid = drafted(env)
+
+    def damaged(self: lz.Leases, name: str, *a: Any, **k: Any) -> lz.Lease:
+        raise staleness.StoreError("lease row damaged")
+
+    monkeypatch.setattr(lz.Leases, "acquire", damaged)
+    out = apply(env, read(head=H2))
+    assert [(a.round_id, a.kind, a.reason) for a in out] == [(rid, "busy", "store_error")]
+    assert row(env, rid)["state"] == "drafted"
 
 
 def test_a_closed_pull_request_is_not_staleness(env: Env) -> None:
@@ -284,11 +315,11 @@ def test_a_running_job_with_no_run_is_left_until_its_run_exists(env: Env) -> Non
     assert calls(env.jc, "cancel") == [] and calls(env.rr, "cancel") == []
     assert rid in get_json(env.db.conn, CLOSURE_PENDING_KEY)
     # the run appears: it, not the job, is cancelled
-    live = fr.run("rr-aaaaaaa5", labels=[f"rw-item={item}", "rw-round=1"])
+    live = rr_run("rr-aaaaaaa5", labels=[f"rw-item={item}", "rw-round=1"])
     env.rr.set_scenario(fr.world([live]))
     [res] = closer(env).settle()
     assert res.status == "settled"
-    assert [c.argv[-3:] for c in calls(env.rr, "cancel")][0][0] == "rr-aaaaaaa5"
+    assert "rr-aaaaaaa5" in calls(env.rr, "cancel")[0].argv
     assert calls(env.jc, "cancel") == []
 
 
@@ -391,7 +422,7 @@ def test_a_job_found_by_key_with_this_rounds_labels_is_cancelled(env: Env) -> No
         "jb-aaaaaa56",
         status="queued",
         unique_key=key,
-        labels=["owner=review-watch", f"rw-item={item}", "rw-round=1"],
+        labels=["owner=review-watch", f"rw-item={item}", "rw-round=1", f"pr={ITEM_PR}"],
     )
     env.jc.set_scenario(fj.world([mine]))
     close_pr(env)
@@ -425,7 +456,7 @@ def test_a_round_whose_lease_is_held_is_settled_later(env: Env) -> None:
 def test_inline_a_live_run_is_cancelled_by_its_labels(tmp_path: Path, fake_tools: Toolbox) -> None:
     e = make_env(tmp_path, fake_tools)
     item, rid = e.new_round()
-    e.rr.set_scenario(fr.world([fr.run("rr-aaaaaaa2", labels=[f"rw-item={item}", "rw-round=1"])]))
+    e.rr.set_scenario(fr.world([rr_run("rr-aaaaaaa2", labels=[f"rw-item={item}", "rw-round=1"])]))
     res = e.launcher.launch(rid)  # adopts that run
     assert res.status == "adopted"
     close_pr(e, "closed")
@@ -440,7 +471,7 @@ def test_a_terminal_run_is_a_no_op(tmp_path: Path, fake_tools: Toolbox) -> None:
     item, rid = e.new_round()
     put_json(e.db.conn, CLOSURE_PENDING_KEY, {}, e.db.now())
     e.rr.set_scenario(
-        fr.world([fr.run("rr-aaaaaaa3", state="done", labels=[f"rw-item={item}", "rw-round=1"])])
+        fr.world([rr_run("rr-aaaaaaa3", state="done", labels=[f"rw-item={item}", "rw-round=1"])])
     )
     e.db.conn.execute(
         "UPDATE rounds SET state = 'closed', queue_reason = NULL, closed_reason = 'pr_closed'"
@@ -453,7 +484,7 @@ def test_a_terminal_run_is_a_no_op(tmp_path: Path, fake_tools: Toolbox) -> None:
 def test_a_run_of_another_round_is_never_cancelled(tmp_path: Path, fake_tools: Toolbox) -> None:
     e = make_env(tmp_path, fake_tools)
     item, rid = e.new_round()
-    e.rr.set_scenario(fr.world([fr.run("rr-aaaaaaa4", labels=["rw-item=other", "rw-round=1"])]))
+    e.rr.set_scenario(fr.world([rr_run("rr-aaaaaaa4", labels=["rw-item=other", "rw-round=1"])]))
     close_pr(e)
     assert closer(e).settle()[0].status == "settled"
     assert calls(e.rr, "cancel") == []
@@ -464,7 +495,7 @@ def test_a_listing_with_foreign_labels_stops_the_settlement(
 ) -> None:
     e = make_env(tmp_path, fake_tools)
     item, rid = e.new_round()
-    bad = {"runs": [fr.run("rr-aaaaaaa4", labels=["rw-item=other"])]}
+    bad = {"runs": [rr_run("rr-aaaaaaa4", labels=["rw-item=other"])]}
     e.rr.set_scenario(fr.world(faults=[fr.fault(command="list", raw={"stdout": json.dumps(bad)})]))
     close_pr(e)
     [res] = closer(e).settle()
@@ -489,3 +520,119 @@ def test_a_pr_closed_under_posting_closes_unconfirmed_and_nothing_is_cancelled(e
     r = row(env, rid)
     assert (r["state"], r["closed_reason"], r["post_unconfirmed"]) == ("closed", "pr_closed", 1)
     assert closer(env).settle() == []
+
+
+# --- the cancel answer, ownership, damage (review round 1) --------------------------------------
+
+
+def _live_run_env(tmp_path: Path, fake_tools: Toolbox, faults: list[Any] | None = None) -> Any:
+    e = make_env(tmp_path, fake_tools)
+    item, rid = e.new_round()
+    labels = [f"rw-item={item}", "rw-round=1"]
+    e.rr.set_scenario(fr.world([rr_run("rr-aaaaaaa2", labels=labels)], faults=faults or []))
+    assert e.launcher.launch(rid).status == "adopted"
+    close_pr(e, "closed")
+    return e, rid
+
+
+def test_a_cancel_the_runner_acknowledged_lands_and_the_round_is_forgotten(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e, rid = _live_run_env(tmp_path, fake_tools, [fr.fault(command="cancel", cancel_pending=True)])
+    [res] = closer(e).settle()  # the run stays running but cancel_requested_at is recorded
+    assert res.status == "settled"
+    assert rid not in get_json(e.db.conn, CLOSURE_PENDING_KEY)
+
+
+def test_a_cancel_with_an_unparseable_body_stays_pending(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e, rid = _live_run_env(
+        tmp_path, fake_tools, [fr.fault(command="cancel", raw={"stdout": "not json"})]
+    )
+    [res] = closer(e).settle()
+    assert (res.status, res.detail) == ("pending", "run_cancel_unconfirmed")
+    assert rid in get_json(e.db.conn, CLOSURE_PENDING_KEY)
+
+
+def test_a_cancel_answer_without_a_recorded_request_stays_pending(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    body = {"schema_version": 1, "run": {"state": "running", "cancel_requested_at": None}}
+    e, rid = _live_run_env(
+        tmp_path, fake_tools, [fr.fault(command="cancel", raw={"stdout": json.dumps(body)})]
+    )
+    [res] = closer(e).settle()
+    assert (res.status, res.detail) == ("pending", "run_cancel_unconfirmed")
+
+
+def test_a_run_of_another_pull_request_with_our_labels_is_left_alone(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_env(tmp_path, fake_tools)
+    item, rid = e.new_round()
+    foreign = fr.run(
+        "rr-aaaaaaa6", pr="github.com/acme/widgets#99", labels=[f"rw-item={item}", "rw-round=1"]
+    )
+    e.rr.set_scenario(fr.world([foreign]))
+    close_pr(e)
+    assert closer(e).settle()[0].status == "settled"
+    assert calls(e.rr, "cancel") == []
+
+
+def test_a_job_found_by_key_without_the_pr_label_is_never_cancelled(env: Env) -> None:
+    assert env.jc is not None
+    item, rid = env.new_round()
+    key = f"review:{rid}:1"
+    other_pr = fj.job(
+        "jb-aaaaaa57",
+        status="queued",
+        unique_key=key,
+        labels=["owner=review-watch", f"rw-item={item}", "rw-round=1", "pr=github.com/acme/x#9"],
+    )
+    env.jc.set_scenario(fj.world([other_pr]))
+    close_pr(env)
+    assert closer(env).settle()[0].status == "settled"
+    assert calls(env.jc, "cancel") == []
+
+
+def test_a_job_that_is_still_starting_is_cancelled_on_closure(env: Env) -> None:
+    assert env.jc is not None
+    _, rid, job = launched_job(env)
+    env.jc.set_scenario(fj.world(overlay={job: fj.job_fields(status="starting")}))
+    close_pr(env)
+    [res] = closer(env).settle()
+    assert (res.round_id, res.status) == (rid, "settled")
+    assert job in " ".join(" ".join(c.argv) for c in calls(env.jc, "cancel"))
+
+
+def test_a_damaged_closure_list_is_an_error_not_an_empty_list(env: Env) -> None:
+    for damaged in ("not json", "[]", '"x"'):
+        env.db.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
+            (CLOSURE_PENDING_KEY, damaged, env.db.now()),
+        )
+        with pytest.raises(StoreCorrupt):
+            closer(env).pending()
+
+
+def test_closing_a_round_refuses_to_overwrite_a_damaged_closure_list(env: Env) -> None:
+    _, rid, _ = launched_job(env)
+    env.db.conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
+        (CLOSURE_PENDING_KEY, "[1]", env.db.now()),
+    )
+    with pytest.raises(StoreCorrupt):
+        close_pr(env)
+    assert row(env, rid)["state"] != "closed"  # nothing was half-written
+
+
+@pytest.mark.parametrize(
+    ("sha", "usable"),
+    [("a" * 40, True), ("b" * 64, True), ("a" * 41, False), ("A" * 40, False), ("a" * 39, False)],
+)
+def test_a_pr_read_accepts_a_40_or_64_digit_head(sha: str, usable: bool) -> None:
+    from review_watch import discover
+
+    got = discover._read_head({"head": {"sha": sha}})
+    assert got == (sha if usable else None)

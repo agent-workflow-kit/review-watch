@@ -80,7 +80,7 @@ _HOST_RE: Final = GRAMMARS["host"]
 _REPO_ID_RE: Final = re.compile(_HOST_RE.pattern + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
 _PR_RE: Final = re.compile(_REPO_ID_RE.pattern + r"#[1-9][0-9]{0,9}")
 _ACCOUNT_ID_RE: Final = re.compile(r"[A-Za-z0-9:/_=-]{1,128}")
-_SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
+_SHA_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _TS_RE: Final = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"

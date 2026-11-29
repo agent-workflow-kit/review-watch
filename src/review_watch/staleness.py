@@ -11,7 +11,7 @@ round of the PR, under that round's own lease and as one compare-and-set on ``st
   both moved) and the ``stale`` attention is queued in the same transaction (once per round);
 * ``stale`` returns to ``drafted`` (``anchor_restored``) only when the head equals the anchor
   *and* the base is not known to differ;
-* a ``queued`` round's ``head_sha`` follows the PR's head (no state change).
+* a ``queued`` round's ``head_sha`` and ``base_ref`` follow the PR's (no state change, no event).
 
 An unknown fact (a reply without a usable head or base) never marks a round stale, restores one
 or refreshes one: only a known difference acts, and a restore needs known equality. A round whose
@@ -45,7 +45,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -67,7 +67,7 @@ from .leases import (
 from .pollstate import get_json, put_json
 from .rounds import Attention, IllegalRoundTransition, Rounds
 from .sanitize import is_valid_id
-from .store import Store, StoreError
+from .store import Store, StoreCorrupt, StoreError
 
 __all__ = [
     "Applied",
@@ -90,6 +90,8 @@ _STALE_SENT: Final = (
     "SELECT 1 FROM events WHERE hook = 'post-attention' AND round_id = ?"
     " AND json_extract(data, '$.reason') = 'stale' LIMIT 1"
 )
+_META_GET: Final = "SELECT value FROM meta WHERE key = ?"
+_ROUND_PR_SQL: Final = "SELECT i.pr FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
 _RUN_LIVE: Final = frozenset({"running", "escalated"})
 _JOB_ENDED: Final = frozenset({"done", "failed", "canceled"})
 _JOB_QUEUED: Final = frozenset({"queued", "starting"})
@@ -130,7 +132,9 @@ def decide(
         same_base = anchor_base is None or (live_base is not None and live_base == anchor_base)
         return Decision("restore", "anchor_restored") if same_head and same_base else None
     if state == "queued":
-        if live_head is not None and live_head != anchor_head:
+        head_differs = live_head is not None and live_head != anchor_head
+        base_differs = live_base is not None and live_base != anchor_base
+        if head_differs or base_differs:
             return Decision("refresh")
     return None
 
@@ -138,7 +142,8 @@ def decide(
 @dataclass(frozen=True)
 class Applied:
     """One round the read changed (``kind``: ``stale``, ``restored``, ``refreshed``) or could not
-    be touched (``busy``: its lease or compare-and-set was lost; the next cycle looks again)."""
+    be touched (``busy``: its lease or compare-and-set was lost, or the store failed on it
+    (``reason`` ``store_error``); the next cycle looks again)."""
 
     round_id: str
     kind: str
@@ -157,10 +162,15 @@ def apply_pr_read(store: Store, leases: Leases, rounds: Rounds, read: PrRead) ->
         except LeaseHeld:
             out.append(Applied(round_id, "busy", "lease_held"))
             continue
+        except StoreError:  # a damaged lease row: this round only, the next PR is still read
+            out.append(Applied(round_id, "busy", "store_error"))
+            continue
         try:
             applied = _apply_one(store, leases, rounds, lease, round_id, read)
         except _BUSY:
             applied = Applied(round_id, "busy", "cas_lost")
+        except StoreError:
+            applied = Applied(round_id, "busy", "store_error")
         finally:
             leases.release(lease)
         if applied is not None:
@@ -179,12 +189,13 @@ def _apply_one(
     if decision is None:
         return None
     if decision.kind == "refresh":
+        updates: dict[str, str | int | None] = {}
+        if read.head_sha is not None and read.head_sha != head:
+            updates["head_sha"] = read.head_sha
+        if read.base_ref is not None and read.base_ref != base:
+            updates["base_ref"] = read.base_ref
         leases.commit_round(
-            round_id,
-            expected_rev=rev,
-            expected_state="queued",
-            updates={"head_sha": read.head_sha},
-            lease=lease,
+            round_id, expected_rev=rev, expected_state="queued", updates=updates, lease=lease
         )
         return Applied(round_id, "refreshed")
     if decision.kind == "restore":
@@ -245,6 +256,7 @@ class _Row:
     attempt: int
     job_id: str | None
     run_id: str | None
+    pr: str
 
 
 def _doc(text: str) -> dict[str, Any] | None:
@@ -274,15 +286,29 @@ class Closer:
     # -- public ----------------------------------------------------------------------------
 
     def pending(self) -> list[str]:
-        doc = get_json(self.store.conn, CLOSURE_PENDING_KEY)
-        if not isinstance(doc, dict):
+        found = self.store.conn.execute(_META_GET, (CLOSURE_PENDING_KEY,)).fetchone()
+        if found is None:
             return []
+        try:
+            doc = json.loads(found[0])
+        except (ValueError, TypeError, RecursionError):
+            doc = None
+        if not isinstance(doc, dict):  # present but damaged: never read as "nothing to settle"
+            raise StoreCorrupt(f"the {CLOSURE_PENDING_KEY} meta value is damaged")
         return sorted(k for k in doc if is_valid_id("round_id", k))
 
-    def settle(self, *, should_stop: Callable[[], bool] | None = None) -> list[Settlement]:
-        """Settle every pending closure; never raises for one round's trouble."""
+    def settle(
+        self,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+        only: Collection[str] | None = None,
+    ) -> list[Settlement]:
+        """Settle every pending closure (those in ``only`` when given); never raises for one
+        round's trouble."""
         out: list[Settlement] = []
         for round_id in self.pending():
+            if only is not None and round_id not in only:
+                continue
             if should_stop is not None and should_stop():
                 break
             out.append(self.settle_round(round_id))
@@ -332,7 +358,10 @@ class Closer:
         found = self.store.conn.execute(_ROUND_SQL, (round_id,)).fetchone()
         if found is None or found[3] != "closed":
             return None  # never cancel for a round that is not closed
-        return _Row(found[0], found[1], found[2], found[8], found[9], found[10])
+        owner = self.store.conn.execute(_ROUND_PR_SQL, (round_id,)).fetchone()
+        if owner is None:
+            return None
+        return _Row(found[0], found[1], found[2], found[8], found[9], found[10], owner[0])
 
     def _settle_held(self, round_id: str, lease: Lease, cancel: threading.Event) -> Settlement:
         row = self._load(round_id)
@@ -403,7 +432,12 @@ class Closer:
                 if doc is None or not is_valid_id("job_id", doc.get("id")):
                     raise _Pending("job_lookup_failed")
                 labels = doc.get("labels")
-                mine = {"owner=review-watch", f"rw-item={row.item_id}", f"rw-round={row.n}"}
+                mine = {
+                    "owner=review-watch",
+                    f"rw-item={row.item_id}",
+                    f"rw-round={row.n}",
+                    f"pr={row.pr}",
+                }
                 if doc.get("unique_key") != key or not isinstance(labels, list):
                     raise _Pending("job_lookup_invalid")
                 if mine <= set(labels) and str(doc["id"]) not in ids:
@@ -476,6 +510,8 @@ class Closer:
                 or number not in labels
             ):
                 raise _Pending("run_lookup_invalid")
+            if "pr" in r and r["pr"] != row.pr:
+                continue  # a run of another pull request with the same labels is not ours
             seen.add(r["run_id"])
             state = r.get("state")
             if state in _RUN_LIVE:
@@ -490,9 +526,28 @@ class Closer:
         return found_live
 
     def _cancel_run(self, run_id: str, lease: Lease, cancel: threading.Event) -> None:
-        res = self._call(lease, cancel, "review-run", ["cancel", run_id, "--actor", ACTOR])
-        if not (res.ok or res.returncode == 10):  # 10: the run is gone
+        res = self._call(
+            lease, cancel, "review-run", ["cancel", run_id, "--json", "--actor", ACTOR]
+        )
+        if res.returncode == 10:  # the run is gone
+            return
+        if not res.ok:
             raise _Pending("run_cancel_failed")
+        doc = _doc(res.stdout)
+        run = doc.get("run") if doc is not None else None
+        if not isinstance(run, dict) or not _cancel_landed(run):
+            # exit 0 is not proof: a runner that outlives cancel's wait leaves the run running
+            raise _Pending("run_cancel_unconfirmed")
+
+
+def _cancel_landed(run: dict[str, Any]) -> bool:
+    """The run ended, the cancel is recorded on it, or it is finishing on its own (``finalize``
+    is only waited for by cancel)."""
+    return (
+        run.get("state") in ("done", "failed")
+        or run.get("cancel_requested_at") is not None
+        or run.get("phase") == "finalize"
+    )
 
 
 def _refusal_reason(text: str) -> str | None:

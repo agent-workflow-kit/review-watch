@@ -57,6 +57,7 @@ LEASE_NAME: Final = "poll"
 ERROR_MESSAGE_MAX: Final = 256
 MAX_EVENT_LINES: Final = 40
 _QUEUED: Final = "SELECT count(*) FROM rounds WHERE state = 'queued'"
+_ROUND_PR: Final = "SELECT i.id, i.pr FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
 _ACTIVE_PRS: Final = (
     "SELECT DISTINCT i.pr_id, i.pr FROM items i JOIN rounds r ON r.item_id = i.id"
     " WHERE r.state IN ('queued', 'running', 'escalated', 'drafted', 'stale', 'posting')"
@@ -98,6 +99,7 @@ class Recorded:
     paused: dict[str, float] = field(default_factory=dict)
     new_pauses: dict[str, float] = field(default_factory=dict)
     health_expired: bool = False
+    health: discover.CycleHealth | None = None
 
 
 def _entry(
@@ -149,7 +151,7 @@ def discover_and_record(
             health.note_failure(host, "rate_limited", max(0.0, until - now_epoch))
 
     found = discover.discover(cmd, settings.hosts, scope, repo=repo, health=health, cancel=cancel)
-    rec = Recorded(started, version, found, paused=paused)
+    rec = Recorded(started, version, found, paused=paused, health=health)
     # A pre-paused host was not asked: say why, and do not earn it a longer pause.
     failures = tuple(
         replace(f, message="paused after a rate limit; the pause has not ended")
@@ -365,6 +367,10 @@ def _check_active(
                 rec.restored += 1
             elif applied.kind == "busy":
                 rec.busy_rounds += 1
+                if applied.reason == "store_error":  # the round could not be read or written
+                    rec.errors.append(
+                        _entry(host, pr, "store_error", "the store failed on a round")
+                    )
     if cancel.is_set():
         guard()
         raise _lost(cancel)
@@ -581,8 +587,10 @@ def run_poll(
     clocks: Clocks | None = None,
     cancel: threading.Event | None = None,
     heartbeat_interval: float = 60.0,
+    no_start: bool = True,
 ) -> tuple[dict[str, Any], Recorded | None]:
-    """One ``poll --no-start`` cycle on an open writable store. Returns the report (and what was
+    """One ``poll --no-start`` cycle on an open writable store (``no_start=False``: the settling
+    step of the full cycle, which only #28 wires to the command). Returns the report (and what was
     recorded; None for ``already_running``). Raises ``CliError`` for the exit 12 cases."""
     clocks = clocks or Clocks()
     cancel = cancel or threading.Event()
@@ -604,7 +612,7 @@ def run_poll(
     )
     beat.start()
     try:
-        return _cycle(settings, store, leases, lease, repo, clocks, cancel, writer)
+        return _cycle(settings, store, leases, lease, repo, clocks, cancel, writer, no_start)
     finally:
         beat.stop()
         leases.release(lease)
@@ -616,9 +624,12 @@ def _settle_closures(
     settings: Settings,
     cancel: threading.Event,
     guard: Callable[[], None],
+    rec: Recorded,
+    repo: str | None,
 ) -> None:
     """Cancel the jobs and runs of rounds closed with their PR (this cycle's or an earlier one's).
-    A failure leaves the round pending; the next cycle retries."""
+    ``repo`` limits it to the rounds of that repo; the poll deadline stops it between rounds. A
+    failure leaves the round pending (a ``warning`` event says so); the next cycle retries."""
     closer = staleness.Closer(
         store,
         leases,
@@ -634,7 +645,36 @@ def _settle_closures(
         ),
     )
     guard()
-    closer.settle(should_stop=cancel.is_set)
+    only: set[str] | None = None
+    if repo is not None:
+        wanted = discover.ascii_lower(repo)
+        only = set()
+        for round_id in closer.pending():
+            found = store.conn.execute(_ROUND_PR, (round_id,)).fetchone()
+            if found is not None and discover.ascii_lower(found[1].rpartition("#")[0]) == wanted:
+                only.add(round_id)
+
+    def should_stop() -> bool:
+        return cancel.is_set() or (rec.health is not None and rec.health.expired())
+
+    for result in closer.settle(should_stop=should_stop, only=only):
+        if result.status in ("pending", "busy"):
+            guard()
+            _warn_closure(store, result)
+    if rec.health is not None:
+        rec.health_expired = rec.health.expired()
+
+
+def _warn_closure(store: Store, result: staleness.Settlement) -> None:
+    """One ``warning`` event for a closure that is not settled yet (ids and enums only)."""
+    found = store.conn.execute(_ROUND_PR, (result.round_id,)).fetchone()
+    if found is None:
+        return
+    data: dict[str, Any] = {"code": f"closure_{result.status}", "round": result.round_id}
+    data["pr"] = found[1]
+    if result.detail is not None:
+        data["key"] = result.detail
+    store.append_event(found[0], "warning", data, round_id=result.round_id, level="warn")
 
 
 def _cycle(
@@ -646,6 +686,7 @@ def _cycle(
     clocks: Clocks,
     cancel: threading.Event,
     writer: LogWriter,
+    no_start: bool,
 ) -> tuple[dict[str, Any], Recorded | None]:
     def guard() -> None:
         leases.ensure_held(lease)
@@ -659,7 +700,10 @@ def _cycle(
         cancel=cancel,
         guard=guard,
     )
-    _settle_closures(store, leases, settings, cancel, guard)
+    if not no_start:
+        # ``--no-start`` is the preview: it records closures but cancels nothing. The full cycle
+        # (TODO(#28)) is what settles them.
+        _settle_closures(store, leases, settings, cancel, guard, rec, repo)
     queued = int(store.conn.execute(_QUEUED).fetchone()[0])
     report = build_report(rec, clocks.now(), queued, deadline_hit=_deadline_hit(rec))
     persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction

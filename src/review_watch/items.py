@@ -873,12 +873,14 @@ class Items:
         found = self.conn.execute(_META_GET, (CLOSURE_PENDING_KEY,)).fetchone()
         pending: dict[str, Any] = {}
         if found is not None:
+            # A damaged list would lose the rounds already on it (and their live jobs): refuse.
             try:
                 loaded = json.loads(found[0])
             except ValueError:
                 loaded = None
-            if isinstance(loaded, dict):
-                pending = loaded
+            if not isinstance(loaded, dict):
+                raise StoreCorrupt(f"the {CLOSURE_PENDING_KEY} meta value is damaged")
+            pending = loaded
         pending[round_id] = stamp
         self.conn.execute(
             _META_PUT,
