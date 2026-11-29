@@ -138,6 +138,7 @@ TERMINAL_STATES: Final = frozenset({"posted", "failed", "rejected", "closed"})
 QUEUE_REASONS: Final = frozenset(
     {"waiting_slot", "daily_limit", "held", "submit_failed", "retry_wait"}
 )
+_SWITCHABLE: Final = frozenset({"waiting_slot", "daily_limit"})
 TRIGGERS: Final = frozenset({"first_sight", "new_request", "re_request", "skip_cleared", "rerun"})
 STALE_REASONS: Final = frozenset({"stale_head", "retargeted"})
 CLOSED_REASONS: Final = frozenset({"pr_closed", "pr_merged", "superseded"})
@@ -821,6 +822,28 @@ class Rounds:
             )
         return RoundChange(round_id, row.item_id, expect_state, to, cause, new_rev, item_change)
 
+    def set_queue_reason(
+        self, round_id: str, reason: str, *, expect_rev: int, lease: Lease | None = None
+    ) -> RoundRow | None:
+        """Switch a queued round between ``waiting_slot`` and ``daily_limit`` (the daily limit's
+        recompute, #25). A change of the column inside ``queued``: no state event.
+
+        Only those two reasons are ever switched; ``held``, ``submit_failed`` and ``retry_wait``
+        take precedence and are never touched (None is returned for such a round, or one that
+        is no longer queued). :class:`CasLost` when ``expect_rev`` is stale."""
+        if reason not in _SWITCHABLE:
+            raise StoreInputError("queue_reason can only switch to waiting_slot or daily_limit")
+        with self.store.transaction():
+            row = self.get(round_id)
+            if row.state != "queued" or row.queue_reason not in _SWITCHABLE:
+                return None
+            self.leases.commit_round(
+                round_id, expected_rev=expect_rev, expected_state="queued",
+                updates={"queue_reason": reason}, lease=lease,
+            )  # fmt: skip
+            self._settle(round_id, row.updated_at)
+            return self.get(round_id)
+
     def _settle(self, round_id: str, stamp: str) -> str:
         """The round's ``updated_at`` after a commit, never earlier than ``stamp`` (the commit
         takes the lease clock, which may have stepped back); returns the stamp the event uses."""
@@ -938,7 +961,7 @@ class Rounds:
         ``waiting_slot``, a change of the column inside ``queued``, which no writer has yet);
         ``pr_closed`` and ``pr_merged`` arrive through :meth:`Items.close_pr` (#24), which
         closes the item and its rounds together, so this writer is not the path for them;
-        todo(#25): the daily limit recomputes ``queue_reason`` (``daily_limit``) each cycle.
+        the daily limit recomputes ``queue_reason`` with :meth:`set_queue_reason` (#25).
         """
         if to != "posted":
             return None
