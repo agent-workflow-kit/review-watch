@@ -178,7 +178,9 @@ def test_a_pending_closure_is_logged_as_a_warning_with_ids_and_enums_only(
     full_cycle(rw)
     with Store.open() as store:
         rows = store.conn.execute(
-            "SELECT level, data FROM events WHERE kind = 'warning' AND round_id = ?", (rid,)
+            "SELECT level, data FROM events WHERE kind = 'warning' AND round_id = ?"
+            " AND json_extract(data, '$.code') LIKE 'closure_%'",
+            (rid,),
         ).fetchall()
     assert len(rows) == 1 and rows[0][0] == "warn"
     assert json.loads(rows[0][1]) == {
@@ -199,7 +201,9 @@ def test_a_busy_closure_is_logged_as_a_warning(fake_tools: Toolbox, rw: Cli) -> 
     assert cancel_calls(jc) == []
     with Store.open() as store:
         (data,) = store.conn.execute(
-            "SELECT data FROM events WHERE kind = 'warning' AND round_id = ?", (rid,)
+            "SELECT data FROM events WHERE kind = 'warning' AND round_id = ?"
+            " AND json_extract(data, '$.code') LIKE 'closure_%'",
+            (rid,),
         ).fetchone()
     assert json.loads(data)["code"] == "closure_busy"
 

@@ -62,11 +62,9 @@ Seam for #15 (items, instances, transitions in the store):
   never snapshotted again, ``snapshots.PERMANENT_SKIPS``); ``open`` -> ``open`` (never clearing
   ``hook_veto``); ``undecided`` -> change no item and create none. An item with a round is never
   moved to ``skipped`` by this module's result: the interface only has ``open`` -> ``skipped``.
-- todo(#15): record the snapshot attempt for an undecided result so it does not starve
-  max_snapshots: set ``last_snapshot_at`` for an existing item (it then leaves the changed and
-  recheck classes until due) and store a failure-like marker for a brand-new candidate (it sorts
-  behind never-attempted candidates, as a snapshot failure does). Optional hardening: pin an
-  author's login to their account id at first sight, so a recycled login cannot match.
+- The snapshot attempt of an undecided result is recorded by ``items.Items.apply_snapshot`` (so it
+  does not starve ``max_snapshots``). Not done, optional hardening: pin an author's login to their
+  account id at first sight, so a recycled login cannot match.
 - Re-apply scope to ``taken.snapshot.repo`` when ``taken.renamed`` before acting on a decision.
 - ``SkipConfig.fingerprint`` changes exactly when a trust input changes (a new trusted login or
   id, the mode). Store it, and whenever the stored one differs from the current one set
