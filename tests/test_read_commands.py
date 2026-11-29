@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import time
+import types
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from review_watch import pollstate
+from review_watch import pollstate, readcmds, views
 from review_watch.store import Store
 from tests.pollharness import Cli, add_item, add_round, write_config
 from tests.schema_helpers import assert_valid
@@ -66,7 +71,7 @@ def listed(rw: Cli, *argv: str) -> list[dict[str, Any]]:
     return doc["items"]  # type: ignore[no-any-return]
 
 
-# --- a missing or foreign store, never a write ---------------------------------------------------
+# --- a missing or foreign store, never a write -----------------------------------------------
 
 
 @pytest.mark.parametrize("argv", [["list"], ["status"], ["show", "rw-aaaaaaaa"]])
@@ -93,6 +98,56 @@ def test_read_commands_never_write(
     assert code == 0
 
 
+# --- one consistent view ---------------------------------------------------------------------
+
+
+def test_a_read_snapshot_hides_a_concurrent_commit_until_it_ends() -> None:
+    with Store.open() as store:
+        add_item(store.conn, 1)
+    with Store.open(readonly=True) as reader:
+        with reader.read_snapshot():
+            assert reader.conn.execute("SELECT count(*) FROM items").fetchone()[0] == 1
+            with Store.open() as writer:
+                add_item(writer.conn, 2)
+            assert reader.conn.execute("SELECT count(*) FROM items").fetchone()[0] == 1
+        assert not reader.conn.in_transaction
+        assert reader.conn.execute("SELECT count(*) FROM items").fetchone()[0] == 2
+
+
+def test_list_reads_one_snapshot_while_a_writer_commits(
+    rw: Cli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Store.open() as store:
+        iid = add_item(store.conn, 1)
+        add_round(store.conn, iid, 1, state="drafted")
+    real = views.item_by_id
+
+    def racing(conn: Any, item_id: str) -> Any:
+        with Store.open() as writer:  # commits between the item query and the round query
+            writer.conn.execute("UPDATE rounds SET state = 'posted' WHERE item_id = ?", (item_id,))
+        return real(conn, item_id)
+
+    monkeypatch.setattr(views, "item_by_id", racing)
+    items = listed(rw, "--state", "drafted")
+    assert [i["latest_round"]["state"] for i in items] == ["drafted"]
+
+
+@pytest.mark.parametrize("argv", [["list"], ["status"], ["show", "rw-aaaaaaab"]])
+def test_every_read_command_reads_inside_one_snapshot(
+    rw: Cli, seeded: dict[str, str], argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered: list[bool] = []
+    real = Store.read_snapshot
+
+    def spy(self: Store) -> Any:
+        entered.append(True)
+        return real(self)
+
+    monkeypatch.setattr(Store, "read_snapshot", spy)
+    assert rw(*argv, "--json")[0] == 0
+    assert entered == [True]
+
+
 # --- list ------------------------------------------------------------------------------------
 
 
@@ -114,7 +169,7 @@ def test_skipped_items_need_all_or_the_state(rw: Cli, seeded: dict[str, str]) ->
 def test_state_matches_the_item_or_the_latest_round(rw: Cli, seeded: dict[str, str]) -> None:
     both = listed(rw, "--state", "drafted", "--state", "posted")
     assert [i["id"] for i in both] == [seeded["drafted"], seeded["posted"]]
-    # `open` is an item state: the seven items that are open
+    # `open` is an item state: the eight items that are open
     assert len(listed(rw, "--state", "open")) == 8
     with_round_state = listed(rw, "--state", "failed")
     assert [i["id"] for i in with_round_state] == [seeded["failed"]]
@@ -365,13 +420,28 @@ def test_status_counts_per_state_reason_and_waiting(rw: Cli, seeded: dict[str, s
     assert doc["unmatched_repo_keys"] == []
 
 
-def test_status_counts_every_skip_reason_including_a_newer_one(rw: Cli) -> None:
+def test_status_counts_every_known_skip_reason(rw: Cli) -> None:
     with Store.open() as store:
         add_item(store.conn, 1, state="skipped", skip_reason="hook_veto")
         add_item(store.conn, 2, state="skipped", skip_reason="hook_veto")
         add_item(store.conn, 3, state="skipped", skip_reason="author_rule")
     got = status(rw)["skipped"]
     assert (got["hook_veto"], got["author_rule"]) == (2, 1)
+
+
+def test_an_unknown_skip_reason_is_not_counted_and_status_stays_schema_valid(rw: Cli) -> None:
+    with Store.open() as store:
+        iid = add_item(store.conn, 1, state="skipped", skip_reason="from_the_future")
+        add_item(store.conn, 2, state="skipped", skip_reason="draft")
+    doc = status(rw)  # validates against schemas/cli/status.json
+    assert "from_the_future" not in doc["skipped"]
+    assert doc["skipped"]["draft"] == 1
+    assert sum(doc["skipped"].values()) == 1
+    # list and show print the stored value unchanged (outside the schema's enum, so unvalidated)
+    _, doc = rw.json("list", "--state", "skipped")
+    assert [i["skip_reason"] for i in doc["items"]] == ["from_the_future", "draft"]
+    _, doc = rw.json("show", iid)
+    assert doc["item"]["skip_reason"] == "from_the_future"
 
 
 def test_today_counts_the_first_start_of_each_round(
@@ -453,6 +523,15 @@ def test_a_damaged_last_poll_document_is_dropped(rw: Cli) -> None:
     assert status(rw)["last_poll"] is None
 
 
+def test_damaged_undecided_counts_are_dropped(rw: Cli) -> None:
+    bad = {"negative_one": -3, "a_bool": True, "a_float": 1.5, "a_string": "4", "fine_one": 2}
+    with Store.open() as store:
+        seed_poll(store, undecided=bad)
+    _, human, _ = rw("status")
+    lines = [line for line in human.splitlines() if line.startswith("undecided")]
+    assert lines == ["undecided (fine_one): 2"]
+
+
 def test_unmatched_repo_keys(rw: Cli, config: Path) -> None:
     config.write_text(
         "hosts:\n  - github.com\n  - gitlab.com\nrepos:\n  github.com/acme/seen: {}\n"
@@ -485,3 +564,193 @@ def test_status_human_output(rw: Cli, seeded: dict[str, str]) -> None:
     code, out, err = rw("status")
     assert code == 0 and err == ""
     assert "gatectl: not_configured" in out and "last poll: never" in out
+
+
+# --- the local day of status.today -----------------------------------------------------------
+
+
+def epoch(text: str) -> float:
+    return datetime.fromisoformat(text).replace(tzinfo=UTC).timestamp()
+
+
+@pytest.fixture
+def machine_zone() -> Iterator[None]:
+    """Run with a machine zone the test chooses; the zone is restored afterwards."""
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ["TZ"]
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("now", "midnight"),
+    [
+        ("2026-03-08T22:00:00", "2026-03-08T05:00:00.000000Z"),  # the day the clocks go forward
+        ("2026-03-08T03:00:00", "2026-03-07T05:00:00.000000Z"),  # still before that day's midnight
+        ("2026-11-01T18:00:00", "2026-11-01T04:00:00.000000Z"),  # the day the clocks go back
+        ("2026-11-02T10:00:00", "2026-11-02T05:00:00.000000Z"),
+    ],
+)
+@pytest.mark.usefixtures("machine_zone")
+def test_the_day_starts_at_local_midnight_on_dst_change_days_without_a_zone(
+    now: str, midnight: str
+) -> None:
+    assert views.day_start(epoch(now), None) == midnight
+
+
+@pytest.mark.parametrize(
+    ("now", "midnight"),
+    [
+        ("2026-03-08T22:00:00", "2026-03-08T05:00:00.000000Z"),
+        ("2026-11-01T18:00:00", "2026-11-01T04:00:00.000000Z"),
+    ],
+)
+def test_the_day_starts_at_local_midnight_on_dst_change_days_with_a_zone(
+    now: str, midnight: str
+) -> None:
+    assert views.day_start(epoch(now), "America/New_York") == midnight
+
+
+@pytest.mark.usefixtures("machine_zone")
+def test_an_unknown_limits_timezone_falls_back_to_the_machine_zone_across_a_dst_change() -> None:
+    assert (
+        views.day_start(epoch("2026-03-08T22:00:00"), "Nope/Zone") == "2026-03-08T05:00:00.000000Z"
+    )
+
+
+@pytest.mark.parametrize(
+    ("zone", "now", "midnight"),
+    [
+        ("America/New_York", "2027-01-15T15:00:00", "2027-01-15T05:00:00"),  # west of UTC
+        ("Pacific/Auckland", "2027-01-15T15:00:00", "2027-01-15T11:00:00"),  # east of UTC
+    ],
+)
+def test_today_counts_from_local_midnight_not_utc_midnight(
+    rw: Cli,
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zone: str,
+    now: str,
+    midnight: str,
+) -> None:
+    config.write_text(f"hosts:\n  - github.com\nlimits:\n  timezone: {zone}\n", encoding="utf-8")
+    monkeypatch.setattr(readcmds, "time", types.SimpleNamespace(time=lambda: epoch(now)))
+    mid = datetime.fromisoformat(midnight).replace(tzinfo=UTC)
+    with Store.open() as store:
+        for n, delta in ((1, -1), (2, 0), (3, 1)):  # 1 s before, at and 1 s after local midnight
+            iid = add_item(store.conn, n)
+            rid = add_round(store.conn, iid, 1, state="running")
+            stamp = (mid.timestamp() + delta).__int__()
+            ts = datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+            store.conn.execute(
+                "INSERT INTO events (ts, item_id, round_id, kind, level, data)"
+                " VALUES (?, ?, ?, 'round_state', 'info', ?)",
+                (ts, iid, rid, json.dumps({"from": "queued", "to": "running"})),
+            )
+    assert status(rw)["today"]["rounds_started"] == 2
+
+
+# --- show prints every documented field (human output) ---------------------------------------
+
+
+def test_show_human_prints_tier_reasons_gates_stale_head_and_hooks(
+    rw: Cli, seeded: dict[str, str]
+) -> None:
+    gate = {
+        "policy": "default", "decision_id": None, "decision": "approve", "enforced": False,
+        "state": "shadow", "warnings": [], "error": None, "attempts": 1, "outcome": None,
+        "checked_at": stamp(5),
+    }  # fmt: skip
+    gates = {"post_gate": gate, "approve_gate": {**gate, "state": "off", "decision": None}}
+    iid = seeded["stale"]
+    with Store.open() as store:
+        store.conn.execute(
+            "UPDATE rounds SET tier_reasons = ?, gate_records = ?, stale_head_sha = ?,"
+            " stale_since = ? WHERE item_id = ?",
+            (
+                json.dumps(["sensitive_path", "lines_high"]),
+                json.dumps(gates),
+                "b" * 40,
+                stamp(7),
+                iid,
+            ),
+        )
+        for name, code in (("post-draft", 0), ("bad\x1b[2Jhook", 3)):
+            store.append_event(
+                iid,
+                "hook_result",
+                {"hook": name, "exit_code": code, "duration_ms": 12, "timed_out": code == 3,
+                 "decision_ids": []},
+                round_id=f"{iid}#1",
+            )  # fmt: skip
+    code, out, _ = rw("show", iid)
+    assert code == 0
+    assert "  tier reasons: sensitive_path, lines_high" in out
+    assert f"  stale head: {'b' * 40}  since: {stamp(7)}" in out
+    assert "  post gate: default, shadow, decision approve" in out
+    assert "  approve gate: default, off, decision none" in out
+    assert "  hook post-draft: exit 0, 12 ms" in out
+    assert "exit 3, timed out, 12 ms" in out
+    assert "\x1b" not in out and "<U+001B>" in out
+
+
+def test_show_human_bounds_the_hook_lines(rw: Cli, seeded: dict[str, str]) -> None:
+    iid = seeded["drafted"]
+    with Store.open() as store:
+        for n in range(30):
+            store.append_event(
+                iid, "hook_result",
+                {"hook": f"h{n}", "exit_code": 0, "duration_ms": 1, "timed_out": False,
+                 "decision_ids": []},
+                round_id=f"{iid}#1",
+            )  # fmt: skip
+    _, out, _ = rw("show", iid)
+    assert out.count("  hook h") == 20 and "... and 10 more hooks" in out
+
+
+def test_show_human_caps_a_huge_untrusted_field(rw: Cli, seeded: dict[str, str]) -> None:
+    with Store.open() as store:
+        store.conn.execute(
+            "UPDATE rounds SET base_ref = ?, reject_reason = ? WHERE item_id = ?",
+            ("b" * 100000, "r" * 100000, seeded["rejected"]),
+        )
+    _, out, _ = rw("show", seeded["rejected"])
+    assert len(out) < 2000 and out.count("…") == 2
+    _, doc = rw.json("show", seeded["rejected"])
+    assert len(doc["round"]["base_ref"]) == 100000  # JSON carries it verbatim
+
+
+# --- read-only all the way down --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("argv", "target"),
+    [(["list"], "list_items"), (["show", "rw-aaaaaaab"], "item_by_id"), (["status"], "counts")],
+)
+def test_the_read_commands_connection_rejects_a_raw_write(
+    rw: Cli, seeded: dict[str, str], argv: list[str], target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = getattr(views, target)
+    rejected: list[str] = []
+
+    def probe(conn: sqlite3.Connection, *args: Any) -> Any:
+        for sql in (
+            "INSERT INTO meta (key, value, updated_at) VALUES ('x', '1', '2026')",
+            "UPDATE items SET state = 'closed'",
+        ):
+            try:
+                conn.execute(sql)
+            except sqlite3.OperationalError as error:
+                rejected.append(str(error))
+        return real(conn, *args)
+
+    monkeypatch.setattr(views, target, probe)
+    assert rw(*argv, "--json")[0] == 0
+    assert rejected and all("readonly" in r for r in rejected)

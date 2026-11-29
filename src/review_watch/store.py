@@ -1149,6 +1149,25 @@ class Store:
                 raise _wrap_operational(error) from error
             raise
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """One deferred read transaction: every read inside sees the same committed state, so a
+        concurrent writer cannot split a multi-read view (``list``, ``show``, ``status``).
+        Joins an open transaction; never writes, always ends with a rollback."""
+        conn = self.conn
+        if conn.in_transaction:
+            yield
+            return
+        try:
+            conn.execute("BEGIN")
+        except sqlite3.OperationalError as error:
+            raise _wrap_operational(error) from error
+        try:
+            yield
+        finally:
+            if conn.in_transaction:
+                conn.execute(_ROLLBACK)
+
     def _now(self) -> str:
         return check_ts(self._clock())
 

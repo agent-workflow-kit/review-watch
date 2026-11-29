@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from review_watch import pollstate
+from review_watch import discover, pollstate
 from review_watch.store import Store
 
 
@@ -59,3 +59,53 @@ def test_unmatched_keys_follow_the_discovery_rules() -> None:
     # b.example was never listed completely; c.example is not configured
     assert got == ["a.example/x/typo", "c.example/p/q"]
     assert pollstate.unmatched_repo_keys(keys[:2], ["a.example"], None, now) == []
+
+
+def test_a_pause_further_away_than_a_retry_after_can_be_is_damaged() -> None:
+    now = 1000.0
+    cap = discover.MAX_RETRY_AFTER
+    with Store.open() as store:
+        doc = {
+            "kept.example": now + cap,  # the longest pause a host can earn
+            "far.example": now + cap + 1,  # a clock that stepped back, or a damaged value
+            "huge.example": now + 1e11,
+        }
+        store.conn.execute(
+            "INSERT INTO meta (key, value, updated_at) VALUES ('host_pause', ?, ?)",
+            (json.dumps(doc), store.now()),
+        )
+        assert pollstate.load_pauses(store.conn, now) == {"kept.example": now + cap}
+
+
+def test_a_future_seen_stamp_does_not_defeat_the_window() -> None:
+    now = 100.0
+    slack = pollstate.SEEN_FUTURE_SLACK_SECONDS
+    old = {
+        "repos": {"h.example/a/b": now + slack, "h.example/a/c": now + slack + 1.0},
+        "complete_hosts": {"h.example": now + 1e9},
+    }
+    merged = pollstate.merge_seen(old, {}, {}, now)
+    assert merged["repos"] == {"h.example/a/b": now + slack}  # within the clock-skew slack
+    assert merged["complete_hosts"] == {}
+
+
+def test_a_future_seen_stamp_does_not_hide_an_unmatched_key() -> None:
+    now = 1000.0
+    far = now + 1e9
+    keys = ["a.example/x/typo"]
+    seen = {"repos": {"a.example/x/typo": far}, "complete_hosts": {"a.example": now}}
+    assert pollstate.unmatched_repo_keys(keys, ["a.example"], seen, now) == keys
+    # a complete-listing stamp from the future proves nothing either: nothing is reported
+    seen = {"repos": {}, "complete_hosts": {"a.example": far}}
+    assert pollstate.unmatched_repo_keys(keys, ["a.example"], seen, now) == []
+
+
+def test_a_stored_document_never_goes_back_in_time() -> None:
+    with Store.open() as store:
+        pollstate.put_json(store.conn, "x", {"v": 1}, "2026-10-02T09:00:05.000000Z")
+        pollstate.put_json(store.conn, "x", {"v": 2}, "2026-10-02T09:00:01.000000Z")
+        value, at = store.conn.execute(
+            "SELECT value, updated_at FROM meta WHERE key='x'"
+        ).fetchone()
+        assert json.loads(value) == {"v": 2}  # the value is the latest write
+        assert at == "2026-10-02T09:00:05.000000Z"  # the stamp is the latest time

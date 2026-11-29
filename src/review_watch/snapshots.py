@@ -22,8 +22,8 @@ Two clocks: ``now`` (and ``last_snapshot_at``, ``last_failed_at``) is wall-clock
 the deadline is the monotonic clock of ``CycleHealth``.
 
 It reads and writes no state. The stored view (:class:`KnownPr`, :class:`KnownItem`) is built by
-the caller from the store (todo(#15)); skip rules read the returned snapshots (todo(#14)); the
-poll report and the cycle record are todo(#16).
+the caller from the store (``items.py``); the skip rules read the returned snapshots
+(``skiprules.py``); ``poll.py`` takes them and reports the cycle.
 """
 
 from __future__ import annotations

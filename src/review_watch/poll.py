@@ -196,15 +196,25 @@ def discover_and_record(
                 rec.errors.append(_entry(hs.host, pr, discover.CONTRACT_MISMATCH, text))
                 continue
             _count(rec, who, outcome)
-        blocked = health.blocked_code(hs.host)
-        if blocked is not None and not rec.host_errors.get(hs.host):
-            rec.host_errors[hs.host] = blocked
-        if hs.retry_after is not None and hs.host not in paused:
-            rec.new_pauses[hs.host] = now_epoch + hs.retry_after
 
     _check_unlisted(store, items, settings, found.listings, repo, cmd, health, cancel, guard, rec)
+    # A host that blocked itself (a rate limit or timeouts) in the snapshots or in the closure
+    # reads is a host error, and a rate limit's retry_after is a pause for the next cycles.
+    for listing in found.listings:
+        _note_blocked(rec, health, listing.host, paused, now_epoch)
     rec.health_expired = health.expired()
     return rec
+
+
+def _note_blocked(
+    rec: Recorded, health: discover.CycleHealth, host: str, paused: dict[str, float], now: float
+) -> None:
+    blocked = health.blocked_code(host)
+    if blocked is not None and not rec.host_errors.get(host):
+        rec.host_errors[host] = blocked
+    retry_after = health.blocked_retry_after(host)
+    if retry_after is not None and host not in paused:
+        rec.new_pauses[host] = now + retry_after
 
 
 def _count(rec: Recorded, who: Identity, outcome: SnapshotOutcome) -> None:
@@ -245,10 +255,13 @@ def _check_unlisted(
         for pr_id, pr in due:
             if wanted is not None and discover.ascii_lower(pr.rpartition("#")[0]) != wanted:
                 continue
+            if cancel.is_set():
+                guard()
+                raise _lost(cancel)
             if health.expired():
                 rec.checks_deadline_hit = True
                 return
-            if health.skipped(listing.host) or cancel.is_set():
+            if health.skipped(listing.host):
                 break
             guard()
             got = discover.fetch_pr_read(cmd, pr, pr_id, health=health, cancel=cancel)
@@ -256,6 +269,7 @@ def _check_unlisted(
                 if got.cancelled:
                     guard()
                     raise _lost(cancel)
+                guard()
                 items.record_pr_read_failure(pr_id, got.code)
                 rec.errors.append(_entry(listing.host, pr, got.code, got.message))
                 if got.code in snapshots.HOST_PAUSE_CODES:
@@ -263,11 +277,15 @@ def _check_unlisted(
                     break
                 continue
             assert isinstance(got, PrRead)
+            guard()
             changes = items.record_pr_read(pr_id, got.state)
             for change in changes:
                 rec.changes.append(change)
                 if change.to_state == "closed":
                     rec.closed += 1
+    if cancel.is_set():  # cancelled during the last read: the cycle is not complete
+        guard()
+        raise _lost(cancel)
 
 
 # --- the report ---------------------------------------------------------------------------
@@ -349,12 +367,22 @@ def _already_running(clocks: Clocks) -> dict[str, Any]:
 # --- persistence and the log --------------------------------------------------------------
 
 
-def persist(store: Store, rec: Recorded, report: dict[str, Any], clocks: Clocks) -> None:
-    """Everything ``status`` and the next cycle read, in one transaction."""
+def persist(
+    store: Store,
+    rec: Recorded,
+    report: dict[str, Any],
+    clocks: Clocks,
+    guard: Callable[[], None],
+) -> None:
+    """Everything ``status`` and the next cycle read, in one transaction.
+
+    ``guard`` runs inside the transaction, after it took the write lock: a takeover of the lease
+    writes the ``leases`` row, so it cannot land between this check and the commit."""
     stamp = clocks.now()
     epoch = clocks.epoch()
     reported = {h["host"]: h for h in report["hosts"]}
     with store.transaction():
+        guard()
         for host, entry in reported.items():
             if host in {u for u in rec.discovery.unvisited}:
                 continue  # not reached: nothing was learned about it
@@ -522,10 +550,9 @@ def _cycle(
         cancel=cancel,
         guard=guard,
     )
-    guard()
     queued = int(store.conn.execute(_QUEUED).fetchone()[0])
     report = build_report(rec, clocks.now(), queued, deadline_hit=_deadline_hit(rec))
-    persist(store, rec, report, clocks)
+    persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction
     write_log(writer, rec, report, pollstate.consecutive_failures(store.conn))
     if rec.discovery.all_failed:
         raise CliError(

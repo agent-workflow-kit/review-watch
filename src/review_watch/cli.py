@@ -437,7 +437,7 @@ HANDLERS["status"] = status_command
 #   HANDLERS["prune"] = prune_command      # TODO(#35)
 #   HANDLERS["browse"] = browse_command    # TODO(#36)
 # The store's errors are already mapped (errors.py). Handlers open the store themselves.
-# poll: --no-start only (#16); the full cycle is TODO(#28).
+# poll: --no-start only; the full cycle is TODO(#28).
 
 
 # --- the run ---------------------------------------------------------------------------

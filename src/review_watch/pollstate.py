@@ -23,12 +23,14 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Any, Final
 
+from .discover import MAX_RETRY_AFTER
 from .sanitize import GRAMMARS, is_valid_id
 
 META_LAST_POLL: Final = "last_poll"
 META_PAUSE: Final = "host_pause"
 META_SEEN: Final = "poll_seen"
 SEEN_WINDOW_SECONDS: Final = 30 * 24 * 3600.0
+SEEN_FUTURE_SLACK_SECONDS: Final = 3600.0  # clock skew a stored "seen" stamp may be ahead by
 MAX_SEEN_REPOS: Final = 20000  # a bound on the stored map (entries beyond it are not kept)
 
 _META_GET: Final = "SELECT value FROM meta WHERE key = ?"
@@ -71,14 +73,18 @@ def _epoch(value: object) -> float | None:
 
 
 def load_pauses(conn: sqlite3.Connection, now: float) -> dict[str, float]:
-    """Hosts that must not be asked before the stored epoch, expired and damaged entries dropped."""
+    """Hosts that must not be asked before the stored epoch, expired and damaged entries dropped.
+
+    A stamp further ahead than the longest ``retry_after`` a host can earn (``MAX_RETRY_AFTER``)
+    is damaged (a clock that stepped back, a bad value): it is dropped, so it cannot block the
+    host for good."""
     doc = get_json(conn, META_PAUSE)
     if not isinstance(doc, dict):
         return {}
     out: dict[str, float] = {}
     for host, until in doc.items():
         stamp = _epoch(until)
-        if is_valid_id("host", host) and stamp is not None and stamp > now:
+        if is_valid_id("host", host) and stamp is not None and now < stamp <= now + MAX_RETRY_AFTER:
             out[host] = stamp
     return out
 
@@ -116,7 +122,7 @@ def merge_seen(
                 at = _epoch(stamp)
                 if (
                     at is not None
-                    and now - at <= SEEN_WINDOW_SECONDS
+                    and _in_window(now, at)
                     and (kind == "host" and is_valid_id("host", key) or _is_repo(key))
                 ):
                     target[key] = at
@@ -132,6 +138,11 @@ def _is_repo(value: object) -> bool:
     if not isinstance(value, str) or len(value) > 512 or "/" not in value:
         return False
     return GRAMMARS["host"].fullmatch(value.partition("/")[0]) is not None
+
+
+def _in_window(now: float, stamp: float) -> bool:
+    """A seen stamp counts when it is at most 30 days old and not ahead by more than the slack."""
+    return -SEEN_FUTURE_SLACK_SECONDS <= now - stamp <= SEEN_WINDOW_SECONDS
 
 
 def unmatched_repo_keys(keys: list[str], hosts: list[str], seen: object, now: float) -> list[str]:
@@ -154,10 +165,10 @@ def unmatched_repo_keys(keys: list[str], hosts: list[str], seen: object, now: fl
             out.append(key)
             continue
         looked = _epoch(complete.get(host))
-        if looked is None or now - looked > SEEN_WINDOW_SECONDS:
+        if looked is None or not _in_window(now, looked):
             continue
         stamp = _epoch(repos.get(key))
-        if stamp is None or now - stamp > SEEN_WINDOW_SECONDS:
+        if stamp is None or not _in_window(now, stamp):
             out.append(key)
     return sorted(set(out))
 

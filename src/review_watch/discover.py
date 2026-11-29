@@ -15,8 +15,8 @@ one configured host at a time and anything it says about another host is ignored
 Snapshot selection, the budget and the deadline live in :mod:`review_watch.snapshots`; this
 module owns the typed ``forgectl snapshot`` read (:func:`fetch_snapshot`).
 
-Seams (not built here): the skip rules (todo(#14)); item matching and transitions (todo(#15));
-the poll command and its report (todo(#16)).
+Not built here: the skip rules (``skiprules.py``), item matching and transitions (``items.py``)
+and the poll command and its report (``poll.py``).
 """
 
 from __future__ import annotations

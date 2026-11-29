@@ -14,7 +14,6 @@ verbatim; the human output sanitizes them (``readcmds``).
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -42,7 +41,6 @@ LIST_ORDER: Final = (
     "posted", "rejected", "closed", "skipped",
 )  # fmt: skip
 MAX_LIST: Final = 5000
-_REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 _ITEM_COLS: Final = (
     "id, pr_id, pr, repo, instance, state, skip_reason, vetoed_head, hook_decision_ids,"
@@ -308,17 +306,21 @@ def hook_records(store: Store, item_id: str, n: int) -> list[dict[str, Any]]:
 
 
 def day_start(epoch: float, timezone: str | None) -> str:
-    """The stored stamp of this local day's midnight (``limits.timezone``, else the machine's)."""
+    """The stored stamp of this local day's midnight (``limits.timezone``, else the machine's).
+
+    The machine's zone is applied to a naive local midnight, so a day on which the clocks change
+    still starts at its own midnight, not at the current offset's."""
     moment = datetime.fromtimestamp(epoch, UTC)
     if timezone is not None:
         try:
-            local = moment.astimezone(ZoneInfo(timezone))
+            zone = ZoneInfo(timezone)
         except (ZoneInfoNotFoundError, ValueError, OSError):
-            local = moment.astimezone()
-    else:
-        local = moment.astimezone()
-    midnight = datetime.combine(local.date(), time.min, tzinfo=local.tzinfo)
-    return format_utc(midnight.astimezone(UTC))
+            pass
+        else:
+            local = moment.astimezone(zone)
+            return format_utc(datetime.combine(local.date(), time.min, tzinfo=zone).astimezone(UTC))
+    local_day = moment.astimezone().date()
+    return format_utc(datetime.combine(local_day, time.min).astimezone().astimezone(UTC))
 
 
 def rounds_started_today(conn: sqlite3.Connection, since: str) -> int:
@@ -359,8 +361,8 @@ def counts(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
     for reason, count in conn.execute(
         "SELECT skip_reason, count(*) FROM items WHERE state = 'skipped' GROUP BY skip_reason"
     ):
-        if isinstance(reason, str) and _REASON_RE.fullmatch(reason):
-            skipped[reason] = int(count)  # a reason newer than this table still shows
+        if reason in skipped:  # the schema's enum is the contract: an unknown reason is not counted
+            skipped[reason] = int(count)
     for reason, count in conn.execute(
         "SELECT queue_reason, count(*) FROM rounds WHERE state = 'queued' GROUP BY queue_reason"
     ):

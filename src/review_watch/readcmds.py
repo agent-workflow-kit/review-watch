@@ -55,7 +55,7 @@ def list_command(ctx: Context) -> CommandResult:
         show_all=bool(args.all),
         limit=args.limit if args.limit is not None else 100,
     )
-    with Store.open(readonly=True) as store:
+    with Store.open(readonly=True) as store, store.read_snapshot():
         found, truncated = views.list_items(store.conn, flt)
     lines = [_item_line(i) for i in found]
     if truncated:
@@ -87,7 +87,7 @@ def _resolve(store: Store, ctx: Context) -> tuple[str, int | None]:
 
 def show_command(ctx: Context) -> CommandResult:
     args = ctx.args
-    with Store.open(readonly=True) as store:
+    with Store.open(readonly=True) as store, store.read_snapshot():
         item_id, n = _resolve(store, ctx)
         conn = store.conn
         item = views.item_by_id(conn, item_id)
@@ -130,7 +130,7 @@ def show_command(ctx: Context) -> CommandResult:
         "next_actions": actions,
         "finalize": finalize,
     }
-    return CommandResult(data, _show_lines(item, rnd, revisions, actions))
+    return CommandResult(data, _show_lines(item, rnd, revisions, hooks, actions))
 
 
 def _draft(store: Store, rnd: dict[str, Any] | None) -> CommandResult:
@@ -149,8 +149,40 @@ def _draft(store: Store, rnd: dict[str, Any] | None) -> CommandResult:
     return CommandResult(doc, dumps_ascii(doc, indent=2).splitlines())
 
 
+MAX_HOOK_LINES: Final = 20
+
+
+def _gate_line(label: str, gate: object) -> str | None:
+    if not isinstance(gate, dict):
+        return None
+    parts = [_s(gate.get("policy"), 64), _s(gate.get("state"), 32)]
+    parts.append(f"decision {_s(gate.get('decision') or 'none', 64)}")
+    if gate.get("error"):
+        parts.append(f"error {_s(gate['error'], 64)}")
+    if gate.get("outcome"):
+        parts.append(f"outcome {_s(gate['outcome'], 64)}")
+    return f"  {label}: " + ", ".join(parts)
+
+
+def _hook_lines(hooks: list[dict[str, Any]]) -> list[str]:
+    lines = []
+    for hook in hooks[:MAX_HOOK_LINES]:
+        timed_out = ", timed out" if hook.get("timed_out") else ""
+        lines.append(
+            f"  hook {_s(hook.get('hook'), 64)}: exit {_s(hook.get('exit_code'), 16)}{timed_out},"
+            f" {_s(hook.get('duration_ms'), 16)} ms"
+        )
+    if len(hooks) > MAX_HOOK_LINES:
+        lines.append(f"  ... and {len(hooks) - MAX_HOOK_LINES} more hooks")
+    return lines
+
+
 def _show_lines(
-    item: dict[str, Any], rnd: dict[str, Any] | None, revisions: list[Any], actions: list[str]
+    item: dict[str, Any],
+    rnd: dict[str, Any] | None,
+    revisions: list[Any],
+    hooks: list[dict[str, Any]],
+    actions: list[str],
 ) -> list[str]:
     reason = f" ({item['skip_reason']})" if item["skip_reason"] else ""
     lines = [
@@ -168,6 +200,17 @@ def _show_lines(
                 lines.append(f"  {key}: {_s(rnd[key])}")
         lines.append(f"  head: {_s(rnd['head_sha'])}  base: {_s(rnd['base_ref'])}")
         lines.append(f"  tier: {rnd['tier']}  attempt: {rnd['attempt']}")
+        if rnd["tier_reasons"]:
+            lines.append("  tier reasons: " + ", ".join(_s(r, 64) for r in rnd["tier_reasons"]))
+        if rnd["stale_head_sha"] or rnd["stale_since"]:
+            lines.append(
+                f"  stale head: {_s(rnd['stale_head_sha'] or 'unknown', 64)}"
+                f"  since: {_s(rnd['stale_since'] or 'unknown', 64)}"
+            )
+        for label, key in (("post gate", "post_gate"), ("approve gate", "approve_gate")):
+            gate_line = _gate_line(label, rnd[key])
+            if gate_line is not None:
+                lines.append(gate_line)
         if rnd["auto_blocked_by"]:
             lines.append(
                 "  auto blocked by: " + ", ".join(_s(c, 64) for c in rnd["auto_blocked_by"])
@@ -177,6 +220,7 @@ def _show_lines(
         if rnd["reject_reason"]:
             lines.append(f"  rejected: {_s(rnd['reject_reason'])}")
         lines.append(f"  revisions: {len(revisions)}")
+        lines.extend(_hook_lines(hooks))
     lines.append("next: " + (", ".join(actions) if actions else "nothing"))
     return lines
 
@@ -226,7 +270,13 @@ def _last_poll(
     raw = doc.get("undecided")
     if isinstance(raw, dict):
         for why, count in raw.items():
-            if isinstance(why, str) and _CODE_RE.fullmatch(why) and isinstance(count, int):
+            if (
+                isinstance(why, str)
+                and _CODE_RE.fullmatch(why)
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and count >= 0
+            ):
                 undecided[why] = count
     return {"started_at": start, "finished_at": end, "hosts": hosts}, out_of_scope, undecided
 
@@ -234,7 +284,7 @@ def _last_poll(
 def status_command(ctx: Context) -> CommandResult:
     settings = ctx.config.settings
     now = time.time()
-    with Store.open(readonly=True) as store:
+    with Store.open(readonly=True) as store, store.read_snapshot():
         conn = store.conn
         c = views.counts(conn)
         since = views.day_start(now, settings.limits.timezone)
