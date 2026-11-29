@@ -328,7 +328,7 @@ def test_schemas_dir_has_only_json() -> None:
     assert {p.suffix for p in files} == {".json"}
 
 
-# --- identifier grammars (the sanitizer's GRAMMARS pin the same patterns) -----------------
+# --- identifier grammars (the review id mirrors the sanitizer's grammar, PR #55) ----------
 
 
 @pytest.mark.parametrize(
@@ -384,3 +384,52 @@ def test_round_id_accepts(value: str) -> None:
 )
 def test_round_id_rejects(value: str) -> None:
     assert_invalid(value, "defs", "round_id")
+
+
+# --- round numbers and event ids (n runs from 1 to 999999999) ---------------------------
+
+_HOOKS = ["post-draft", "post-attention", "post-post"]
+
+
+def _property_errors(instance: Any, schema: dict[str, Any]) -> list[Any]:
+    return list(Draft202012Validator(schema, registry=registry()).iter_errors(instance))
+
+
+@pytest.mark.parametrize("hook", ["pre-round", "post-draft", "post-post"])
+def test_hook_round_number_is_bounded(hook: str) -> None:
+    n = load_schema(f"hooks/{hook}")["properties"]["n"]
+    assert not _property_errors(999999999, n)
+    assert _property_errors(1000000000, n)
+    assert _property_errors(0, n)
+
+
+@pytest.mark.parametrize("path", ["round", "revision"])
+def test_defs_round_number_is_bounded(path: str) -> None:
+    n = load_schema("defs")["$defs"][path]["properties"]["n"]
+    assert not _property_errors(999999999, n)
+    assert _property_errors(1000000000, n)
+
+
+@pytest.mark.parametrize("hook", _HOOKS)
+@pytest.mark.parametrize(
+    "value",
+    ["rw-abcdefgh#1-%s-1", "rw-abcdefgh#999999999-%s-3", "rw-abcdefgh-%s-2"],
+)
+def test_event_id_accepts(hook: str, value: str) -> None:
+    schema = load_schema(f"hooks/{hook}")["properties"]["event_id"]
+    assert not _property_errors(value % hook, schema)
+
+
+@pytest.mark.parametrize("hook", _HOOKS)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "rw-abcdefgh#0-%s-1",
+        "rw-abcdefgh#01-%s-1",
+        "rw-abcdefgh#1000000000-%s-1",
+        "rw-abcdefgh#-%s-1",
+    ],
+)
+def test_event_id_rejects_bad_round_numbers(hook: str, value: str) -> None:
+    schema = load_schema(f"hooks/{hook}")["properties"]["event_id"]
+    assert _property_errors(value % hook, schema)

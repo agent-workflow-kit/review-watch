@@ -718,7 +718,7 @@ CHECKS: list[Check] = [
         "/$defs/round/properties/escalation_kind/oneOf/0",
     ),
     Check(
-        "prune result",
+        "prune result values",
         "### `prune`",
         lambda t: codes(first(r"`result` one of ([^.]*)\.", t)),
         "cli/prune",
@@ -845,18 +845,241 @@ def compare(prose: list[str], schema: list[str]) -> str:
     return "; ".join(problems)
 
 
-def required_problem(raw: list[str], node: Any, extra: tuple[str, ...] = ()) -> str:
+# Prose lists that mark no field optional say only which fields exist, so they cannot fix
+# `required`. These pin it per check, so emptying or deleting it in a schema fails.
+EXPECTED_REQUIRED: dict[str, frozenset[str]] = {
+    "error envelope fields": frozenset(["code", "message"]),
+    "round fields": frozenset(
+        [
+            "approve_gate",
+            "attempt",
+            "auto_blocked_by",
+            "base_ref",
+            "closed_reason",
+            "created_at",
+            "draft_id",
+            "drafted_at",
+            "edited",
+            "escalated_since",
+            "escalation_kind",
+            "escalations",
+            "failure",
+            "head_sha",
+            "hook_decision_ids",
+            "id",
+            "item",
+            "job_id",
+            "last_failure",
+            "launch_override",
+            "limit_exempt",
+            "meta",
+            "n",
+            "not_before",
+            "phase",
+            "post",
+            "post_error",
+            "post_gate",
+            "post_intent",
+            "post_unconfirmed",
+            "posted_at",
+            "queue_reason",
+            "reanchored",
+            "reject_reason",
+            "revision",
+            "run_id",
+            "run_ids",
+            "session_launched",
+            "stale_head_sha",
+            "stale_reason",
+            "stale_since",
+            "state",
+            "tier",
+            "tier_reasons",
+            "updated_at",
+        ]
+    ),
+    "item fields": frozenset(
+        [
+            "first_seen_at",
+            "hook_decision_ids",
+            "id",
+            "instance",
+            "last_seen_at",
+            "latest_round",
+            "pr",
+            "pr_id",
+            "repo",
+            "rounds",
+            "skip_reason",
+            "state",
+            "unreachable",
+            "updated_at",
+            "vetoed_head_sha",
+        ]
+    ),
+    "revision fields": frozenset(["author", "created_at", "kind", "n", "sha256", "size"]),
+    "hook record fields": frozenset(
+        ["decision_ids", "duration_ms", "exit_code", "hook", "timed_out", "ts"]
+    ),
+    "round failure fields": frozenset(
+        ["exit_code", "lower_reason", "reason", "retry_after_s", "retryable"]
+    ),
+    "round post fields": frozenset(
+        ["already_posted", "moved", "plan_sha256", "posted_inline", "review_id", "warnings"]
+    ),
+    "post_error fields": frozenset(["at", "code", "exit_code", "landed", "reason", "retry"]),
+    "poll report": frozenset(
+        [
+            "already_running",
+            "closed",
+            "deadline_hit",
+            "discovered",
+            "errors",
+            "finalized",
+            "finished_at",
+            "hosts",
+            "new_items",
+            "out_of_scope",
+            "queued",
+            "skipped",
+            "stale",
+            "started",
+            "started_at",
+        ]
+    ),
+    "poll host fields": frozenset(
+        ["complete", "error", "host", "listed", "snapshots", "snapshots_deferred"]
+    ),
+    "list result": frozenset(["items", "truncated"]),
+    "show result": frozenset(["finalize", "hooks", "item", "next_actions", "revisions", "round"]),
+    "edit result": frozenset(["changed", "revision", "round", "sha256", "size"]),
+    "accept result": frozenset(["automatic", "outcomes", "post", "reanchored", "round"]),
+    "accept dry-run result": frozenset(
+        ["approve", "dry_run", "origin", "plan", "plan_sha256", "round"]
+    ),
+    "reject result": frozenset(
+        [
+            "changed",
+            "dry_run",
+            "item",
+            "job_canceled",
+            "job_resolved",
+            "outcomes",
+            "round",
+            "run_canceled",
+            "target",
+            "warnings",
+        ]
+    ),
+    "rerun result": frozenset(["dry_run", "forced", "item", "reopened", "round", "superseded"]),
+    "resume result": frozenset(["dry_run", "kind", "round", "run_id"]),
+    "status result": frozenset(
+        [
+            "gatectl",
+            "items",
+            "last_poll",
+            "out_of_scope",
+            "rounds",
+            "skipped",
+            "today",
+            "unmatched_repo_keys",
+            "waiting",
+        ]
+    ),
+    "status today": frozenset(["limit", "rounds_started"]),
+    "logs result": frozenset(["events", "item", "runs"]),
+    "prune result": frozenset(["dry_run", "older_than", "results", "warnings"]),
+    "cron install result": frozenset(
+        ["action", "block", "changed", "dry_run", "replaced", "warnings"]
+    ),
+    "cron uninstall result": frozenset(["action", "block", "changed", "dry_run"]),
+    "post-attention details fields": frozenset(
+        [
+            "code",
+            "consecutive_failures",
+            "failure_reason",
+            "host",
+            "kind",
+            "retryable",
+            "stale_reason",
+            "waiting",
+        ]
+    ),
+    "audit fields": frozenset(
+        [
+            "action",
+            "actor",
+            "attempt_id",
+            "decision_id",
+            "inputs",
+            "phase",
+            "result",
+            "target",
+            "ts",
+        ]
+    ),
+    "audit inputs": frozenset([]),
+    "post_intent fields": frozenset(
+        [
+            "actor",
+            "approve",
+            "attempts",
+            "automatic",
+            "call_started_at",
+            "decision_ids",
+            "plan_sha256",
+            "reanchor_to",
+            "revision",
+            "revision_sha256",
+            "started_at",
+            "uncertain",
+        ]
+    ),
+    "gate record fields": frozenset(
+        [
+            "attempts",
+            "checked_at",
+            "decision",
+            "decision_id",
+            "enforced",
+            "error",
+            "outcome",
+            "policy",
+            "state",
+            "warnings",
+        ]
+    ),
+    "status waiting keys": frozenset(
+        ["daily_limit", "held", "retry_wait", "submit_failed", "waiting_slot"]
+    ),
+    "status last_poll fields": frozenset(["finished_at", "hosts", "started_at"]),
+    "status last_poll host fields": frozenset(
+        ["complete", "consecutive_failures", "error", "host", "snapshots_deferred"]
+    ),
+    "hooks.<name> entry fields": frozenset(["cmd"]),
+}
+
+
+def required_problem(
+    raw: list[str],
+    node: Any,
+    extra: tuple[str, ...] = (),
+    expected: frozenset[str] | None = None,
+) -> str:
     """The schema's `required` against the prose list. Where the prose marks optional fields
     with `?`, `required` is exactly the unmarked fields. Where it marks none (it says only which
-    fields exist), `required` may be any subset of them."""
-    if not isinstance(node, dict) or "required" not in node:
+    fields exist), `required` is the pinned set (EXPECTED_REQUIRED) when there is one."""
+    if not isinstance(node, dict) or ("required" not in node and expected is None):
         return ""
     names = plain(raw)
-    required = set(node["required"])
+    required = set(node.get("required", []))
     if optional := {n for n in raw if n.endswith("?")}:
-        expected = set(names) - {n.removesuffix("?") for n in optional}
+        marked = set(names) - {n.removesuffix("?") for n in optional}
+        if required != marked:
+            return f"required is {sorted(required)}, the prose marks {sorted(marked)}"
+    elif expected is not None:
         if required != expected:
-            return f"required is {sorted(required)}, the prose marks {sorted(expected)}"
+            return f"required is {sorted(required)}, the pinned set is {sorted(expected)}"
     elif stray := required - set(names) - set(extra):
         return f"required names fields the prose does not list: {sorted(stray)}"
     return ""
@@ -868,7 +1091,9 @@ def run(check: Check, text: str, schemas: Schemas) -> str:
     assert raw, f"{check.name}: the extractor found nothing (the prose or the pattern moved)"
     problems = compare(plain(raw), check.schema(schemas))
     if not check.schema_fn and not problems:
-        problems = required_problem(raw, check.node(schemas), check.extra_schema_names)
+        problems = required_problem(
+            raw, check.node(schemas), check.extra_schema_names, EXPECTED_REQUIRED.get(check.name)
+        )
     return problems
 
 
@@ -936,6 +1161,28 @@ def test_required_edit_alone_fails(check: Check, schemas: Schemas) -> None:
     else:
         node["required"].append("zz_mut")  # a required field the prose never names
     assert "required" in run(check, INTERFACE, schemas)
+
+
+def test_every_unmarked_prose_list_with_required_is_pinned() -> None:
+    unmarked = {
+        c.name
+        for c in REQUIRED_CHECKS
+        if not any(n.endswith("?") for n in c.prose(section(INTERFACE, c.heading)))
+    }
+    assert unmarked <= set(EXPECTED_REQUIRED)
+    assert set(EXPECTED_REQUIRED) <= {c.name for c in LISTED}
+
+
+PINNED_NONEMPTY = [c for c in LISTED if EXPECTED_REQUIRED.get(c.name)]
+
+
+@pytest.mark.parametrize("check", PINNED_NONEMPTY, ids=lambda c: c.name)
+def test_emptying_or_deleting_required_fails(check: Check, schemas: Schemas) -> None:
+    check.node(schemas)["required"] = []
+    assert "required" in run(check, INTERFACE, schemas)
+    fresh = {n: copy.deepcopy(load_schema(n)) for n in schema_names()}
+    del check.node(fresh)["required"]
+    assert "required" in run(check, INTERFACE, fresh)
 
 
 def test_an_optional_marker_in_the_prose_must_match_the_schema(schemas: Schemas) -> None:
@@ -1188,6 +1435,11 @@ def test_poll_report_def_equals_the_poll_command_schema(schemas: Schemas) -> Non
     report = follow(schemas, "defs", "/$defs/poll_report")
     command = follow(schemas, "cli/poll")
     assert set(report["properties"]) == set(command["properties"])
+    # the command schema may state a property itself or point at the def's own subschema; either
+    # way the full subschema must be the same
+    for key, sub in command["properties"].items():
+        pointer = f"../defs.json#/$defs/poll_report/properties/{key}"
+        assert sub in (report["properties"][key], {"$ref": pointer}), key
     assert sorted(report["required"]) == sorted(command["required"])
 
 

@@ -61,7 +61,7 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9._:@/=+#][A-Za-z0-9._:@/=+#-]{0,127}$",
       "maxLength": 128,
-      "description": "The host's id of a posted review, as pr-comment returns it. Same grammar as the sanitizer's review id (sanitize.GRAMMARS); the tests pin both. Nullable where a post may not have produced one."
+      "description": "The host's id of a posted review, as pr-comment returns it. Mirrors the sanitizer's identifier grammar (PR #55). Nullable where a post may not have produced one."
     },
     "actor": {
       "type": "string",
@@ -882,7 +882,8 @@
         },
         "n": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 999999999
         },
         "state": {
           "$ref": "#/$defs/round_state"
@@ -1407,7 +1408,8 @@
       "properties": {
         "n": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 999999999
         },
         "kind": {
           "enum": [
