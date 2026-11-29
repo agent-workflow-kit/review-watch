@@ -610,6 +610,17 @@
       "additionalProperties": false,
       "default": {}
     },
+    "authors": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/host_account_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/author_rule"
+      },
+      "maxProperties": 1000,
+      "description": "Per-author rules (global only; not in repos.<id>, flags or the environment). Keys are <host>:<account id>, compared exactly; the host must be one of hosts. Entries only restrict: they never grant trust (use auto_approve.trusted_author_ids). Applied last, as the strictest of all layers."
+    },
     "repos": {
       "type": "object",
       "patternProperties": {
@@ -822,6 +833,45 @@
       "maxLength": 300,
       "pattern": "^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:[A-Za-z0-9][A-Za-z0-9:/_=.+-]{0,127}$",
       "description": "<host>:<account id>, the account id as forgectl reports it."
+    },
+    "author_rule": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "enum": [
+            "skip"
+          ],
+          "description": "The author's requests are stored skipped (author_rule)."
+        },
+        "auto_post": {
+          "const": false,
+          "description": "No automatic post or approve for the author's rounds."
+        },
+        "auto_approve": {
+          "const": false,
+          "description": "No automatic approve for the author's rounds."
+        },
+        "max_post_tier": {
+          "enum": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "description": "At most the global max_post_tier."
+        },
+        "max_approve_tier": {
+          "enum": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "description": "At most the global max_approve_tier."
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
     }
   }
 }

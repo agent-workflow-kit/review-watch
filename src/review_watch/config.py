@@ -31,6 +31,7 @@ from pydantic import (
     Field,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 from review_watch.gateway import pass_env_refusal
@@ -388,6 +389,49 @@ class AutoApprove(_Model):
     )
 
 
+MAX_AUTHORS = 1000
+AUTHOR_KEYS = ("start", "auto_post", "auto_approve", "max_post_tier", "max_approve_tier")
+_TRUST_HINT = "an author rule only restricts; to trust an author list <host>:<account id> in auto_approve.trusted_author_ids"
+
+
+def _author_start(v: Any) -> Any:
+    if type(v) is str and v == "skip":
+        return v
+    raise ValueError(f"must be skip ({_TRUST_HINT})")
+
+
+def _author_false(v: Any) -> Any:
+    if v is False:
+        return v
+    raise ValueError(f"must be false ({_TRUST_HINT})")
+
+
+def _author_tier(v: Any) -> Any:
+    if type(v) is int and 0 <= v <= 3:
+        return v
+    raise ValueError("must be an integer from 0 to 3")
+
+
+class AuthorRule(_Model):
+    """One per-author entry (restrict-only, D-23): unset is None, and null is refused."""
+
+    start: Any = None
+    auto_post: Any = None
+    auto_approve: Any = None
+    max_post_tier: Any = None
+    max_approve_tier: Any = None
+
+    _start_checked = field_validator("start")(_author_start)
+    _false_checked = field_validator("auto_post", "auto_approve")(_author_false)
+    _tier_checked = field_validator("max_post_tier", "max_approve_tier")(_author_tier)
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> AuthorRule:
+        if all(getattr(self, k) is None for k in AUTHOR_KEYS):
+            raise ValueError("must set at least one of " + ", ".join(AUTHOR_KEYS))
+        return self
+
+
 class Gate(_Model):
     timeout: Annotated[
         str,
@@ -525,7 +569,11 @@ class RepoOverride(_Model):
     exclude: Any = None
     start: Any = None
 
-    _global_only = field_validator("include", "exclude", "start")(_refuse("is global only"))
+    authors: Any = None
+
+    _global_only = field_validator("include", "exclude", "start", "authors")(
+        _refuse("is global only")
+    )
 
 
 class Settings(_Model):
@@ -558,6 +606,7 @@ class Settings(_Model):
     gatectl_cmd: Cmd = Field(default_factory=lambda: ["gatectl"])
     jobsctl_cmd: Cmd = Field(default_factory=lambda: ["jobsctl"])
     hooks: Hooks = Field(default_factory=Hooks)
+    authors: dict[AccountId, AuthorRule] = Field(default_factory=dict, max_length=MAX_AUTHORS)
     repos: dict[RepoId, RepoOverride] = Field(default_factory=dict)
 
 
@@ -997,13 +1046,28 @@ def _merge(
             prov[here] = source
 
 
+_SAFE_PART = re.compile(r"[A-Za-z0-9_.:/@+=-]{1,300}")
+MAX_KEY_PART = 64
+
+
+def _safe_part(p: str) -> str:
+    """A key part for a message: itself when plain, else ASCII-escaped and cut."""
+    if _SAFE_PART.fullmatch(p):
+        return p
+    return ascii(p)[:MAX_KEY_PART]
+
+
 def _key(loc: tuple[Any, ...]) -> str:
     parts = list(loc)
     if parts and parts[-1] == "[key]":
         parts.pop()
     out = ""
     for i, p in enumerate(parts):
+        if isinstance(p, str):
+            p = _safe_part(p)
         if isinstance(p, int) or (i == 1 and parts[0] == "repos"):
+            out += f"[{p}]"
+        elif i == 1 and parts[0] == "authors" and not _ACCOUNT_ID.fullmatch(p):
             out += f"[{p}]"
         else:
             out += p if i == 0 else f".{p}"
@@ -1057,6 +1121,17 @@ def _cross_check(s: Settings) -> list[tuple[tuple[Any, ...], str, tuple[Any, ...
             "needs auto_post.enabled",
             ("auto_post", "enabled") if explicit else None,
         )
+    for aid, a in s.authors.items():
+        base = ("authors", aid)
+        if aid.partition(":")[0] not in s.hosts:
+            add(base, "the host part is not one of hosts (an entry for it could never match)")
+        for name in ("max_post_tier", "max_approve_tier"):
+            v = getattr(a, name)
+            if v is not None and v > getattr(s, name):
+                add(
+                    (*base, name),
+                    f"is looser than the global value {getattr(s, name)}; {_TRUST_HINT}",
+                )
     for rid, r in s.repos.items():
         base = ("repos", rid)
         if (t := r.tiers) is not None:
@@ -1211,6 +1286,11 @@ def load_config(
         _set_path(raw, parts, value, source)
         prov[parts] = source
     flag_map = copy.deepcopy(dict(flags or {}))
+    for key in flag_map:
+        if key == "authors" or key.startswith("authors."):
+            raise ConfigError.one(
+                key, "is global only and cannot be set by a flag", f"flag {key}"
+            )
     for key, value in flag_map.items():
         parts = tuple(key.split("."))
         _set_path(raw, parts, copy.deepcopy(value), f"flag {key}")
