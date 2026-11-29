@@ -21,8 +21,9 @@ The one rule everything bends to: **a round is never launched twice**. For that:
   output, an off-contract envelope) is resolved by the same label lookup before the launch is
   judged lost.
 
-Failures are classified by :func:`classify_no_run` (also for #23, which reads a job's exit code the
-same way): ``escalate`` (exit 13 with a ``pre-run`` hook), ``failed`` (exit 11, 12, 20, 2, 10),
+Failures are classified by :func:`classify_no_run` (finalize, #23, builds the same verdicts
+for a job's exit): ``escalate`` (exit 13 with a ``pre-run`` hook), ``failed`` (exit 11, 12, 20,
+2, 10),
 ``retry`` (retryable exit 12, a launch lost), ``blocked`` (the launch never started: stays
 ``queued``, ``submit_failed``, ``poll.recheck_interval`` later). An environmental failure
 (a read that fails, a spawn that fails, a tool that is missing) never fails a round.
@@ -35,7 +36,7 @@ They write no ``audit.jsonl`` pair: the interface keeps ``poll`` and state chang
 Seams: ``admit`` (#25 daily limit: return a queue reason to hold a round), the returned
 :class:`~review_watch.rounds.Attention` records (#26 enqueues them), ``LaunchResult.check_closure``
 (#24: ``not_open``), ``LaunchReport.started`` and the ``deadline`` of ``launch_queued`` (#28: the
-poll report's ``started`` counter and the cycle's deadline) and :func:`classify_no_run` (#23).
+poll report's ``started`` counter and the cycle's deadline).
 
 Leases: the round lease is held for the whole launch; the ``launch-slot`` lease is held from the
 capacity check to the commit (up to the 30-minute ``review-run run --no-wait`` call, inline), is
@@ -83,9 +84,11 @@ __all__ = [
     "LaunchResult",
     "LaunchSettings",
     "Launcher",
+    "RunLookupError",
     "Verdict",
     "classify_no_run",
     "ensure_jobs_dir",
+    "select_run",
 ]
 
 ACTOR: Final = "auto:review-watch"
@@ -282,10 +285,7 @@ def _retry_after(details: object) -> int | None:
 
 
 def classify_no_run(returncode: int, error: object) -> Verdict | None:
-    """TODO(#23): finalize reuses this for a job's exit code and observes the job run (an
-    escalated round with no run, a job that ended) the same way.
-
-    The verdict for ``review-run run`` that exited ``returncode`` printing the envelope
+    """The verdict for ``review-run run`` that exited ``returncode`` printing the envelope
     ``error`` (the object under ``error``), or None when the pair is off contract (the caller
     then treats the launch as lost or a contract mismatch). The exit code must be the one the
     envelope's ``code`` maps to."""
@@ -351,6 +351,50 @@ def _json_doc(text: str) -> dict[str, Any] | None:
     except (ValueError, RecursionError):
         return None
     return doc if isinstance(doc, dict) else None
+
+
+class RunLookupError(Exception):
+    """``review-run list`` for a round's labels could not be read as a decision: ``detail`` is
+    the cause (``run_lookup_failed``, ``run_lookup_invalid``, ``run_state_unknown``,
+    ``run_lookup_truncated``); nothing may be decided from it."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def select_run(
+    doc: Mapping[str, Any] | None, mine: str, number: str, run_ids: Sequence[str]
+) -> str | None:
+    """The round's run in a ``review-run list --label <mine> --label <number> --json`` answer:
+    the newest run carrying both labels that is not a failed run already in ``run_ids`` and not
+    one review-watch itself canceled (the round moved on). ``None`` when there is none; raises
+    :class:`RunLookupError` for an unreadable, off-contract or cut-off answer (shared by launch
+    and finalize, so both pick the same run)."""
+    runs = doc.get("runs") if doc is not None else None
+    if not isinstance(runs, list):
+        raise RunLookupError("run_lookup_failed")
+    best: tuple[str, str] | None = None
+    for r in runs:
+        if not isinstance(r, dict) or not is_valid_id("run_id", r.get("run_id")):
+            raise RunLookupError("run_lookup_invalid")
+        labels = r.get("labels")
+        if not isinstance(labels, list) or mine not in labels or number not in labels:
+            raise RunLookupError("run_lookup_invalid")
+        state = r.get("state")
+        if not isinstance(state, str) or state not in RUN_STATES:  # untrusted: may be a list
+            raise RunLookupError("run_state_unknown")
+        if state == "failed" and r["run_id"] in run_ids:
+            continue
+        if state == "failed" and r.get("reason") == "canceled" and r.get("cancel_requested_at"):
+            continue  # one this launch canceled itself (the round moved on): never adopted
+        stamp = r.get("created_at")
+        key = (stamp if isinstance(stamp, str) else "", r["run_id"])
+        if best is None or key > best:
+            best = key
+    if best is None and doc is not None and doc.get("truncated") is True:
+        raise RunLookupError("run_lookup_truncated")
+    return best[1] if best is not None else None
 
 
 # --- internal control flow --------------------------------------------------------------------
@@ -689,35 +733,15 @@ class Launcher:
 
     def _find_run(self, held: _Held, row: _Row, item: ItemRow) -> str | None:
         """The round's run: the newest run with its labels that is not a failed run already in
-        ``run_ids``. A lookup that fails, is cut off without a match or shows an unknown state
-        decides nothing (:class:`_Undecided`): never a guess."""
+        ``run_ids`` (:func:`select_run`). A lookup that fails, is cut off without a match or shows
+        an unknown state decides nothing (:class:`_Undecided`): never a guess."""
         mine, number = self._labels(row)
         res = self._rr(held, ["list", "--label", mine, "--label", number, "--json"])
         doc = _json_doc(res.stdout) if res.ok else None
-        runs = doc.get("runs") if doc is not None else None
-        if not isinstance(runs, list):
-            raise _Undecided("run_lookup_failed")
-        best: tuple[str, str] | None = None
-        for r in runs:
-            if not isinstance(r, dict) or not is_valid_id("run_id", r.get("run_id")):
-                raise _Undecided("run_lookup_invalid")
-            labels = r.get("labels")
-            if not isinstance(labels, list) or mine not in labels or number not in labels:
-                raise _Undecided("run_lookup_invalid")
-            state = r.get("state")
-            if state not in RUN_STATES:
-                raise _Undecided("run_state_unknown")
-            if state == "failed" and r["run_id"] in row.run_ids:
-                continue
-            if state == "failed" and r.get("reason") == "canceled" and r.get("cancel_requested_at"):
-                continue  # one this launch canceled itself (the round moved on): never adopted
-            stamp = r.get("created_at")
-            key = (stamp if isinstance(stamp, str) else "", r["run_id"])
-            if best is None or key > best:
-                best = key
-        if best is None and doc is not None and doc.get("truncated") is True:
-            raise _Undecided("run_lookup_truncated")
-        return best[1] if best is not None else None
+        try:
+            return select_run(doc, mine, number, row.run_ids)
+        except RunLookupError as error:
+            raise _Undecided(error.detail) from error
 
     def _previous(self, held: _Held, row: _Row, item: ItemRow) -> str | None:
         res = self._rr(
@@ -994,7 +1018,8 @@ class Launcher:
             labels = doc.get("labels")
             if (
                 is_valid_id("run_id", doc.get("run_id"))
-                and doc.get("state") in RUN_STATES
+                and isinstance(doc.get("state"), str)  # untrusted: a list or dict is unhashable
+                and doc["state"] in RUN_STATES
                 and isinstance(labels, list)
                 and mine in labels
                 and number in labels

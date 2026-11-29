@@ -956,7 +956,7 @@ class Rounds:
         """The item side of a round transition, inside the same transaction.
 
         Only ``posted`` moves the item here. Other ends of a round leave the item to their owner:
-        todo(#23): ``reject`` ends the round and moves the item (``rejected``) in one
+        todo(#32): ``reject`` ends the round and moves the item (``rejected``) in one
         transaction, and ``resume`` releases a ``held`` round (``queue_reason: held`` to
         ``waiting_slot``, a change of the column inside ``queued``, which no writer has yet);
         todo(#24): ``pr_closed`` and ``pr_merged`` arrive through :meth:`Items.close_pr`, which
