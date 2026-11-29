@@ -152,7 +152,10 @@ The tier of a round is the maximum over independent rules, computed from the for
 | 1 | `lines_medium`, `files_medium` |
 | 0 | otherwise |
 
-- Lines come from the PR's `additions` and `deletions`; when null (GitLab) they are the sum over `files` when `files_complete` is true and every file has counts, else unknown.
+- Lines are the larger of the PR's `additions` plus `deletions` and the sum over `files` when both are available; when the totals are null (GitLab) they are the file sum, which needs `files_complete` true and counts on every file, else unknown. The file count is the larger of `changed_files` and the listed length.
+- A complete list whose length differs from `changed_files`, a duplicate `path` among the listed files, and a file `status` other than `added`, `modified`, `deleted` or `renamed` (forgectl maps copied and removed) are `input_missing`.
+- Compute-time caps: more than 2000 listed files or `changed_files` above 2000, or more than 100000 characters in total over the listed `path` and `previous_path` values, match no path and give tier 3 with `size_unknown` and `files_incomplete`. Exactly 2000 files or 100000 characters is processed normally.
+- The tier is monotone only for consistent facts: the PR totals equal the file sums, and `author_association` is null only on a platform that has none. Facts that contradict each other (for example removed totals that disagree with the file sum) can lower the tier; this is accepted.
 - **Model output can only raise the tier:** `meta.review_run.risk` `high` makes tier 3, `medium` at least 2; `low` changes nothing. `author_association` can only make a tier stricter.
 - The tier is computed at round creation, for the `pre-round` payload and display, and stored as the round's `tier` (the creation tier also stays in the `pre-round` payload and the `round_state` log record). When an automatic action is enabled for the repo it is computed again at `drafted` from facts bound to the draft's head (Fact binding); that bound tier replaces the stored one and is the only tier the gate and `max_*_tier` see. Each tier is stored with its reasons (`tier_reasons`).
 - The tier decides only two things: the declared `risk_tier` input of a gate policy, and the built-in limits `max_post_tier` (default 1) and `max_approve_tier` (default 0) beyond which an automatic action is not even considered.
@@ -186,13 +189,13 @@ One vocabulary serves `tier_reasons`, `auto_blocked_by` and `skip_reason`. The p
 | Code | Appears in | Trigger |
 |---|---|---|
 | `off_limits` | tier 3, `auto_blocked_by` | a changed path matches `off_limits` |
-| `size_unknown` | tier 3 | `additions` or `deletions` null with the file list incomplete or without counts, or `changed_files` null |
-| `files_incomplete` | tier 3 | the file list is incomplete (`files_complete: false`); size is unknown |
+| `size_unknown` | tier 3 | `additions` or `deletions` null with the file list incomplete or without counts, or `changed_files` null, or the compute-time caps exceeded (Risk tiers) |
+| `files_incomplete` | tier 3 | the file list is incomplete (`files_complete: false`) or too large to match (compute-time caps); size is unknown |
 | `author_untrusted` | tier 3 | `author_association` is neither a member nor a collaborator (GitHub: not `OWNER`, `MEMBER` or `COLLABORATOR`); null (GitLab) unless `tiers.trusted_authors` names the author |
 | `ci_not_passing` | tier 3, `auto_blocked_by` | `ci.state` is not `passing`, or `blocked_by` holds a `checks_*` or `other` code |
 | `base_not_default` | tier 3 | `base.is_default` is false or null |
 | `fork_not_allowed` | tier 3 | the head repo is a fork and `tiers.allow_forks` is false |
-| `input_missing` | tier 3 | any rule input is missing (also a failed `files` read at creation, or a path that fails the raw-path check) |
+| `input_missing` | tier 3 | any rule input is missing (also a failed `files` read at creation, a path that fails the raw-path check, a duplicate path, an unknown `status`, a malformed count, or a complete list whose length differs from `changed_files`) |
 | `model_risk_high` | tier 3 | `meta.review_run.risk` is `high` |
 | `lines_high` | tier 2 | more than `tiers.lines[1]` changed lines (default 300) |
 | `files_high` | tier 2 | more than `tiers.files[1]` files (default 15) |
@@ -256,7 +259,7 @@ Each call to a sibling has a fixed timeout, and a timeout kills the exact child'
 | `crontab -l`, `crontab -` (the fixed crontab argv) | 30 s |
 | hooks | per config |
 
-A call ends when its leader exits: descendants that outlive the leader and hold its output pipes are not waited for or killed (`review-run run --no-wait` leaves its agent running on purpose); the gateway drains what is readable for about a second and closes the pipes. A holder that loses its lease cancels an in-flight call through the call's cancel event (the same kill as a timeout, outcome `cancelled`). Every call may take a working directory (`<state dir>/jobs` for sibling calls). The gateway refuses a timeout above 86400 s and a `gatectl check` whose `--timeout` differs from `gate.timeout` rounded up to whole seconds.
+A call ends when its leader exits: descendants that outlive the leader and hold its output pipes are not waited for or killed (`review-run run --no-wait` leaves its agent running on purpose); the gateway drains what is readable for about a second and closes the pipes. Process start times are read from `/proc` (Linux); on other platforms a holder's start time cannot be verified, so a lease is freed by its expiry alone. A holder that loses its lease cancels an in-flight call through the call's cancel event (the same kill as a timeout, outcome `cancelled`). Every call may take a working directory (`<state dir>/jobs` for sibling calls). The gateway refuses a timeout above 86400 s and a `gatectl check` whose `--timeout` differs from `gate.timeout` rounded up to whole seconds.
 
 A timed-out call is a failure of that object only. Child stdout is capped at 32 MiB. Every lease (the `poll` lease and each round's) records the holder's PID plus process start time and an expiry. The holder renews it from a heartbeat every 60 s for as long as the process lives, including while a sibling call or a hook runs; the expiry is 5 minutes after the last renewal and is what lets another process take over the lease of a holder that died. A holder whose renewal fails (the lease was taken over after it stalled) stops at once: it kills the process group of a `pr-comment` write in flight (the same kill as a timeout), discards the result of any other call in flight and writes nothing more, and normal recovery picks up whatever the call did (a run is found by its labels, Run outcomes; a post is resolved through its intent, Post intent and recovery). A lease taker never starts a `pr-comment` write while the previous holder's write may still be running (Post intent and recovery), because two simultaneous runs of the same post can both land. A host with two timed-out calls in one cycle is skipped for the rest of the cycle and counts as a failed host for `poll_failed`. The whole cycle has the deadline `poll.deadline` (Detection and the poll cycle).
 
@@ -563,7 +566,7 @@ See TUI.
 
 Three signal exits are the only codes outside the table: 129 (SIGHUP), 130 (SIGINT) and 143 (SIGTERM). The command unwinds first (so child process groups are stopped), then SIGINT and SIGHUP print one line on stderr and SIGTERM prints nothing. They are exempt from the stdout-envelope rule: no envelope is printed. A failed output stream (closed reader, full disk, closed descriptor) is silent and never changes the exit code.
 
-There are no tool-specific codes above 21. Refusal reasons (exit 20): `not_drafted`, `not_editable`, `not_escalated`, `round_active`, `round_busy`, `round_limit`, `stale_head`, `retargeted`, `revision_changed`, `item_closed`, `needs_new_draft`, `not_rerunnable`, `not_rejectable`, and the reasons passed through from pr-comment (`stale_base`, `plan_changed`, `auto_approve_disabled`, `auto_approve_reanchored`, `not_open`, `self_approval`, `drafts_present`, `pending_review_exists`, `not_resolvable`, `too_large`, `unknown_host`) and from review-run's `resume` (`live`, `lower_refused`). `human_required` is an exit 13 reason, not an exit 20 refusal. `round_limit` is both a refusal reason and an attention reason; the daily limit is an attention reason only (a round waits for it).
+There are no tool-specific codes above 21. Refusal reasons (exit 20): `not_drafted`, `not_editable`, `not_escalated`, `round_active`, `round_busy`, `round_limit`, `stale_head`, `retargeted`, `revision_changed`, `item_closed`, `needs_new_draft`, `not_rerunnable`, `not_rejectable`, and the reasons passed through from pr-comment (`stale_base`, `plan_changed`, `auto_approve_disabled`, `auto_approve_reanchored`, `not_open`, `self_approval`, `drafts_present`, `pending_review_exists`, `not_resolvable`, `too_large`, `unknown_host`) and from review-run's `resume` (`live`, `lower_refused`). `human_required` is an exit 13 reason, not an exit 20 refusal. `lease_held`, `lease_lost` and `cas_lost` are store-raised refusals (see Store error reasons below); commands re-read once and map them to `round_busy`. `round_limit` is both a refusal reason and an attention reason; the daily limit is an attention reason only (a round waits for it).
 
 ### Store error reasons
 
@@ -580,9 +583,15 @@ The state store raises the reasons below. The `error_reason` enum in `schemas/` 
 | 12 | `failed` | `store_io`, `store_disk_full` | the operating system or SQLite could not read or write the store; a full disk or quota is `store_disk_full` |
 | 12 | `state_unsafe` | `symlink`, `not_owner`, `writable_by_others`, `not_a_directory`, `not_a_file`, `inaccessible` | the state root, `tmp/` or `state.db` is unsafe or cannot be reached (`inaccessible` is a permission error); a read-only open also refuses a group or other writable `state.db` |
 | 12 | `state_unsafe` | `newer_schema` | the store was written by a newer review-watch; it is never downgraded |
+| 20 | `refused` | `lease_held` | a lease (`poll` or a round's) is held by a live holder and has not expired; taking it never waits |
+| 20 | `refused` | `lease_lost` | the caller's lease was taken over, released or not renewed within its ttl; the holder stops and writes nothing more |
+| 20 | `refused` | `cas_lost` | a round's stored `state` or `rev` is not what the caller read, or the round is terminal; `details`: `round_id`, `state`, `rev`, `terminal` |
+| 12 | `failed` | `lease_row_invalid` | a `leases` row is malformed (token, timestamp or holder columns); a finer reason of `store_corrupt`: a command reports it as `store_corrupt` |
 | 2 | `usage` | `invalid_draft` | a revision is over the bounds; `details.cause` is `revision_limit` (50 per round) or `revision_too_large` (8 MiB) |
 
-The store raises finer reasons for logs and tests (`not_a_database`, `unrecognized_database`, `schema_mismatch`, `bad_version`, `open_failed`, `corrupt`, `no_wal`, `revision_hash_mismatch`); a command reports every one of them as `store_corrupt`. `tmp_name_collision` and a closed store are exit 1 `internal`. A read-only command (`list`, `status`, `show`, `logs`) on a missing store, or on a zero-byte `state.db` (a first writer's file before its migration commits), exits 10 `store_missing`; whether `list` and `status` print an empty result instead is decided by the command's own issue. On an older store they exit 12 `store_outdated` until a writing command has migrated it.
+`lease_held`, `lease_lost` and `cas_lost` are exit 20 refusals with `code: refused`: a command that meets one re-reads once and then maps it to `round_busy`. The `error_reason` enum in `schemas/defs.json` gains `lease_held`, `lease_lost`, `cas_lost` and `lease_row_invalid` in #10.
+
+The store raises finer reasons for logs and tests (`not_a_database`, `unrecognized_database`, `schema_mismatch`, `bad_version`, `open_failed`, `corrupt`, `no_wal`, `revision_hash_mismatch`); a command reports every one of them as `store_corrupt` (a malformed `leases` row is `lease_row_invalid`, in the table above). `tmp_name_collision` and a closed store are exit 1 `internal`. A read-only command (`list`, `status`, `show`, `logs`) on a missing store, or on a zero-byte `state.db` (a first writer's file before its migration commits), exits 10 `store_missing`; whether `list` and `status` print an empty result instead is decided by the command's own issue. On an older store they exit 12 `store_outdated` until a writing command has migrated it.
 
 ## Output by exit code
 
@@ -719,6 +728,33 @@ Scalar config keys read `REVIEW_WATCH_<KEY>` (dashes and nesting joined with `__
 
 - **`audit.jsonl`** (`schemas/audit.json`; public, append-only, never pruned): one record pair, `attempted` then the outcome sharing an `attempt_id` (`phase: attempted|outcome`), for each external action, and for each call attempt of a `pr-comment` write (an `accept`, a human completion of a `posting` round and every automatic post call, `poll` retries included, each with its own pair; an `attempted` record with no outcome is a call whose result was lost): an `accept` or an automatic post (`auto_post`), every `reject` (a human decision that feeds the track record), a `rerun`, a `resume` (with `override_escalation`), and each `gatectl outcome` filed (`gate_outcome`). Fields: `ts`, `phase`, `actor`, `decision_id` (a list when several), `target` (the canonical `pr`; the round id is in `inputs.round`), `action` (`accept`, `auto_post`, `reject`, `rerun`, `resume`, `gate_outcome`), `inputs` (`head_sha`, `draft_id`, `draft_sha256`, `plan_sha256`, `config_sha256`, `round`, `override_escalation`, `intent_decision_ids`, `actor_source`, `stdin_tty`), `result` (null for `attempted`; for an `accept` or `auto_post` outcome it carries `lower_code` and `lower_reason` when pr-comment failed), `attempt_id`. `poll`, discovery, finalizing and state changes go to the log only. `awkit audit` pairs these records with pr-comment's and forgectl's by target, action and time.
 - **`log.jsonl`** (`schemas/log.json`): events `poll_cycle`, `item_state`, `round_state` (with the reason and the round's `tier`), `round_not_created` (reasons `round_limit` and `hook_veto`), `gate_call`, `hook_result`, `finalize`, `host_failed`, `gate_outcome`, `item_renamed`, `warning`. No text from a host or a model. Records of terminal or deleted items are pruned after `retention.log`.
+
+### Writer contract
+
+Both files are written by one module each (`log`, `audit`) and share these rules.
+
+- **Validated, never repaired.** A record is built from known fields only and every field is checked against the grammar of its schema (enum, pattern, integer range, nullability, array length) before anything is written. A value outside it is refused (`invalid_record`, exit 2) and nothing is written; a pattern or enum field is never sanitized or cut to fit. Free text (`forgectl_version`, `override_escalation`) is sanitized and its length is checked afterwards.
+- **Line caps, refuse never truncate.** One `log.jsonl` line is at most 64 KiB and one `audit.jsonl` line at most 16 KiB, newline included, ASCII-escaped. A longer record is refused (`record_too_large`). An `attempted` record is also refused when its line plus 2 KiB would pass the audit cap, so the outcome of an accepted attempt always fits.
+- **Lock.** Every `log.jsonl` append takes `log.lock` (an exclusive `flock`) for at most 10 seconds; after that the write fails with `log_busy` (exit 12). The lock is not re-entrant: a writer called while its own process holds the lock waits out the 10 seconds. `audit.jsonl` appends do not take the lock.
+- **Durability.** Each `audit.jsonl` append is `fsync`-ed (and the directory when the file is created), so an `attempted` record is on disk before the external action it announces. `log.jsonl` appends are not `fsync`-ed. A failed write is rolled back (`log.jsonl`) or closed with a newline (`audit.jsonl`); a torn last line is never extended.
+- **Modes.** The state directory is 0700 and every file is 0600 (a looser mode is tightened; a symlink, a non-regular file such as a FIFO, a foreign owner or a hard-linked file is refused with `state_unsafe`).
+- **`ts`.** The clock's UTC time. A `log.jsonl` record is never earlier than the last record when that record is no more than 24 hours ahead of the clock; a last `ts` further ahead is not trusted and the clock is used. `audit.jsonl` is not clamped to the file's last line (`awkit` pairs records by `attempt_id`); an `outcome` is never earlier than its own `attempted`.
+- **The outcome is total.** `attempt` is strict: it refuses any invalid field, and the action must not run. `finish` runs after the action happened and never refuses: an invalid `status` is written as `failed`, an invalid nullable result field as `null`, and an invalid non-nullable or unknown field is dropped (the schema has no place to flag the coercion). Only a real write failure (`log_io`, `log_disk_full`) raises, and the attempt stays open so the caller can retry. A `reason` outside the schema's `error_reason` enum, including the reasons below, is written as `null` until the enum lists it. A failed `fsync` after an outcome line reached the disk raises and leaves the attempt open, so a retry can write a second outcome for the same `attempt_id`. Duplicate outcomes are possible and harmless: consumers pair by `attempt_id` and treat the first outcome as authoritative.
+- **Decision ids.** An audit record's `decision_id` is a single id or a non-empty list (an empty list is refused with `invalid_record`), while a hook result's `decision_ids` may be empty.
+- **Readers.** They read the last 64 MiB, skip torn, oversize, non-object, deeply nested lines and lines holding `NaN` or `Infinity`, and count them as `skipped`.
+
+### Log and audit error reasons
+
+The writers raise the reasons below. The `error_reason` enum in `schemas/` lists the store reasons but does not list these yet; #10 owns the schema change and the mapping of each to the error envelope, and until then this table is the contract. Until the enum gains them, an audit outcome's `result.reason` for any of these (`log_busy`, `log_io`, `log_disk_full`, `invalid_record`, `record_too_large`, `hardlinked`) is written as null; a store reason is kept.
+
+| Exit | `code` | `reason` | When |
+|---|---|---|---|
+| 12 | `failed` | `log_busy` | `log.lock` was held past the 10 second wait |
+| 12 | `failed` | `log_io`, `log_disk_full` | the operating system could not read or write a log file; a full disk or quota is `log_disk_full` |
+| 12 | `state_unsafe` | `hardlinked`, `symlink`, `not_owner`, `not_a_file`, `inaccessible` | a log, audit or lock file (or the state directory) is unsafe |
+| 2 | `usage` | `invalid_record` | a record, field or argument is outside its schema grammar |
+| 2 | `usage` | `record_too_large` | the encoded record is over the line cap |
+| 1 | `internal` | `lock_not_held`, `attempt_finished` | a programmer error (a locked-log handle used after release; a second outcome for one attempt) |
 
 ## Files
 
