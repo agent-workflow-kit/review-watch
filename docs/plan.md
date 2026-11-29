@@ -26,6 +26,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `discover` | 1 | host listing, snapshots, scope, identity, item matching |
 | `snapshots` | 1 | snapshot selection, the per-host budget, the deadline and the snapshot calls (on `discover`) |
 | `skiprules` | 1 | the skip rules: plain facts in, one decision out (`skip`, `open` or `undecided`), including `author_external` (reads `snapshots`; item creation and transitions belong to #15) |
+| `authorkeys` | 1 | the `<host>:<account id>` key grammar and the per-author entry keys shared by `config`, `hardrules` and `skiprules` (a neutral module, no imports from them) |
 | `items` | 1 | item keys and instances, the item state machine and its writer: matching, transitions, applying a snapshot's decisions, closing, the builders for snapshot selection (on `store`, reads `skiprules` and `snapshots`; round creation belongs to #21) |
 | `poll`, `pollstate` | 1 | `poll --no-start`: the discovery, snapshot and item-recording half of a cycle under the `poll` lease, its report and log records; `pollstate` is what the cycle remembers in `meta` and `hosts` (last poll, host pauses, seen repos) |
 | `views`, `readcmds` | 1 | the read side: stored items and rounds as the documented result objects, and `list`, `show` and `status` (read-only) |

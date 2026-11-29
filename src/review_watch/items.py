@@ -340,7 +340,7 @@ _ITEMS_PR_MISS: Final = (
 _ITEM_RENAME: Final = "UPDATE items SET pr = ?, repo = ? WHERE id = ?"
 _ITEMS_FLAG_EXTERNAL: Final = (
     "UPDATE items SET needs_snapshot = 1 WHERE state = 'skipped'"
-    " AND skip_reason = 'author_external' AND needs_snapshot = 0"
+    " AND skip_reason IN ('author_external', 'author_rule') AND needs_snapshot = 0"
 )
 _ROUNDS_ACTIVE: Final = (
     "SELECT id, state, job_id, run_id FROM rounds WHERE item_id = ? AND state NOT IN "
@@ -414,7 +414,7 @@ _V_STATE: Final = (
 )
 _V_REASON: Final = (
     "SELECT id FROM items WHERE skip_reason IS NOT NULL AND skip_reason NOT IN"
-    " ('draft', 'bot_author', 'bot_unknown', 'own_pr', 'author_external',"
+    " ('draft', 'bot_author', 'bot_unknown', 'own_pr', 'author_rule', 'author_external',"
     " 'already_reviewed', 'hook_veto')"
 )
 _V_PERMANENT: Final = (
@@ -423,8 +423,8 @@ _V_PERMANENT: Final = (
 )
 assert ITEM_STATES == {"open", "skipped", "posted", "rejected", "closed"}
 assert set(SKIP_REASONS) == {
-    "draft", "bot_author", "bot_unknown", "own_pr", "author_external", "already_reviewed",
-    "hook_veto",
+    "draft", "bot_author", "bot_unknown", "own_pr", "author_rule", "author_external",
+    "already_reviewed", "hook_veto",
 }  # fmt: skip
 
 
@@ -957,8 +957,9 @@ class Items:
         return None if found is None else str(found[0])
 
     def sync_trust_fingerprint(self, fingerprint: str) -> int:
-        """Flag every ``author_external`` item ``needs_snapshot`` when the stored fingerprint
-        differs, then store the new one, in one transaction. Returns the number flagged."""
+        """Flag every ``author_external`` and ``author_rule`` item ``needs_snapshot`` when the
+        stored fingerprint differs, then store the new one, in one transaction. Returns the number
+        flagged."""
         if not isinstance(fingerprint, str) or _FINGERPRINT_RE.fullmatch(fingerprint) is None:
             raise StoreInputError("the trust fingerprint must be 1 to 128 identifier characters")
         with self.store.transaction():

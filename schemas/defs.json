@@ -165,6 +165,7 @@
         "bot_author",
         "bot_unknown",
         "own_pr",
+        "author_rule",
         "author_external",
         "already_reviewed",
         "hook_veto"
@@ -278,6 +279,7 @@
         "ci_not_passing",
         "off_limits",
         "tier_too_high",
+        "author_rule",
         "meta_signal",
         "head_moved_since_draft",
         "reanchored",

@@ -369,7 +369,9 @@ def test_status_counts_every_skip_reason_including_a_newer_one(rw: Cli) -> None:
     with Store.open() as store:
         add_item(store.conn, 1, state="skipped", skip_reason="hook_veto")
         add_item(store.conn, 2, state="skipped", skip_reason="hook_veto")
-    assert status(rw)["skipped"]["hook_veto"] == 2
+        add_item(store.conn, 3, state="skipped", skip_reason="author_rule")
+    got = status(rw)["skipped"]
+    assert (got["hook_veto"], got["author_rule"]) == (2, 1)
 
 
 def test_today_counts_the_first_start_of_each_round(

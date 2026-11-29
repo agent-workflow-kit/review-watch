@@ -116,6 +116,7 @@ def cfg(**kw: Any) -> HardRuleConfig:
         "max_approve_tier": 0,
         "approve_paths": ["src/**"],
         "trusted_author_ids": ["github.com:12345"],
+        "authors": {},
     }
     base.update(kw)
     return HardRuleConfig.from_strings(**base)
@@ -699,7 +700,7 @@ def _settings(**kw: Any) -> Any:
 
 def test_from_settings_uses_effective_repo_values() -> None:
     c = HardRuleConfig.from_settings(
-        _settings(), trusted_authors=[], trusted_author_ids=["github.com:12345"]
+        _settings(), trusted_authors=[], trusted_author_ids=["github.com:12345"], authors={}
     )
     assert c.max_post_tier == 1 and c.max_approve_tier == 0
     f = facts(tier=tier_facts(files=[ff("internal/x")], changed_files=1))
@@ -711,7 +712,7 @@ def test_from_settings_uses_effective_repo_values() -> None:
 
 def test_from_settings_empty_paths_means_no_automatic_approve() -> None:
     s = _settings(auto_approve={"enabled": True, "policy": "p", "paths": []})
-    c = HardRuleConfig.from_settings(s, [], ["github.com:12345"])
+    c = HardRuleConfig.from_settings(s, [], ["github.com:12345"], authors={})
     assert "approve_path_not_allowed" in codes(facts(), c, "approve")
 
 
@@ -727,6 +728,7 @@ def test_config_validation() -> None:
         "max_approve_tier": 0,
         "approve_paths": [],
         "trusted_author_ids": [],
+        "authors": {},
     }
     for bad in (
         {"max_post_tier": 4},
@@ -1150,6 +1152,11 @@ _MINIMAL: dict[str, tuple[HardRuleFacts, HardRuleConfig, tuple[str, ...]]] = {
         ("post", "approve"),
     ),
     "tier_too_high": (facts(tier=_lines_100()), cfg(max_post_tier=0), ("post", "approve")),
+    "author_rule": (
+        facts(),
+        cfg(authors={"github.com:12345": {"auto_post": False}}),
+        ("post", "approve"),
+    ),
     "meta_signal": (facts(meta=meta_with(head_moved=True)), cfg(), ("post", "approve")),
     "head_moved_since_draft": (facts(head_sha=OTHER), cfg(), ("post", "approve")),
     "reanchored": (facts(reanchored=True), cfg(), ("post", "approve")),
@@ -1249,7 +1256,7 @@ def test_from_settings_on_loaded_config_for_repo(tmp_path: Any) -> None:
     path.chmod(0o600)
     loaded = load_config(path, env={})
     s = loaded.for_repo("git.example.com/o/r")
-    c = HardRuleConfig.from_settings(s, [], ["git.example.com:123"])
+    c = HardRuleConfig.from_settings(s, [], ["git.example.com:123"], authors={})
     assert c.max_post_tier == 0 and c.max_approve_tier == 0
     assert [g.pattern for g in c.approve_paths] == ["pkg/**"]
     assert "internal/**" in [g.pattern for g in c.tiers.off_limits]
@@ -1260,5 +1267,5 @@ def test_from_settings_on_loaded_config_for_repo(tmp_path: Any) -> None:
     )
     assert "approve_path_not_allowed" not in codes(f, c, "approve")
     assert "approve_author_not_trusted" not in codes(f, c, "approve")
-    other = HardRuleConfig.from_settings(loaded.for_repo("git.example.com/o/x"), [], [])
+    other = HardRuleConfig.from_settings(loaded.for_repo("git.example.com/o/x"), [], [], authors={})
     assert other.max_post_tier == 1 and other.approve_paths == ()

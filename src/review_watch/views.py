@@ -31,8 +31,8 @@ ROUND_STATES: Final = (
 )  # fmt: skip
 TERMINAL_ROUNDS: Final = frozenset({"posted", "failed", "rejected", "closed"})
 SKIP_REASONS: Final = (
-    "draft", "bot_author", "bot_unknown", "own_pr", "author_external", "already_reviewed",
-    "hook_veto",
+    "draft", "bot_author", "bot_unknown", "own_pr", "author_rule", "author_external",
+    "already_reviewed", "hook_veto",
 )  # fmt: skip
 PERMANENT_SKIPS: Final = frozenset({"bot_author", "bot_unknown", "own_pr"})
 QUEUE_REASONS: Final = ("waiting_slot", "daily_limit", "held", "submit_failed", "retry_wait")

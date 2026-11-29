@@ -36,6 +36,7 @@ def cfg(**kw: Any) -> SkipConfig:
         "external_authors": "skip",
         "trusted_authors": [],
         "trusted_author_ids": [],
+        "authors": {},
     }
     base.update(kw)
     return SkipConfig.from_strings(**base)

@@ -26,6 +26,19 @@ me:
 start:
   external_authors: skip
 
+# Per-author rules (global only; not under repos.<id>, not from flags or the environment).
+# Keys are <host>:<account id> as forgectl reports it, compared exactly (never a login); the
+# host must be one of hosts. Entries only restrict and never grant trust (that is
+# auto_approve.trusted_author_ids): start: skip stores the author's requests as skipped
+# (author_rule); auto_post: false and auto_approve: false stop automatic actions; the tier
+# limits may not exceed the global ones. At most 1000 entries; an entry sets at least one key.
+# authors:
+#   "git.example.com:1001":
+#     start: skip
+#   "git.example.com:1002":
+#     auto_post: false
+#     max_approve_tier: 0
+
 max_rounds: 3        # rounds per PR across request instances; per-repo override allowed
 max_concurrent: 2    # rounds with a running session; with jobsctl the lower of this and jobsctl's free slots
 max_attempts: 2      # launches per round before it fails
