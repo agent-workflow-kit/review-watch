@@ -309,6 +309,7 @@ _ITEM_RESKIP: Final = (
     " AND rev = ?"
 )
 _ITEM_FLAG_POSTED: Final = "UPDATE items SET posted_since_snapshot = 1 WHERE id = ?"
+_ITEM_DECISIONS: Final = "UPDATE items SET hook_decision_ids = ? WHERE id = ?"
 _ITEM_ADOPT: Final = (
     "UPDATE items SET instance = ?, rev = rev + 1, updated_at = max(updated_at, ?)"
     " WHERE id = ? AND instance IS NULL AND rev = ?"
@@ -848,6 +849,14 @@ class Items:
             )
             out.append(ClosedRound(round_id, state, job_id, run_id))
         return tuple(out)
+
+    def record_hook_decisions(self, item_id: str, decision_ids: Sequence[str]) -> None:
+        """Store the ``pre-round`` hook's decision ids on the item (a veto; ids are validated)."""
+        ids = list(decision_ids)
+        if len(ids) > 32 or not all(is_valid_id("decision_id", d) for d in ids):
+            raise StoreInputError("decision ids must be a short list of valid ids")
+        self.get(item_id)
+        self.conn.execute(_ITEM_DECISIONS, (json.dumps(ids) if ids else None, item_id))
 
     def mark_posted(self, item_id: str, *, expect_state: str, expect_rev: int) -> Change:
         """``open -> posted`` once the latest round is ``posted`` (flags a snapshot); a
