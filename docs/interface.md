@@ -758,6 +758,31 @@ Cross-field checks the config loader makes beyond the schema (ranges are the sch
 - Safety keys (`max_*_tier`, `tiers.*`, `off_limits`, `auto_*`, `gate.*`, `limits.*`, `start.*`) cannot be set from the environment. `max_rounds`, `max_attempts` and `max_concurrent` per repo are free (cost, not safety).
 - `repos.<id>` keys that match no seen repo in the last 30 days are listed by `status` (`unmatched_repo_keys`), not refused.
 
+## Per-author rules (1.x, not in effect)
+
+This section is the contract for a 1.x release (#46, design D-23). Nothing in it applies to 0.x: a 0.x config with an `authors` key is refused as an unknown key (`config_invalid`), and the schemas, the Config table and the rule-code lists above do not contain it yet. When it is implemented, these rules move into those sections and this section is removed.
+
+A per-author rule makes review-watch stricter for one author's requests. It can only restrict; it never grants trust and never loosens a global or per-repo value.
+
+- **Key.** `authors` is a global map whose keys are `<host>:<account id>` (the grammar of `auto_approve.trusted_author_ids`): the configured host of the PR and the author's account id as forgectl reports it, both compared exactly. A login is never used. The host part must be one of `hosts`; at most 1000 entries.
+- **Entry.** Each entry sets one or more of the keys below and nothing else; an empty entry is invalid.
+
+| Entry key | Allowed values | Effect |
+|---|---|---|
+| `start` | `skip` | the author's requests are stored `skipped` with reason `author_rule`; no round starts automatically |
+| `auto_post` | `false` | no automatic post (and so no automatic approve) for the author's rounds |
+| `auto_approve` | `false` | no automatic approve for the author's rounds |
+| `max_post_tier` | 0 to 3, at most the global `max_post_tier` | the post limit for the author's rounds is the lower of this and the repo's |
+| `max_approve_tier` | 0 to 3, at most the global `max_approve_tier` | the approve limit is the lower of this, the entry's `max_post_tier` and the repo's limits |
+
+- **Precedence.** An entry is applied last, after `repos.<id>` and flags: each value is the strictest of the global, repo, flag and author values. A flag on `authors`, a `repos.<id>.authors` key and any `REVIEW_WATCH_AUTHORS` variable are `config_invalid`. Drop-ins merge per entry like `repos.<id>`. `config_sha256` covers the map.
+- **Validation** (`config_invalid` with `details.key` such as `authors.<id>.start`): `start` other than `skip`, `auto_post` or `auto_approve` other than `false`, a tier above the global value, a host part not in `hosts`, an empty entry, more than 1000 entries. A refused loosening value names `auto_approve.trusted_author_ids` as the way to trust an author. A tier above the repo's own value is valid and has no effect there.
+- **Skip rule.** `author_rule` is evaluated after `own_pr` and before `author_external`. It is not a permanent skip: `reject` and `rerun` work as for `author_external` (a human `rerun` creates the round; the entry still governs its automatic actions). It is not in the recheck class; when the entry no longer has `start: skip`, `poll` matches the listing's author id and takes one snapshot of the item at the next poll. A re-request of a `posted` item, or a cleared skip, whose author has `start: skip` creates no round: the item keeps its state and `round_not_created` is logged with reason `author_rule`.
+- **Hard rule.** `author_rule` fails for post and approve when the entry has `auto_post: false` or the bound tier is above the entry's `max_post_tier`, and for approve when the entry has `auto_approve: false` or the tier is above the lower of the entry's two limits. It is checked independently of `tier_too_high`, so both can be listed in `auto_blocked_by`. It runs at every hard-rule check (both checks of Automatic actions), so a new entry also blocks a round that is already `drafted`; a round it blocks gets no gate call.
+- **Fail closed.** When `authors` is not empty: an author account id that is not bound to the draft's head, fails the token checks of Fact binding, or contains `:` is `facts_unbound` for post and approve, and a request whose author id is unknown is skipped `author_rule`. An empty or missing `authors` changes nothing.
+- **Unchanged.** The tier, its reasons, the gate input and the stored `tier`; `tiers.trusted_authors` and `auto_approve.trusted_author_ids` (an id can be in both a trust list and `authors`; the restriction wins where they meet); the store (no new column or migration).
+- **Visible in.** `show` and `list --all` (`skip_reason: author_rule`), `show` (`auto_blocked_by` lists `author_rule`), `status` (the skip count per reason) and `log.jsonl` (`item_state`, `round_not_created`).
+
 ## Environment variables
 
 Scalar config keys read `REVIEW_WATCH_<KEY>` (dashes and nesting joined with `__`, for example `REVIEW_WATCH_POLL__MAX_SNAPSHOTS`), except the safety keys listed in Config validation. Lists, `hooks`, `repos` and the tool commands cannot be set from the environment. Hook variables: `REVIEW_WATCH_HOOK`, `REVIEW_WATCH_ID`, `REVIEW_WATCH_OBJECT_TYPE`.
