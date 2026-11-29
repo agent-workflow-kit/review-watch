@@ -204,9 +204,10 @@ def validate_glob(pattern: str) -> str:
             "(there is no bracket class, alternation or escape)"
         )
     if not _GLOB_CHARS.fullmatch(pattern):
-        bad = next(c for c in pattern if not _GLOB_CHARS.fullmatch(c))
+        at = next(i for i, c in enumerate(pattern) if not _GLOB_CHARS.fullmatch(c))
         raise ValueError(
-            f"contains the disallowed character {bad!r} (allowed: letters, digits and ._*?/:@+-)"
+            f"contains a disallowed character at index {at} "
+            "(allowed: letters, digits and ._*?/:@+-)"
         )
     if pattern.startswith("/"):
         raise ValueError("must not start with /")
@@ -1049,6 +1050,14 @@ def _source(prov: Provenance, loc: tuple[Any, ...]) -> str | None:
     return None
 
 
+def _blame_source(prov: Provenance, loc: tuple[Any, ...], blame: tuple[Any, ...]) -> str | None:
+    """A flag that set the failing key itself is the cause; otherwise blame the blamed key."""
+    own = prov.get(loc)
+    if own is not None and own.startswith("flag "):
+        return own
+    return _source(prov, blame)
+
+
 def _describe(err: Mapping[str, Any]) -> str:
     kind = err["type"]
     if kind == "missing":
@@ -1131,7 +1140,7 @@ def _validate(raw: dict[str, Any], prov: Provenance, hint: str) -> Settings:
     found = _cross_check(settings)
     if found:
         raise ConfigError(
-            [Problem(_key(loc), msg, _source(prov, blame)) for loc, msg, blame in found]
+            [Problem(_key(loc), msg, _blame_source(prov, loc, blame)) for loc, msg, blame in found]
         )
     if settings.me.name is None:
         name = _os_username()

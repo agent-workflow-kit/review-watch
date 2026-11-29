@@ -1386,3 +1386,18 @@ def test_empty_config_path_is_refused_with_a_sensible_message() -> None:
     with pytest.raises(ConfigError) as exc:
         load_config("")
     assert exc.value.key == "--config" and "empty" in exc.value.message
+
+
+def test_glob_error_never_quotes_the_disallowed_character() -> None:
+    with pytest.raises(ValueError) as exc:
+        cfg.validate_glob("ab$cd")
+    assert "$" not in str(exc.value)
+    assert "disallowed character at index 2" in str(exc.value)
+
+
+def test_auto_approve_error_blames_the_flag_that_enabled_it(main_file: Path) -> None:
+    main_file.write_text(MINIMAL + "auto_post: {enabled: false}\n")
+    with pytest.raises(ConfigError) as exc:
+        load_config(flags={"auto_approve.enabled": True})
+    assert exc.value.key == "auto_approve.enabled"
+    assert exc.value.problems[0].source == "flag auto_approve.enabled"
