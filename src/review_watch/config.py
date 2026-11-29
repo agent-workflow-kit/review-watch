@@ -33,6 +33,7 @@ from pydantic import (
     field_validator,
 )
 
+from review_watch.pathmatch import validate_allowlist_glob, validate_glob
 from review_watch.sanitize import GRAMMARS
 
 TOOL = "review-watch"
@@ -179,7 +180,6 @@ _POLL_DEADLINE = re.compile(
     r"(?:[5-9]|[1-9][0-9]|1[01][0-9]|120)m|[12]h|"
     r"(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s"
 )
-_GLOB_CHARS = re.compile(r"[A-Za-z0-9._*?/:@+-]+")
 _UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 
 
@@ -190,47 +190,6 @@ def _matcher(regex: re.Pattern[str], what: str) -> Callable[[str], str]:
         return value
 
     return check
-
-
-def validate_glob(pattern: str) -> str:
-    """Validate a repo-id or path glob (docs/interface.md, Path matching); return it."""
-    if not pattern:
-        raise ValueError("must not be empty")
-    if len(pattern) > 256:
-        raise ValueError("must be at most 256 characters")
-    if any(c in pattern for c in "[]{}\\"):
-        raise ValueError(
-            "contains [ ] { } or backslash, which are not allowed "
-            "(there is no bracket class, alternation or escape)"
-        )
-    if not _GLOB_CHARS.fullmatch(pattern):
-        at = next(i for i, c in enumerate(pattern) if not _GLOB_CHARS.fullmatch(c))
-        raise ValueError(
-            f"contains a disallowed character at index {at} "
-            "(allowed: letters, digits and ._*?/:@+-)"
-        )
-    if pattern.startswith("/"):
-        raise ValueError("must not start with /")
-    segments = pattern.split("/")
-    if "" in segments:
-        raise ValueError("must not have an empty segment (a trailing / or //)")
-    if any(s in {".", ".."} for s in segments):
-        raise ValueError("must not have a . or .. segment")
-    for seg in segments:
-        if "**" in seg and seg != "**":
-            raise ValueError("** is allowed only as a whole segment")
-        if seg != "**" and seg.count("*") > 3:
-            raise ValueError("a segment may have at most three *")
-    if segments.count("**") > 3:
-        raise ValueError("at most three ** segments are allowed")
-    return pattern
-
-
-def _path_with_slash(pattern: str) -> str:
-    validate_glob(pattern)
-    if "/" not in pattern:
-        raise ValueError("every auto_approve.paths entry must contain a /")
-    return pattern
 
 
 def parse_duration(text: str) -> float:
@@ -325,6 +284,7 @@ def _repo_id(value: str) -> str:
 Host = Annotated[str, AfterValidator(_host)]
 RepoId = Annotated[str, AfterValidator(_repo_id)]
 Glob = Annotated[str, AfterValidator(validate_glob)]
+AllowGlob = Annotated[str, AfterValidator(validate_allowlist_glob)]
 Globs = Annotated[list[Glob], AfterValidator(_unique)]
 Login = Annotated[str, AfterValidator(_matcher(_LOGIN, "an account login"))]
 Policy = Annotated[str, AfterValidator(_matcher(_POLICY, "a gatectl policy name"))]
@@ -530,10 +490,7 @@ class RepoAutoPost(_Model):
 class RepoAutoApprove(_Model):
     enabled: bool | None = None
     policy: Policy | None = None
-    paths: (
-        Annotated[list[Annotated[str, AfterValidator(_path_with_slash)]], AfterValidator(_unique)]
-        | None
-    ) = None
+    paths: Annotated[list[AllowGlob], AfterValidator(_unique)] | None = None
     trusted_author_ids: Any = None
 
     _ids_refused = field_validator("trusted_author_ids")(_refuse("is global only"))
