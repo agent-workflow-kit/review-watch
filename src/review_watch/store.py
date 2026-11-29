@@ -18,10 +18,15 @@ Rules this module keeps:
   parameter.
 * The state directory, ``tmp/`` and ``state.db`` are checked (not a symlink, owned by the user,
   not group or other writable) and files are created ``0600`` with ``O_EXCL|O_NOFOLLOW``.
+* Every refusal (newer, foreign, damaged or mismatching store) is decided before the file is
+  written: no ``journal_mode`` change, no migration, no mode change on a refused store.
+* Outbox rows are only ever removed by the whole-item cascade (issue #35), never one by one,
+  which keeps the per-(object, hook) counter and so every ``event_id`` unique for good.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -29,6 +34,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import struct
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -54,15 +60,22 @@ DEFAULT_BUSY_TIMEOUT_MS: Final = 5_000
 
 REVISION_KINDS: Final = frozenset({"draft", "edit", "reanchor"})
 OUTBOX_HOOKS: Final = frozenset({"post-draft", "post-attention", "post-post"})
+HOST_OUTBOX_HOOKS: Final = frozenset({"post-attention"})
+LOG_LEVELS: Final = frozenset({"debug", "info", "warn", "error"})
+MAX_BUSY_TIMEOUT_MS: Final = 3_600_000
 
 _SQLITE_MAGIC: Final = b"SQLite format 3\x00"
-_ACTOR_RE: Final = re.compile(r"(human|auto):[A-Za-z0-9._@-]{1,64}")
+_HUMAN_ACTOR_RE: Final = re.compile(r"human:[A-Za-z0-9._@-]{1,64}")
 _TS_RE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
 _EVENT_KIND_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _REF_PREFIX_RE: Final = re.compile(r"[a-z2-7]{4,8}")
 _ROUND_N_RE: Final = re.compile(r"[1-9][0-9]{0,8}")
 _NAME_PART_RE: Final = re.compile(r"[A-Za-z0-9._-]{0,64}")
 _MAX_REF_LENGTH: Final = 300
+_MAX_INT: Final = 2**31 - 1  # every integer handed to SQLite is bounded well below int64
+_TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
+_HEADER_SIZE: Final = 100
+_VERSION_OFFSET: Final = 60
 _MAX_JSON_DEPTH: Final = 20
 _TMP_NAME_ATTEMPTS: Final = 10
 
@@ -77,10 +90,17 @@ class StoreError(Exception):
     code: str = "internal"
     reason: str = "store_error"
 
-    def __init__(self, message: str, *, reason: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         if reason is not None:
             self.reason = reason
+        self.details: dict[str, Any] = details or {}
 
 
 class StateUnsafe(StoreError):
@@ -138,6 +158,17 @@ class StoreBusy(StoreError):
     reason = "store_busy"
 
 
+class StoreIOError(StoreError):
+    """The operating system or SQLite could not read or write the store (exit 12).
+
+    ``store_disk_full`` for a full disk or quota, ``store_io`` for any other I/O failure.
+    """
+
+    exit_code = 12
+    code = "failed"
+    reason = "store_io"
+
+
 class StoreInputError(StoreError, ValueError):
     """A caller passed a malformed value (never reaches SQL)."""
 
@@ -173,19 +204,28 @@ class RefAmbiguous(StoreError):
 
 
 class RevisionLimit(StoreError):
-    """A round already holds the maximum number of revisions."""
+    """A round already holds the maximum number of revisions (exit 2 ``usage`` ``invalid_draft``).
+
+    ``invalid_draft`` is the documented reason; ``details["cause"]`` says which bound.
+    """
 
     exit_code = 2
-    code = "invalid_draft"
-    reason = "revision_limit"
+    code = "usage"
+    reason = "invalid_draft"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(f"revision_limit: {message}", details={"cause": "revision_limit"})
 
 
 class RevisionTooLarge(StoreError):
-    """A revision is larger than the per-revision bound."""
+    """A revision is larger than the per-revision bound (exit 2 ``usage`` ``invalid_draft``)."""
 
     exit_code = 2
-    code = "invalid_draft"
-    reason = "revision_too_large"
+    code = "usage"
+    reason = "invalid_draft"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(f"revision_too_large: {message}", details={"cause": "revision_too_large"})
 
 
 # --- time -------------------------------------------------------------------------------
@@ -201,9 +241,14 @@ def utc_now() -> str:
 
 
 def _check_ts(value: str) -> str:
-    if not isinstance(value, str) or _TS_RE.fullmatch(value) is None:
-        raise StoreInputError("timestamp must be UTC YYYY-MM-DDTHH:MM:SS.ffffffZ")
-    return value
+    if isinstance(value, str) and _TS_RE.fullmatch(value) is not None:
+        try:
+            datetime.strptime(value, _TS_FORMAT)
+        except ValueError:
+            pass
+        else:
+            return value
+    raise StoreInputError("timestamp must be a real UTC moment, YYYY-MM-DDTHH:MM:SS.ffffffZ")
 
 
 # --- migrations -------------------------------------------------------------------------
@@ -218,12 +263,18 @@ class Migration:
     statements: tuple[str, ...]
 
 
+# Column mapping between the stored rounds and the documented round object (interface.md,
+# Result objects): ``item`` is ``item_id``; ``post`` is ``post_result``; ``post_gate``,
+# ``approve_gate`` and ``auto_blocked_by`` are kept together in ``gate_records`` (JSON);
+# ``failure`` and ``last_failure`` are JSON; ``meta`` is the JSON of ``meta.review_run``.
+# ``base_ref`` is the documented base (the pr-comment ``anchor.base_ref``); ``base_sha`` is an
+# extra the schema keeps for a pinned base commit and is not part of the round object.
 _V1: Final = Migration(
     1,
     "initial schema",
     (
         """CREATE TABLE schema_migrations (
-            version INTEGER PRIMARY KEY CHECK (version >= 1),
+            version INTEGER PRIMARY KEY CHECK (typeof(version) = 'integer' AND version >= 1),
             name TEXT NOT NULL,
             applied_at TEXT NOT NULL
         )""",
@@ -241,7 +292,8 @@ _V1: Final = Migration(
             skip_reason TEXT,
             request_state TEXT,
             requested_at TEXT,
-            not_found_count INTEGER NOT NULL DEFAULT 0,
+            not_found_count INTEGER NOT NULL DEFAULT 0
+                CHECK (typeof(not_found_count) = 'integer' AND not_found_count >= 0),
             unreachable INTEGER NOT NULL DEFAULT 0 CHECK (unreachable IN (0, 1)),
             vetoed_head TEXT,
             hook_decision_ids TEXT,
@@ -266,34 +318,47 @@ _V1: Final = Migration(
         """CREATE TABLE rounds (
             id TEXT PRIMARY KEY,
             item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,
-            n INTEGER NOT NULL CHECK (n BETWEEN 1 AND 999999999),
+            n INTEGER NOT NULL
+                CHECK (typeof(n) = 'integer' AND n BETWEEN 1 AND 999999999),
             state TEXT NOT NULL,
             queue_reason TEXT,
             reason TEXT,
-            rev INTEGER NOT NULL DEFAULT 0,
+            rev INTEGER NOT NULL DEFAULT 0 CHECK (typeof(rev) = 'integer' AND rev >= 0),
             trigger TEXT,
             head_sha TEXT,
             base_sha TEXT,
-            tier INTEGER,
+            base_ref TEXT,
+            tier INTEGER
+                CHECK (tier IS NULL OR (typeof(tier) = 'integer' AND tier BETWEEN 0 AND 3)),
             tier_reasons TEXT,
             phase TEXT,
             run_id TEXT,
             run_ids TEXT,
             job_id TEXT,
-            attempt INTEGER NOT NULL DEFAULT 0,
+            attempt INTEGER NOT NULL DEFAULT 0
+                CHECK (typeof(attempt) = 'integer' AND attempt >= 0),
+            draft_id TEXT,
+            meta TEXT,
+            hook_decision_ids TEXT,
             not_before TEXT,
             launch_override TEXT,
             limit_exempt INTEGER NOT NULL DEFAULT 0 CHECK (limit_exempt IN (0, 1)),
-            escalations INTEGER NOT NULL DEFAULT 0,
+            escalations INTEGER NOT NULL DEFAULT 0
+                CHECK (typeof(escalations) = 'integer' AND escalations >= 0),
             escalation_kind TEXT,
+            escalated_since TEXT,
             last_failure TEXT,
             session_launched INTEGER NOT NULL DEFAULT 0 CHECK (session_launched IN (0, 1)),
             gate_records TEXT,
             flags TEXT,
-            revision INTEGER,
+            revision INTEGER
+                CHECK (revision IS NULL OR (typeof(revision) = 'integer' AND revision >= 1)),
             edited INTEGER NOT NULL DEFAULT 0 CHECK (edited IN (0, 1)),
             reanchored INTEGER NOT NULL DEFAULT 0 CHECK (reanchored IN (0, 1)),
             stale_reason TEXT,
+            stale_head_sha TEXT,
+            stale_since TEXT,
+            reject_reason TEXT,
             closed_reason TEXT,
             failure TEXT,
             post_intent TEXT,
@@ -312,11 +377,11 @@ _V1: Final = Migration(
         "CREATE INDEX rounds_state ON rounds (state)",
         """CREATE TABLE revisions (
             round_id TEXT NOT NULL REFERENCES rounds (id) ON DELETE CASCADE,
-            n INTEGER NOT NULL CHECK (n >= 1),
+            n INTEGER NOT NULL CHECK (typeof(n) = 'integer' AND n >= 1),
             kind TEXT NOT NULL,
             author TEXT,
             sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
-            size INTEGER NOT NULL CHECK (size >= 0),
+            size INTEGER NOT NULL CHECK (typeof(size) = 'integer' AND size >= 0),
             blob BLOB,
             created_at TEXT NOT NULL,
             PRIMARY KEY (round_id, n),
@@ -325,7 +390,7 @@ _V1: Final = Migration(
         """CREATE TABLE runs (
             round_id TEXT NOT NULL REFERENCES rounds (id) ON DELETE CASCADE,
             run_id TEXT NOT NULL,
-            attempt INTEGER NOT NULL,
+            attempt INTEGER NOT NULL CHECK (typeof(attempt) = 'integer' AND attempt >= 0),
             state TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -334,15 +399,17 @@ _V1: Final = Migration(
         """CREATE TABLE events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT NOT NULL,
-            item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+            item_id TEXT REFERENCES items (id) ON DELETE CASCADE,
             round_id TEXT REFERENCES rounds (id) ON DELETE CASCADE,
             kind TEXT NOT NULL,
+            level TEXT NOT NULL DEFAULT 'info',
             data TEXT NOT NULL,
             hook TEXT,
             object_id TEXT,
-            seq INTEGER,
+            seq INTEGER CHECK (seq IS NULL OR (typeof(seq) = 'integer' AND seq >= 1)),
             event_id TEXT,
             delivered_at TEXT,
+            CHECK (item_id IS NOT NULL OR (hook IS NOT NULL AND round_id IS NULL)),
             CHECK ((hook IS NULL) = (event_id IS NULL)),
             CHECK ((hook IS NULL) = (seq IS NULL)),
             CHECK ((hook IS NULL) = (object_id IS NULL))
@@ -353,7 +420,7 @@ _V1: Final = Migration(
             WHERE hook IS NOT NULL""",
         """CREATE TABLE leases (
             name TEXT PRIMARY KEY,
-            holder_pid INTEGER NOT NULL,
+            holder_pid INTEGER NOT NULL CHECK (typeof(holder_pid) = 'integer' AND holder_pid >= 0),
             holder_start TEXT NOT NULL,
             token TEXT NOT NULL,
             acquired_at TEXT NOT NULL,
@@ -362,7 +429,8 @@ _V1: Final = Migration(
         )""",
         """CREATE TABLE hosts (
             host TEXT PRIMARY KEY,
-            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0
+                CHECK (typeof(consecutive_failures) = 'integer' AND consecutive_failures >= 0),
             last_error TEXT,
             last_alert_at TEXT,
             updated_at TEXT NOT NULL
@@ -393,6 +461,9 @@ _ROLLBACK: Final = "ROLLBACK"
 _USER_TABLES: Final = (
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
 )
+_USER_INDEXES: Final = (
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+)
 _TABLE_COLUMNS: Final = "SELECT name FROM pragma_table_info(?)"
 _LEDGER_ROWS: Final = "SELECT version FROM schema_migrations ORDER BY version"
 _LEDGER_INSERT: Final = "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)"
@@ -409,23 +480,29 @@ _REV_LIST: Final = (
 )
 _REV_GET: Final = "SELECT blob, sha256, size FROM revisions WHERE round_id = ? AND n = ?"
 _EVENT_INSERT: Final = (
-    "INSERT INTO events (ts, item_id, round_id, kind, data) VALUES (?, ?, ?, ?, ?)"
+    "INSERT INTO events (ts, item_id, round_id, kind, level, data) VALUES (?, ?, ?, ?, ?, ?)"
 )
+# The newest N rows, returned oldest first.
 _EVENT_LIST_ITEM: Final = (
-    "SELECT id, ts, item_id, round_id, kind, data FROM events"
-    " WHERE item_id = ? AND hook IS NULL ORDER BY id LIMIT ?"
+    "SELECT id, ts, item_id, round_id, kind, level, data FROM ("
+    "SELECT id, ts, item_id, round_id, kind, level, data FROM events"
+    " WHERE item_id = ? AND hook IS NULL ORDER BY id DESC LIMIT ?) ORDER BY id"
 )
 _EVENT_LIST_ROUND: Final = (
-    "SELECT id, ts, item_id, round_id, kind, data FROM events"
-    " WHERE item_id = ? AND round_id = ? AND hook IS NULL ORDER BY id LIMIT ?"
+    "SELECT id, ts, item_id, round_id, kind, level, data FROM ("
+    "SELECT id, ts, item_id, round_id, kind, level, data FROM events"
+    " WHERE item_id = ? AND round_id = ? AND hook IS NULL ORDER BY id DESC LIMIT ?)"
+    " ORDER BY id"
 )
+# The counter is max(seq) + 1: safe because outbox rows are never deleted one by one (only by
+# the whole-item cascade, issue #35), so a delivered row's number is never handed out again.
 _OUTBOX_SEQ: Final = "SELECT coalesce(max(seq), 0) FROM events WHERE object_id = ? AND hook = ?"
 _OUTBOX_INSERT: Final = (
     "INSERT INTO events (ts, item_id, round_id, kind, data, hook, object_id, seq, event_id)"
     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _OUTBOX_PENDING: Final = (
-    "SELECT event_id, hook, item_id, round_id, data, ts FROM events"
+    "SELECT event_id, hook, item_id, round_id, object_id, data, ts FROM events"
     " WHERE hook IS NOT NULL AND delivered_at IS NULL ORDER BY id LIMIT ?"
 )
 _OUTBOX_DELIVER: Final = (
@@ -451,9 +528,30 @@ def _unsafe(path: Path, what: str, reason: str) -> StateUnsafe:
     return StateUnsafe(f"{path} is unsafe: {what}", reason=reason)
 
 
+def _map_oserror(error: OSError, path: Path) -> StoreError:
+    """A documented store error for an operating-system failure on ``path``."""
+    if isinstance(error, (NotADirectoryError, FileExistsError)):
+        return _unsafe(path, "a path component is not a directory", "not_a_directory")
+    if error.errno == errno.ELOOP:
+        return _unsafe(path, "it is a symlink", "symlink")
+    if isinstance(error, PermissionError):
+        return _unsafe(path, "the current user may not access it", "inaccessible")
+    if error.errno in (errno.ENOSPC, errno.EDQUOT):
+        return StoreIOError(f"no space left for {path}: {error.strerror}", reason="store_disk_full")
+    return StoreIOError(f"cannot use {path}: {error.strerror or error}")
+
+
 def check_private_dir(path: Path) -> None:
-    """Raise :class:`StateUnsafe` unless ``path`` is a real directory we own and only we write."""
-    info = path.lstat()
+    """Raise :class:`StateUnsafe` unless ``path`` is a real directory we own and only we write.
+
+    A missing ``path`` raises :class:`FileNotFoundError` (callers decide what that means).
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise _map_oserror(error, path) from error
     if stat.S_ISLNK(info.st_mode):
         raise _unsafe(path, "it is a symlink", "symlink")
     if not stat.S_ISDIR(info.st_mode):
@@ -466,25 +564,43 @@ def check_private_dir(path: Path) -> None:
 
 def prepare_state_dir(root: Path) -> Path:
     """Create the state directory (mode 0700) when missing, then check it."""
-    root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        os.mkdir(root, 0o700)
-    except FileExistsError:
-        pass
-    check_private_dir(root)
+        root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.mkdir(root, 0o700)
+        except FileExistsError:
+            pass
+    except OSError as error:
+        raise _map_oserror(error, root) from error
+    try:
+        check_private_dir(root)
+    except FileNotFoundError as error:
+        raise _map_oserror(error, root) from error
     return root
 
 
 def _check_db_file(path: Path, *, tighten: bool) -> None:
-    info = path.lstat()
+    """Check ``state.db``; a writable open tightens loose modes, a read-only one refuses them."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise _map_oserror(error, path) from error
     if stat.S_ISLNK(info.st_mode):
         raise _unsafe(path, "it is a symlink", "symlink")
     if not stat.S_ISREG(info.st_mode):
         raise _unsafe(path, "it is not a regular file", "not_a_file")
     if info.st_uid != os.geteuid():
         raise _unsafe(path, "it is not owned by the current user", "not_owner")
-    if tighten and info.st_mode & 0o077:
-        os.chmod(path, 0o600)
+    if tighten:
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            try:
+                os.chmod(path, 0o600)
+            except OSError as error:
+                raise _map_oserror(error, path) from error
+    elif info.st_mode & 0o022:
+        raise _unsafe(path, "it is writable by group or others", "writable_by_others")
 
 
 def _check_name_part(value: str, what: str) -> str:
@@ -504,17 +620,20 @@ def create_private_file(root: Path, *, prefix: str = "", suffix: str = "") -> tu
     root = prepare_state_dir(Path(root))
     tmp = root / TMP_DIR_NAME
     try:
-        os.mkdir(tmp, 0o700)
-    except FileExistsError:
-        pass
-    check_private_dir(tmp)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-    for _ in range(_TMP_NAME_ATTEMPTS):
-        path = tmp / f"{prefix}{secrets.token_hex(8)}{suffix}"
         try:
-            return os.open(path, flags, 0o600), path
+            os.mkdir(tmp, 0o700)
         except FileExistsError:
-            continue
+            pass
+        check_private_dir(tmp)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        for _ in range(_TMP_NAME_ATTEMPTS):
+            path = tmp / f"{prefix}{secrets.token_hex(8)}{suffix}"
+            try:
+                return os.open(path, flags, 0o600), path
+            except FileExistsError:
+                continue
+    except OSError as error:
+        raise _map_oserror(error, tmp) from error
     raise StoreError(f"could not create a unique file in {tmp}", reason="tmp_name_collision")
 
 
@@ -560,6 +679,12 @@ def _encode_data(data: object) -> str:
     return encoded
 
 
+def _check_busy_timeout(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_BUSY_TIMEOUT_MS:
+        raise StoreInputError(f"busy_timeout_ms must be an integer from 0 to {MAX_BUSY_TIMEOUT_MS}")
+    return value
+
+
 def _check_limit(limit: object) -> int:
     if type(limit) is not int or not 1 <= limit <= MAX_LIST_LIMIT:
         raise StoreInputError(f"limit must be an integer from 1 to {MAX_LIST_LIMIT}")
@@ -586,6 +711,7 @@ class Event:
     item_id: str
     round_id: str | None
     kind: str
+    level: str
     data: dict[str, Any]
 
 
@@ -593,8 +719,9 @@ class Event:
 class OutboxEvent:
     event_id: str
     hook: str
-    item_id: str
+    item_id: str | None  # None for a host-scoped event
     round_id: str | None
+    object_id: str  # the round, item or host the event_id counts under
     payload: dict[str, Any]
     created_at: str
 
@@ -603,20 +730,37 @@ class OutboxEvent:
 
 
 def _map_operational(error: sqlite3.OperationalError) -> StoreError | None:
+    """A documented store error for a SQLite failure that is not damage; None when unknown."""
     text = str(error).lower()
     if "locked" in text or "busy" in text:
         return StoreBusy(f"state.db is busy: {error}")
     if "readonly" in text:
         return StoreReadOnly(f"state.db is read-only: {error}")
+    if "disk is full" in text or "database or disk is full" in text:
+        return StoreIOError(f"state.db cannot grow: {error}", reason="store_disk_full")
+    if "disk i/o" in text or "unable to open" in text:
+        return StoreIOError(f"state.db could not be read or written: {error}")
     return None
+
+
+def _wrap_operational(error: sqlite3.OperationalError) -> StoreError:
+    return _map_operational(error) or StoreIOError(f"state.db operation failed: {error}")
 
 
 def _has_user_tables(conn: sqlite3.Connection) -> bool:
     return conn.execute(_USER_TABLES).fetchone() is not None
 
 
-def _reference_schema(version: int) -> dict[str, set[str]]:
-    """Tables and columns a store at ``version`` must have, built from the migrations."""
+def _has_wal_content(db_path: Path) -> bool:
+    """True when a non-empty ``-wal`` sits next to ``db_path`` (it may hold committed pages)."""
+    try:
+        return os.stat(f"{db_path}-wal").st_size > 0
+    except OSError:
+        return False
+
+
+def _reference_schema(version: int) -> tuple[dict[str, set[str]], set[str]]:
+    """Tables with columns, and index names, a store at ``version`` must have."""
     ref = sqlite3.connect(":memory:", isolation_level=None)
     try:
         for migration in MIGRATIONS:
@@ -625,13 +769,14 @@ def _reference_schema(version: int) -> dict[str, set[str]]:
             for statement in migration.statements:
                 ref.execute(statement)
         tables = [r[0] for r in ref.execute(_USER_TABLES)]
-        return {t: {r[0] for r in ref.execute(_TABLE_COLUMNS, (t,))} for t in tables}
+        columns = {t: {r[0] for r in ref.execute(_TABLE_COLUMNS, (t,))} for t in tables}
+        return columns, {r[0] for r in ref.execute(_USER_INDEXES)}
     finally:
         ref.close()
 
 
 def _verify_schema(conn: sqlite3.Connection, version: int) -> None:
-    expected = _reference_schema(version)
+    expected, expected_indexes = _reference_schema(version)
     actual_tables = {r[0] for r in conn.execute(_USER_TABLES)}
     for table in sorted(expected):
         if table not in actual_tables:
@@ -645,6 +790,9 @@ def _verify_schema(conn: sqlite3.Connection, version: int) -> None:
                 f"state.db table {table!r} is missing column {column!r}",
                 reason="schema_mismatch",
             )
+    have_indexes = {r[0] for r in conn.execute(_USER_INDEXES)}
+    for index in sorted(expected_indexes - have_indexes):
+        raise StoreCorrupt(f"state.db is missing index {index!r}", reason="schema_mismatch")
     ledger = [r[0] for r in conn.execute(_LEDGER_ROWS)]
     if ledger != list(range(1, version + 1)):
         raise StoreCorrupt(
@@ -690,49 +838,92 @@ class Store:
     ) -> Store:
         """Open (creating and migrating when writable) the store under ``root``.
 
-        A read-only open creates nothing and never migrates: a missing store is
-        :class:`StoreMissing`, an older one :class:`StoreOutdated`.
+        A read-only open never creates, migrates or changes a mode: a missing store is
+        :class:`StoreMissing`, an older one :class:`StoreOutdated`, and a group or other
+        writable ``state.db`` is refused. Refusals are decided from the file header before
+        SQLite touches the file. Opening a live WAL store read-only may still create the
+        ``-shm`` and ``-wal`` sidecars (SQLite needs them to read a WAL database).
+
+        A writable open decides every refusal (newer, foreign, damaged, mismatching) before it
+        switches the file to WAL or migrates it, so a refused store is left byte for byte as
+        it was found.
         """
+        if root is not None and (not isinstance(root, (str, os.PathLike)) or not str(root)):
+            raise StoreInputError("root must be a non-empty path or None")
+        _check_busy_timeout(busy_timeout_ms)
         root_path = Path(os.path.abspath(root)) if root is not None else state_dir()
         db_path = root_path / DB_NAME
-        if readonly:
-            try:
-                check_private_dir(root_path)
-            except FileNotFoundError:
-                raise StoreMissing(f"no state directory at {root_path}") from None
-            try:
-                _check_db_file(db_path, tighten=False)
-            except FileNotFoundError:
-                raise StoreMissing(f"no state.db in {root_path}") from None
-        else:
-            prepare_state_dir(root_path)
-            try:
-                fd = os.open(
-                    db_path,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    0o600,
-                )
-                os.close(fd)
-            except FileExistsError:
-                pass
-            _check_db_file(db_path, tighten=True)
-        cls._check_header(db_path)
+        now = clock or utc_now
+        try:
+            if readonly:
+                try:
+                    check_private_dir(root_path)
+                except FileNotFoundError:
+                    raise StoreMissing(f"no state directory at {root_path}") from None
+                try:
+                    _check_db_file(db_path, tighten=False)
+                except FileNotFoundError:
+                    raise StoreMissing(f"no state.db in {root_path}") from None
+            else:
+                prepare_state_dir(root_path)
+                try:
+                    fd = os.open(
+                        db_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                    )
+                    os.close(fd)
+                except FileExistsError:
+                    pass
+                _check_db_file(db_path, tighten=True)
+            cls._check_header(db_path, readonly=readonly)
+        except OSError as error:
+            raise _map_oserror(error, db_path) from error
         conn = cls._connect(db_path, readonly=readonly, busy_timeout_ms=busy_timeout_ms)
         try:
-            cls._prepare(conn, db_path, readonly=readonly, clock=clock or utc_now)
+            cls._prepare(conn, db_path, readonly=readonly, clock=now)
         except BaseException:
             conn.close()
             raise
-        return cls(root_path, conn, readonly=readonly, clock=clock or utc_now)
+        return cls(root_path, conn, readonly=readonly, clock=now)
 
     @staticmethod
-    def _check_header(db_path: Path) -> None:
-        with open(db_path, "rb") as handle:
-            head = handle.read(len(_SQLITE_MAGIC))
-        if head and head != _SQLITE_MAGIC:
+    def _check_header(db_path: Path, *, readonly: bool) -> None:
+        """Refuse a file that is not ours from its raw 100-byte header, without SQLite.
+
+        Bad magic, a short file, a negative or newer ``user_version`` are refused for every open;
+        a read-only open also refuses an empty file or version 0 (never a store of ours) unless a
+        non-empty ``-wal`` may still hold the first migration. OSError propagates to the caller.
+        """
+        fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            head = os.read(fd, _HEADER_SIZE)
+        finally:
+            os.close(fd)
+        if not head:
+            if readonly:
+                raise StoreCorrupt(
+                    f"{db_path} is empty, not a review-watch store (nothing was changed)",
+                    reason="unrecognized_database",
+                )
+            return
+        if len(head) < _HEADER_SIZE or head[: len(_SQLITE_MAGIC)] != _SQLITE_MAGIC:
             raise StoreCorrupt(
                 f"{db_path} is not a SQLite database (bad header); it was left untouched",
                 reason="not_a_database",
+            )
+        (version,) = struct.unpack(">i", head[_VERSION_OFFSET : _VERSION_OFFSET + 4])
+        if version < 0:
+            raise StoreCorrupt(
+                f"{db_path} has a negative schema version ({version})", reason="bad_version"
+            )
+        if version > latest_version():
+            raise _newer(db_path, version)
+        if version == 0 and readonly and not _has_wal_content(db_path):
+            raise StoreCorrupt(
+                f"{db_path} has no review-watch schema version; "
+                "it is not a review-watch store (nothing was changed)",
+                reason="unrecognized_database",
             )
 
     @staticmethod
@@ -743,6 +934,11 @@ class Store:
             return sqlite3.connect(
                 uri, uri=True, isolation_level=None, timeout=busy_timeout_ms / 1000
             )
+        except sqlite3.OperationalError as error:
+            mapped = _map_operational(error)
+            if mapped is not None:
+                raise mapped from error
+            raise StoreCorrupt(f"cannot open {db_path}: {error}", reason="open_failed") from error
         except sqlite3.Error as error:
             raise StoreCorrupt(f"cannot open {db_path}: {error}", reason="open_failed") from error
 
@@ -760,16 +956,28 @@ class Store:
                 )
             if version > latest_version():
                 raise _newer(db_path, version)
+            # Every refusal below is decided with reads only, before WAL or a migration.
+            if version == 0 and (readonly or _has_user_tables(conn)):
+                raise StoreCorrupt(
+                    f"{db_path} has tables but no review-watch schema version; "
+                    "it is not a review-watch store (nothing was changed)"
+                    if not readonly
+                    else f"{db_path} has no review-watch schema version; "
+                    "it is not a review-watch store (nothing was changed)",
+                    reason="unrecognized_database",
+                )
+            if version > 0:
+                _verify_schema(conn, version)
+            if version < latest_version() and readonly:
+                raise StoreOutdated(
+                    f"{db_path} is at schema version {version}, this review-watch needs "
+                    f"{latest_version()}; run a command that writes (such as poll) to migrate"
+                )
             if not readonly:
                 cls._enable_wal(conn)
-            if version < latest_version():
-                if readonly:
-                    raise StoreOutdated(
-                        f"{db_path} is at schema version {version}, this review-watch needs "
-                        f"{latest_version()}; run a command that writes (such as poll) to migrate"
-                    )
-                version = cls._migrate(conn, db_path, clock)
-            _verify_schema(conn, version)
+                if version < latest_version():
+                    version = cls._migrate(conn, db_path, clock)
+                    _verify_schema(conn, version)
         except sqlite3.OperationalError as error:
             mapped = _map_operational(error)
             if mapped is not None:
@@ -820,7 +1028,9 @@ class Store:
                             f"migration {migration.version} ({migration.name}) left schema "
                             f"version {reached}, expected {migration.version}"
                         )
-                    conn.execute(_LEDGER_INSERT, (migration.version, migration.name, clock()))
+                    conn.execute(
+                        _LEDGER_INSERT, (migration.version, migration.name, _check_ts(clock()))
+                    )
                 except sqlite3.OperationalError as error:
                     mapped = _map_operational(error)
                     if mapped is not None:
@@ -888,10 +1098,7 @@ class Store:
         try:
             conn.execute(_BEGIN)
         except sqlite3.OperationalError as error:
-            mapped = _map_operational(error)
-            if mapped is not None:
-                raise mapped from error
-            raise
+            raise _wrap_operational(error) from error
         try:
             yield
             conn.execute(_COMMIT)
@@ -899,13 +1106,11 @@ class Store:
             if conn.in_transaction:
                 conn.execute(_ROLLBACK)
             if isinstance(error, sqlite3.OperationalError):
-                mapped = _map_operational(error)
-                if mapped is not None:
-                    raise mapped from error
+                raise _wrap_operational(error) from error
             raise
 
     def _now(self) -> str:
-        return self._clock()
+        return _check_ts(self._clock())
 
     # -- references ------------------------------------------------------------------------
 
@@ -964,8 +1169,8 @@ class Store:
         if kind == "draft":
             if author is not None:
                 raise StoreInputError("a draft revision has no author")
-        elif not isinstance(author, str) or _ACTOR_RE.fullmatch(author) is None:
-            raise StoreInputError("an edit or reanchor revision needs an actor like human:name")
+        elif not isinstance(author, str) or _HUMAN_ACTOR_RE.fullmatch(author) is None:
+            raise StoreInputError("an edit or reanchor revision needs a human actor (human:name)")
         stamp = _check_ts(created_at) if created_at is not None else self._now()
         if len(data) > MAX_REVISION_BYTES:
             raise RevisionTooLarge(
@@ -995,7 +1200,7 @@ class Store:
     def get_revision(self, round_id: str, n: int) -> bytes:
         """The stored bytes of revision ``n``, verified against its hash and size."""
         _need_id("round_id", round_id, "round id")
-        if type(n) is not int or n < 1:
+        if type(n) is not int or not 1 <= n <= _MAX_INT:
             raise StoreInputError("revision number must be a positive integer")
         row = self.conn.execute(_REV_GET, (round_id, n)).fetchone()
         if row is None:
@@ -1030,20 +1235,28 @@ class Store:
         self,
         item_id: str,
         kind: str,
-        data: Mapping[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
         *,
         round_id: str | None = None,
+        level: str = "info",
         ts: str | None = None,
     ) -> int:
-        """Append a log event of an item (and optionally one of its rounds); returns its id."""
+        """Append a log event of an item (and optionally one of its rounds); returns its id.
+
+        ``level`` is one of the ``log.jsonl`` levels (``debug``, ``info``, ``warn``, ``error``).
+        """
         self._check_event_target(item_id, round_id)
         if not isinstance(kind, str) or _EVENT_KIND_RE.fullmatch(kind) is None:
             raise StoreInputError("event kind must be lowercase letters, digits and underscores")
+        if not isinstance(level, str) or level not in LOG_LEVELS:
+            raise StoreInputError(f"event level must be one of {sorted(LOG_LEVELS)}")
         encoded = _encode_data({} if data is None else data)
         stamp = _check_ts(ts) if ts is not None else self._now()
         with self.transaction():
             self._require_rows(item_id, round_id)
-            cursor = self.conn.execute(_EVENT_INSERT, (stamp, item_id, round_id, kind, encoded))
+            cursor = self.conn.execute(
+                _EVENT_INSERT, (stamp, item_id, round_id, kind, level, encoded)
+            )
             return int(cursor.lastrowid or 0)
 
     def list_events(
@@ -1053,7 +1266,7 @@ class Store:
         round_n: int | None = None,
         limit: int = DEFAULT_EVENT_LIMIT,
     ) -> list[Event]:
-        """Log events of an item, oldest first (outbox rows are not log events)."""
+        """The newest ``limit`` log events of an item, oldest first (outbox rows are not events)."""
         _need_id("item_id", item_id, "item id")
         _check_limit(limit)
         if round_n is None:
@@ -1062,30 +1275,42 @@ class Store:
             if type(round_n) is not int or not 1 <= round_n <= 999_999_999:
                 raise StoreInputError("round number must be from 1 to 999999999")
             rows = self.conn.execute(_EVENT_LIST_ROUND, (item_id, f"{item_id}#{round_n}", limit))
-        return [Event(r[0], r[1], r[2], r[3], r[4], json.loads(r[5])) for r in rows]
+        return [Event(r[0], r[1], r[2], r[3], r[4], r[5], json.loads(r[6])) for r in rows]
 
     def enqueue_outbox(
         self,
-        item_id: str,
+        item_id: str | None,
         hook: str,
-        payload: Mapping[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
         *,
         round_id: str | None = None,
+        host: str | None = None,
         ts: str | None = None,
     ) -> str:
         """Queue a hook delivery; returns its ``event_id`` (``<object id>-<hook>-<n>``).
 
-        ``n`` counts per (object, hook), where the object is the round when given, else the
-        item. Joins the caller's transaction, so the row commits with the state change.
+        The object is the round when given, else the item, else the ``host`` (host-scoped
+        ``post-attention`` such as ``poll_failed``; pass ``item_id=None`` then). ``n`` counts per
+        (object, hook). Joins the caller's transaction, so the row commits with the state change.
+
+        Outbox rows are only removed by the whole-item cascade (issue #35), never one by one, so
+        ``max(seq) + 1`` never reissues an ``event_id`` that was already delivered.
         """
-        self._check_event_target(item_id, round_id)
+        if host is not None:
+            self._check_host_target(item_id, round_id, host, hook)
+            object_id = host
+        else:
+            if item_id is None:
+                raise StoreInputError("an outbox event needs an item or a host")
+            self._check_event_target(item_id, round_id)
+            object_id = round_id if round_id is not None else item_id
         if hook not in OUTBOX_HOOKS:
             raise StoreInputError(f"hook must be one of {sorted(OUTBOX_HOOKS)}")
         encoded = _encode_data({} if payload is None else payload)
         stamp = _check_ts(ts) if ts is not None else self._now()
-        object_id = round_id if round_id is not None else item_id
         with self.transaction():
-            self._require_rows(item_id, round_id)
+            if item_id is not None:
+                self._require_rows(item_id, round_id)
             seq = self.conn.execute(_OUTBOX_SEQ, (object_id, hook)).fetchone()[0] + 1
             event_id = f"{object_id}-{hook}-{seq}"
             self.conn.execute(
@@ -1094,11 +1319,23 @@ class Store:
             )
         return event_id
 
+    @staticmethod
+    def _check_host_target(
+        item_id: str | None, round_id: str | None, host: object, hook: str
+    ) -> None:
+        if item_id is not None or round_id is not None:
+            raise StoreInputError("a host event has no item or round")
+        if hook not in HOST_OUTBOX_HOOKS:
+            raise StoreInputError(f"only {sorted(HOST_OUTBOX_HOOKS)} can be host-scoped")
+        # A host that reads like an item id would make its event ids ambiguous.
+        if not is_valid_id("host", host) or is_valid_id("item_id", host):
+            raise StoreInputError("invalid host")
+
     def pending_outbox(self, limit: int = 100) -> list[OutboxEvent]:
         """Undelivered outbox rows, oldest first."""
         _check_limit(limit)
         rows = self.conn.execute(_OUTBOX_PENDING, (limit,))
-        return [OutboxEvent(r[0], r[1], r[2], r[3], json.loads(r[4]), r[5]) for r in rows]
+        return [OutboxEvent(r[0], r[1], r[2], r[3], r[4], json.loads(r[5]), r[6]) for r in rows]
 
     def mark_outbox_delivered(self, event_id: str, *, ts: str | None = None) -> bool:
         """Mark one outbox row delivered; False when unknown or already delivered."""

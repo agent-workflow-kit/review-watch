@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -472,7 +474,26 @@ def test_item_id_grammar_is_a_constraint(db: Store) -> None:
             add_item(db, bad)
 
 
-def test_at_most_one_non_terminal_round_per_item(db: Store) -> None:
+TERMINAL_STATES = ["posted", "failed", "rejected", "closed"]
+ACTIVE_STATES = ["queued", "running", "escalated", "drafted", "stale", "posting"]
+
+
+@pytest.mark.parametrize("terminal", TERMINAL_STATES)
+def test_a_terminal_round_does_not_block_the_next_round(db: Store, terminal: str) -> None:
+    add_item(db)
+    add_round(db, n=1, state=terminal)
+    add_round(db, n=2, state="queued")
+
+
+@pytest.mark.parametrize("active", ACTIVE_STATES)
+def test_a_non_terminal_round_blocks_a_second_one(db: Store, active: str) -> None:
+    add_item(db)
+    add_round(db, n=1, state=active)
+    with pytest.raises(sqlite3.IntegrityError):
+        add_round(db, n=2, state="queued")
+
+
+def test_closing_the_active_round_frees_the_slot(db: Store) -> None:
     add_item(db)
     add_round(db, n=1, state="posted")
     add_round(db, n=2, state="drafted")
@@ -564,6 +585,8 @@ def test_first_revision_must_be_the_draft_and_only_it(db: Store) -> None:
         ("edit", "human:a b"),
         ("edit", "human:" + "a" * 65),
         ("edit", "robot:x"),
+        ("edit", "auto:review-watch"),
+        ("reanchor", "auto:review-watch"),
         ("edit", "human:x\n"),
         ("bogus", "human:x"),
         ("draft", "human:x"),
@@ -601,7 +624,10 @@ def test_fifty_revisions_per_round_are_enforced(db: Store) -> None:
         db.add_revision(rid, "edit", b"{}", author="human:a")
     with pytest.raises(st.RevisionLimit) as info:
         db.add_revision(rid, "edit", b"{}", author="human:a")
-    assert info.value.reason == "revision_limit"
+    assert (info.value.exit_code, info.value.code) == (2, "usage")
+    assert info.value.reason == "invalid_draft"
+    assert info.value.details == {"cause": "revision_limit"}
+    assert "revision_limit" in str(info.value)
     assert len(db.list_revisions(rid)) == 50
 
 
@@ -625,7 +651,10 @@ def test_eight_mib_per_revision_is_enforced(db: Store) -> None:
     assert ok.size == limit
     with pytest.raises(st.RevisionTooLarge) as info:
         db.add_revision(rid, "edit", b"x" * (limit + 1), author="human:a")
-    assert info.value.reason == "revision_too_large"
+    assert (info.value.exit_code, info.value.code) == (2, "usage")
+    assert info.value.reason == "invalid_draft"
+    assert info.value.details == {"cause": "revision_too_large"}
+    assert "revision_too_large" in str(info.value)
     assert len(db.list_revisions(rid)) == 1
 
 
@@ -742,14 +771,14 @@ def test_hostile_event_text_is_stored_inertly(db: Store) -> None:
     assert raw.isascii()
 
 
-def test_events_list_oldest_first_with_limit_and_round_filter(db: Store) -> None:
+def test_events_list_oldest_first_with_round_filter(db: Store) -> None:
     add_item(db)
     rid = add_round(db)
     db.append_event(ITEM, "item_state", {"n": 1}, ts="2026-01-01T00:00:00.000000Z")
     db.append_event(ITEM, "round_state", {"n": 2}, round_id=rid)
     db.append_event(ITEM, "gate_call", {"n": 3}, round_id=rid)
     assert [e.data["n"] for e in db.list_events(ITEM)] == [1, 2, 3]
-    assert [e.data["n"] for e in db.list_events(ITEM, limit=2)] == [1, 2]
+    assert [e.data["n"] for e in db.list_events(ITEM, limit=2)] == [2, 3]
     assert [e.data["n"] for e in db.list_events(ITEM, round_n=1)] == [2, 3]
     assert db.list_events(ITEM, round_n=2) == []
     first = db.list_events(ITEM)[0]
@@ -1139,8 +1168,618 @@ def test_every_sql_statement_is_a_constant() -> None:
 
 
 def test_store_does_not_use_forbidden_modules() -> None:
-    source = Path(st.__file__).read_text()
-    assert "subprocess" not in source and "os.system" not in source
+    tree = ast.parse(Path(st.__file__).read_text())
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Attribute) and node.attr in {"system", "popen"}:
+            assert not (isinstance(node.value, ast.Name) and node.value.id == "os"), node.attr
+    assert not imported & {"subprocess", "pty", "multiprocessing"}
+
+
+# --- round 1 review fixes -------------------------------------------------------------------
+
+
+def snapshot(root: Path) -> dict[str, str]:
+    """Every file under ``root`` (sidecars included) with its content hash, plus the listing."""
+    return {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        if p.is_file()
+        else "dir"
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def make_foreign(root: Path) -> None:
+    root.mkdir(parents=True, mode=0o700)
+    con = sqlite3.connect(root / "state.db")
+    con.execute("CREATE TABLE other (x)")
+    con.commit()
+    con.close()
+
+
+def make_garbage(root: Path) -> None:
+    root.mkdir(parents=True, mode=0o700)
+    (root / "state.db").write_bytes(b"not sqlite at all " * 20)
+
+
+def make_newer(root: Path) -> None:
+    with Store.open(root):
+        pass
+    set_user_version(root / "state.db", st.latest_version() + 1)
+
+
+def make_missing_table(root: Path) -> None:
+    with Store.open(root) as store:
+        store.conn.execute("DROP TABLE hosts")
+
+
+def make_missing_index(root: Path) -> None:
+    with Store.open(root) as store:
+        store.conn.execute("DROP INDEX rounds_one_active")
+
+
+def make_negative(root: Path) -> None:
+    with Store.open(root):
+        pass
+    set_user_version(root / "state.db", -1)
+
+
+REFUSED = [
+    make_foreign,
+    make_garbage,
+    make_newer,
+    make_missing_table,
+    make_missing_index,
+    make_negative,
+]
+
+
+@pytest.mark.parametrize("build", REFUSED)
+def test_refused_writable_open_changes_nothing(root: Path, build: Callable[[Path], None]) -> None:
+    build(root)
+    before = snapshot(root)
+    with pytest.raises(st.StoreError):
+        Store.open(root)
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("build", [make_foreign, make_garbage, make_newer, make_negative])
+def test_refused_readonly_open_changes_nothing(root: Path, build: Callable[[Path], None]) -> None:
+    build(root)
+    before = snapshot(root)
+    with pytest.raises(st.StoreError):
+        Store.open(root, readonly=True)
+    assert snapshot(root) == before
+
+
+def test_foreign_database_keeps_its_rollback_journal_mode(root: Path) -> None:
+    make_foreign(root)
+    with pytest.raises(st.StoreCorrupt):
+        Store.open(root)
+    head = (root / "state.db").read_bytes()[:100]
+    assert head[18:20] == b"\x01\x01"  # still rollback mode, not WAL
+
+
+def test_truncated_database_is_refused_readonly_untouched(root: Path) -> None:
+    with Store.open(root):
+        pass
+    path = root / "state.db"
+    path.write_bytes(path.read_bytes()[:50])
+    before = snapshot(root)
+    with pytest.raises(st.StoreCorrupt) as info:
+        Store.open(root, readonly=True)
+    assert info.value.reason == "not_a_database"
+    assert snapshot(root) == before
+
+
+def test_readonly_open_of_empty_or_foreign_v0_is_unrecognized(root: Path) -> None:
+    root.mkdir(parents=True, mode=0o700)
+    (root / "state.db").touch(mode=0o600)
+    with pytest.raises(st.StoreCorrupt) as info:
+        Store.open(root, readonly=True)
+    assert (info.value.exit_code, info.value.reason) == (12, "unrecognized_database")
+    (root / "state.db").unlink()
+    make_foreign_in_place = sqlite3.connect(root / "state.db")
+    make_foreign_in_place.execute("CREATE TABLE other (x)")
+    make_foreign_in_place.commit()
+    make_foreign_in_place.close()
+    with pytest.raises(st.StoreCorrupt) as info:
+        Store.open(root, readonly=True)
+    assert info.value.reason == "unrecognized_database"
+
+
+def test_newer_version_is_decided_before_the_migration_lock_is_taken(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Store.open(root):
+        pass
+    newer = st.latest_version() + 2  # newer than the patched-in extra migration
+    original = Store._enable_wal
+
+    def bump(conn: sqlite3.Connection) -> None:
+        original(conn)
+        other = sqlite3.connect(root / "state.db")
+        other.execute(f"PRAGMA user_version = {newer}")
+        other.commit()
+        other.close()
+
+    monkeypatch.setattr(st, "MIGRATIONS", (*st.MIGRATIONS, extra_migration("CREATE TABLE x (a)")))
+    monkeypatch.setattr(Store, "_enable_wal", staticmethod(bump))
+    with pytest.raises(st.StateUnsafe) as info:
+        Store.open(root)
+    unsafe("newer_schema")(info)
+    con = sqlite3.connect(root / "state.db")
+    assert con.execute("PRAGMA user_version").fetchone()[0] == newer
+    names = {r[0] for r in con.execute("SELECT name FROM sqlite_master")}
+    con.close()
+    assert "x" not in names
+
+
+def test_missing_index_is_a_schema_mismatch(root: Path) -> None:
+    make_missing_index(root)
+    with pytest.raises(st.StoreCorrupt) as info:
+        Store.open(root)
+    assert info.value.reason == "schema_mismatch"
+    assert "rounds_one_active" in str(info.value)
+
+
+def test_readonly_refuses_a_group_or_other_writable_db(root: Path) -> None:
+    with Store.open(root):
+        pass
+    for loose in (0o660, 0o602):
+        (root / "state.db").chmod(loose)
+        with pytest.raises(st.StateUnsafe) as info:
+            Store.open(root, readonly=True)
+        unsafe("writable_by_others")(info)
+        assert mode(root / "state.db") == loose  # a read-only open never changes modes
+    (root / "state.db").chmod(0o640)
+    with Store.open(root, readonly=True):
+        pass
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+def test_db_owned_by_someone_else_is_state_unsafe(
+    root: Path, monkeypatch: pytest.MonkeyPatch, readonly: bool
+) -> None:
+    with Store.open(root):
+        pass
+    other_uid = os.geteuid() + 1
+    monkeypatch.setattr(st, "check_private_dir", lambda path: None)
+    monkeypatch.setattr(st.os, "geteuid", lambda: other_uid)
+    with pytest.raises(st.StateUnsafe) as info:
+        Store.open(root, readonly=readonly)
+    unsafe("not_owner")(info)
+
+
+def test_nofollow_is_used_for_every_file_the_store_creates_or_reads(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+    seen: list[tuple[str, int]] = []
+
+    def spy(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        seen.append((str(path), flags))
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(st.os, "open", spy)
+    with Store.open(root):
+        pass
+    fd, _ = st.create_private_file(root)
+    os.close(fd)
+    with Store.open(root, readonly=True):
+        pass
+    db_opens = [f for p, f in seen if p.endswith("state.db")]
+    tmp_opens = [f for p, f in seen if "/tmp/" in p]
+    assert len(db_opens) >= 3 and tmp_opens
+    for flags in db_opens + tmp_opens:
+        assert flags & os.O_NOFOLLOW
+    created = [f for p, f in seen if p.endswith("state.db") and f & os.O_CREAT]
+    assert created and all(f & os.O_EXCL for f in created)
+
+
+# --- operating-system errors ------------------------------------------------------------------
+
+needs_user = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+
+
+def test_parent_that_is_a_regular_file_is_state_unsafe(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    with pytest.raises(st.StateUnsafe) as info:
+        Store.open(blocker / "review-watch")
+    unsafe("not_a_directory")(info)
+    with pytest.raises(st.StateUnsafe):
+        Store.open(blocker / "a" / "b")
+
+
+def test_prepare_state_dir_maps_a_file_in_the_way(tmp_path: Path) -> None:
+    (tmp_path / "f").write_text("x")
+    with pytest.raises(st.StateUnsafe):
+        st.prepare_state_dir(tmp_path / "f" / "review-watch")
+
+
+@needs_user
+def test_unreadable_root_is_a_clean_error(root: Path) -> None:
+    with Store.open(root):
+        pass
+    root.chmod(0o000)
+    try:
+        for readonly in (False, True):
+            with pytest.raises(st.StoreError) as info:
+                Store.open(root, readonly=readonly)
+            assert info.value.exit_code == 12
+    finally:
+        root.chmod(0o700)
+
+
+@needs_user
+def test_mode_000_db_is_tightened_by_a_writable_open(root: Path) -> None:
+    with Store.open(root):
+        pass
+    (root / "state.db").chmod(0o000)
+    with Store.open(root) as store:
+        assert store.schema_version() == st.latest_version()
+    assert mode(root / "state.db") == 0o600
+
+
+@needs_user
+def test_mode_000_db_is_refused_cleanly_by_a_readonly_open(root: Path) -> None:
+    with Store.open(root):
+        pass
+    (root / "state.db").chmod(0o000)
+    with pytest.raises(st.StoreError) as info:
+        Store.open(root, readonly=True)
+    assert info.value.exit_code == 12
+    assert mode(root / "state.db") == 0
+
+
+@pytest.mark.parametrize(
+    ("number", "reason"),
+    [(errno.ENOSPC, "store_disk_full"), (errno.EROFS, "store_io"), (errno.EIO, "store_io")],
+)
+def test_io_errors_while_creating_the_db_are_mapped(
+    root: Path, monkeypatch: pytest.MonkeyPatch, number: int, reason: str
+) -> None:
+    real_open = os.open
+
+    def failing(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if str(path).endswith("state.db"):
+            raise OSError(number, os.strerror(number))
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(st.os, "open", failing)
+    with pytest.raises(st.StoreError) as info:
+        Store.open(root)
+    assert (info.value.exit_code, info.value.code, info.value.reason) == (12, "failed", reason)
+    assert info.value.reason != "store_corrupt"
+
+
+@pytest.mark.parametrize(
+    ("text", "cls", "reason"),
+    [
+        ("database or disk is full", st.StoreIOError, "store_disk_full"),
+        ("disk I/O error", st.StoreIOError, "store_io"),
+        ("unable to open database file", st.StoreIOError, "store_io"),
+        ("database is locked", st.StoreBusy, "store_busy"),
+        ("attempt to write a readonly database", st.StoreReadOnly, "store_read_only"),
+    ],
+)
+def test_operational_errors_are_mapped(text: str, cls: type, reason: str) -> None:
+    mapped = st._map_operational(sqlite3.OperationalError(text))
+    assert isinstance(mapped, cls)
+    assert isinstance(mapped, st.StoreError)
+    assert mapped.reason == reason != "store_corrupt"
+    assert st._map_operational(sqlite3.OperationalError("no such table: x")) is None
+
+
+class _FailingConn:
+    in_transaction = False
+
+    def __init__(self, error: Exception, *, fail_on: str) -> None:
+        self.error = error
+        self.fail_on = fail_on
+
+    def execute(self, sql: str, *args: object) -> object:
+        if sql.startswith(self.fail_on):
+            self.in_transaction = sql.startswith("BEGIN") is False and self.in_transaction
+            raise self.error
+        if sql.startswith("BEGIN"):
+            self.in_transaction = True
+        if sql in {"COMMIT", "ROLLBACK"}:
+            self.in_transaction = False
+        return None
+
+
+@pytest.mark.parametrize("fail_on", ["BEGIN", "COMMIT"])
+def test_transaction_wraps_every_operational_error(db: Store, fail_on: str) -> None:
+    db._conn = _FailingConn(sqlite3.OperationalError("database or disk is full"), fail_on=fail_on)  # type: ignore[assignment]
+    with pytest.raises(st.StoreIOError) as info:
+        with db.transaction():
+            pass
+    assert info.value.reason == "store_disk_full"
+    db._conn = _FailingConn(sqlite3.OperationalError("weird failure"), fail_on=fail_on)  # type: ignore[assignment]
+    with pytest.raises(st.StoreIOError) as info:
+        with db.transaction():
+            pass
+    assert info.value.reason == "store_io"
+    db._conn = None
+
+
+# --- host-scoped outbox events and levels ---------------------------------------------------
+
+HOST = "gitlab.example.com"
+
+
+def test_outbox_accepts_a_host_object(db: Store) -> None:
+    first = db.enqueue_outbox(None, "post-attention", {"reason": "poll_failed"}, host=HOST)
+    second = db.enqueue_outbox(None, "post-attention", {"reason": "poll_failed"}, host=HOST)
+    other = db.enqueue_outbox(None, "post-attention", {}, host="h2.example:8443")
+    assert (first, second) == (f"{HOST}-post-attention-1", f"{HOST}-post-attention-2")
+    assert other == "h2.example:8443-post-attention-1"
+    pending = db.pending_outbox()
+    assert [p.event_id for p in pending] == [first, second, other]
+    assert (pending[0].item_id, pending[0].round_id, pending[0].object_id) == (None, None, HOST)
+    assert pending[0].payload == {"reason": "poll_failed"}
+    assert db.mark_outbox_delivered(first) is True
+    assert [p.event_id for p in db.pending_outbox()] == [second, other]
+
+
+def test_host_events_never_appear_as_item_log_events(db: Store) -> None:
+    add_item(db)
+    db.enqueue_outbox(None, "post-attention", {}, host=HOST)
+    assert db.list_events(ITEM) == []
+
+
+def test_events_item_id_is_nullable_only_for_host_outbox_rows(db: Store) -> None:
+    info = {r[1]: r for r in db.conn.execute("PRAGMA table_info(events)")}
+    assert info["item_id"][3] == 0  # not NOT NULL
+    with pytest.raises(sqlite3.IntegrityError):  # a log event still needs an item
+        db.conn.execute(
+            "INSERT INTO events (ts, item_id, kind, data) VALUES (?, NULL, 'warning', '{}')",
+            (NOW,),
+        )
+
+
+@pytest.mark.parametrize(
+    "host", ["", "Gitlab.Example", "a b", "gh/x", "host:99999999", "rw-abcdefgh", None, 5]
+)
+def test_outbox_host_grammar_is_enforced(db: Store, host: object) -> None:
+    with pytest.raises(st.StoreInputError):
+        db.enqueue_outbox(None, "post-attention", {}, host=host)  # type: ignore[arg-type]
+
+
+def test_outbox_host_target_rules(db: Store) -> None:
+    add_item(db)
+    with pytest.raises(st.StoreInputError):  # a host with an item
+        db.enqueue_outbox(ITEM, "post-attention", {}, host=HOST)
+    with pytest.raises(st.StoreInputError):  # neither
+        db.enqueue_outbox(None, "post-attention", {})
+    with pytest.raises(st.StoreInputError):  # only attention is host-scoped
+        db.enqueue_outbox(None, "post-draft", {}, host=HOST)
+    with pytest.raises(st.StoreInputError):  # a round needs its item
+        db.enqueue_outbox(None, "post-draft", {}, round_id=ROUND1)
+
+
+def test_host_event_ids_fit_the_hook_schema_pattern(db: Store) -> None:
+    import json as jsonlib
+
+    schema = jsonlib.loads(
+        (Path(__file__).parent.parent / "schemas/hooks/post-attention.json").read_text()
+    )
+    pattern = re.compile(schema["properties"]["event_id"]["pattern"])
+    event_id = db.enqueue_outbox(None, "post-attention", {}, host=HOST)
+    assert pattern.fullmatch(event_id)
+
+
+def test_event_level_defaults_to_info_and_is_listed(db: Store) -> None:
+    add_item(db)
+    db.append_event(ITEM, "warning", {"a": 1})
+    db.append_event(ITEM, "warning", {"a": 2}, level="warn")
+    db.append_event(ITEM, "host_failed", {"a": 3}, level="error")
+    db.append_event(ITEM, "poll_cycle", {"a": 4}, level="debug")
+    assert [e.level for e in db.list_events(ITEM)] == ["info", "warn", "error", "debug"]
+    col = {r[1]: r for r in db.conn.execute("PRAGMA table_info(events)")}["level"]
+    assert col[3] == 1 and col[4] == "'info'"
+
+
+@pytest.mark.parametrize("level", ["", "INFO", "warning", "fatal", None, 3])
+def test_event_level_is_validated(db: Store, level: object) -> None:
+    add_item(db)
+    with pytest.raises(st.StoreInputError):
+        db.append_event(ITEM, "warning", {}, level=level)  # type: ignore[arg-type]
+
+
+def test_list_events_returns_the_newest_n_oldest_first(db: Store) -> None:
+    add_item(db)
+    for i in range(12):
+        db.append_event(ITEM, "warning", {"i": i})
+    assert [e.data["i"] for e in db.list_events(ITEM, limit=5)] == [7, 8, 9, 10, 11]
+    assert [e.data["i"] for e in db.list_events(ITEM, limit=100)] == list(range(12))
+    rid = add_round(db)
+    for i in range(12, 15):
+        db.append_event(ITEM, "round_state", {"i": i}, round_id=rid)
+    assert [e.data["i"] for e in db.list_events(ITEM, round_n=1, limit=2)] == [13, 14]
+
+
+# --- round columns ----------------------------------------------------------------------------
+
+DOCUMENTED_ROUND_COLUMNS = {
+    "id", "item_id", "n", "state", "queue_reason", "head_sha", "base_ref", "tier",
+    "tier_reasons", "run_id", "run_ids", "phase", "attempt", "session_launched", "job_id",
+    "draft_id", "revision", "edited", "reanchored", "stale_reason", "stale_head_sha",
+    "stale_since", "escalated_since", "escalation_kind", "escalations", "launch_override",
+    "limit_exempt", "not_before", "last_failure", "failure", "meta", "post_intent",
+    "post_error", "post_unconfirmed", "hook_decision_ids", "reject_reason", "closed_reason",
+    "created_at", "updated_at", "drafted_at", "posted_at", "rev", "trigger", "gate_records",
+    "post_result",
+}  # fmt: skip
+
+
+def test_rounds_has_every_documented_field_as_a_column(db: Store) -> None:
+    have = {r[1] for r in db.conn.execute("PRAGMA table_info(rounds)")}
+    assert DOCUMENTED_ROUND_COLUMNS <= have
+
+
+def test_new_round_columns_are_nullable_and_round_trip(db: Store) -> None:
+    add_item(db)
+    rid = add_round(db)
+    db.conn.execute(
+        "UPDATE rounds SET meta = ?, draft_id = 'd1', stale_head_sha = 'abc', stale_since = ?,"
+        " escalated_since = ?, reject_reason = 'nope', base_ref = 'main', hook_decision_ids = '[]'"
+        " WHERE id = ?",
+        ('{"verdict": "approve"}', NOW, NOW, rid),
+    )
+    row = db.conn.execute(
+        "SELECT meta, draft_id, stale_head_sha, stale_since, escalated_since, reject_reason,"
+        " base_ref FROM rounds WHERE id = ?",
+        (rid,),
+    ).fetchone()
+    assert row == ('{"verdict": "approve"}', "d1", "abc", NOW, NOW, "nope", "main")
+
+
+# --- timestamps, integers, API holes ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "2026-13-45T99:99:99.000000Z",
+        "2026-02-30T00:00:00.000000Z",
+        "2026-01-01T24:00:00.000000Z",
+        "2026-01-01T00:00:60.000000Z",
+        "2026-00-01T00:00:00.000000Z",
+    ],
+)
+def test_timestamps_must_be_real_moments(db: Store, bad: str) -> None:
+    add_item(db)
+    with pytest.raises(st.StoreInputError):
+        db.append_event(ITEM, "warning", {}, ts=bad)
+    with pytest.raises(st.StoreInputError):
+        db.enqueue_outbox(ITEM, "post-attention", {}, ts=bad)
+    with pytest.raises(st.StoreInputError):
+        db.mark_outbox_delivered("x-post-draft-1", ts=bad)
+    rid = add_round(db)
+    with pytest.raises(st.StoreInputError):
+        db.add_revision(rid, "draft", b"{}", created_at=bad)
+
+
+def test_injected_clock_output_is_validated(root: Path) -> None:
+    with pytest.raises(st.StoreInputError):
+        Store.open(root, clock=lambda: "2026-13-45T99:99:99.000000Z")
+    root2 = root.parent / "second"
+    with Store.open(root2, clock=lambda: NOW) as store:
+        add_item(store)
+        store._clock = lambda: "yesterday"
+        with pytest.raises(st.StoreInputError):
+            store.append_event(ITEM, "warning", {})
+
+
+def test_get_revision_bounds_the_number(db: Store) -> None:
+    add_item(db)
+    rid = add_round(db)
+    for bad in (2**70, 2**63, 2**31, 0, -1, True, "1", 1.0):
+        with pytest.raises(st.StoreInputError):
+            db.get_revision(rid, bad)  # type: ignore[arg-type]
+    with pytest.raises(st.RefNotFound):
+        db.get_revision(rid, 51)
+
+
+@pytest.mark.parametrize("bad", ["abc", 1.5, -5])
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("rounds", "rev"),
+        ("rounds", "attempt"),
+        ("rounds", "escalations"),
+        ("items", "not_found_count"),
+        ("hosts", "consecutive_failures"),
+        ("runs", "attempt"),
+        ("leases", "holder_pid"),
+    ],
+)
+def test_counters_must_be_non_negative_integers(
+    db: Store, table: str, column: str, bad: object
+) -> None:
+    add_item(db)
+    rid = add_round(db)
+    db.conn.execute("INSERT INTO hosts (host, updated_at) VALUES ('h.example', ?)", (NOW,))
+    db.conn.execute(
+        "INSERT INTO runs VALUES (?, 'rr-aaaaaaaa', 1, 'running', ?, ?)", (rid, NOW, NOW)
+    )
+    db.conn.execute("INSERT INTO leases VALUES ('poll', 1, 's', 't', ?, ?, ?)", (NOW, NOW, NOW))
+    with pytest.raises(sqlite3.IntegrityError):
+        db.conn.execute(f"UPDATE {table} SET {column} = ?", (bad,))
+    db.conn.execute(f"UPDATE {table} SET {column} = 3")
+
+
+@pytest.mark.parametrize("bad", ["abc", 1.5, -5, 0, 1000000000])
+def test_round_number_and_tier_are_constrained_integers(db: Store, bad: object) -> None:
+    add_item(db)
+    with pytest.raises(sqlite3.IntegrityError):
+        db.conn.execute(
+            "INSERT INTO rounds (id, item_id, n, state, created_at, updated_at)"
+            " VALUES (?, ?, ?, 'queued', ?, ?)",
+            (f"{ITEM}#{bad}", ITEM, bad, NOW, NOW),
+        )
+    rid = add_round(db)
+    for value in ("abc", 1.5, -5, 4):
+        with pytest.raises(sqlite3.IntegrityError):
+            db.conn.execute("UPDATE rounds SET tier = ? WHERE id = ?", (value, rid))
+    db.conn.execute("UPDATE rounds SET tier = 3 WHERE id = ?", (rid,))
+
+
+def test_outbox_seq_and_revision_numbers_are_constrained(db: Store) -> None:
+    add_item(db)
+    rid = add_round(db)
+    db.add_revision(rid, "draft", b"{}")
+    for bad in ("abc", 1.5, -5):
+        with pytest.raises(sqlite3.IntegrityError):
+            db.conn.execute("UPDATE revisions SET size = ?", (bad,))
+        with pytest.raises(sqlite3.IntegrityError):
+            db.conn.execute(
+                "INSERT INTO events (ts, item_id, kind, data, hook, object_id, seq, event_id)"
+                " VALUES (?, ?, 'post-draft', '{}', 'post-draft', ?, ?, 'e1')",
+                (NOW, ITEM, ITEM, bad),
+            )
+
+
+def test_data_must_be_a_real_dict_not_any_mapping(db: Store) -> None:
+    add_item(db)
+    with pytest.raises(st.StoreInputError):
+        db.append_event(ITEM, "warning", MappingProxyType({"a": 1}))  # type: ignore[arg-type]
+    with pytest.raises(st.StoreInputError):
+        db.enqueue_outbox(ITEM, "post-attention", MappingProxyType({"a": 1}))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", ["", b"", 5, []])
+def test_empty_or_odd_roots_are_rejected(bad: object) -> None:
+    with pytest.raises(st.StoreInputError):
+        Store.open(bad)  # type: ignore[arg-type]
+
+
+def test_a_missing_root_argument_still_uses_the_default(isolated_home: Path) -> None:
+    with Store.open(None) as store:
+        assert store.root == isolated_home / ".local/state/review-watch"
+
+
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), -1, 10**12, None, "5", True, 2.5, 3_600_001]
+)
+def test_busy_timeout_is_a_bounded_int(root: Path, bad: object) -> None:
+    with pytest.raises(st.StoreInputError):
+        Store.open(root, busy_timeout_ms=bad)  # type: ignore[arg-type]
+    assert not root.exists()
+
+
+def test_busy_timeout_zero_and_max_are_accepted(root: Path) -> None:
+    with Store.open(root, busy_timeout_ms=0):
+        pass
+    with Store.open(root, busy_timeout_ms=3_600_000):
+        pass
 
 
 # --- real concurrency ------------------------------------------------------------------
