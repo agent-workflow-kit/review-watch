@@ -94,8 +94,14 @@ def other(db_root: Path, fc: FakeClock, plat: FakePlatform, *, pid: int = 5151) 
     return lz.Leases(Store.open(db_root), clock=fc.clock(), platform=p)
 
 
+def _one(store: Store, sql: str, args: tuple[object, ...]) -> dict[str, object]:
+    cur = store.conn.execute(sql, args)
+    names = [d[0] for d in cur.description]
+    return dict(zip(names, cur.fetchone(), strict=True))
+
+
 def row(store: Store, name: str):
-    return store.conn.execute("SELECT * FROM leases WHERE name = ?", (name,)).fetchone()
+    return _one(store, "SELECT * FROM leases WHERE name = ?", (name,))
 
 
 # --- constants and errors --------------------------------------------------------------
@@ -309,10 +315,10 @@ def test_renew_after_takeover_fails_loudly_and_changes_nothing(
     old = leases.acquire("poll")
     plat.alive.discard((4242, "linux:boot:100"))
     new = other(root, fc, plat).acquire("poll")
-    before = tuple(row(db, "poll"))
+    before = tuple(row(db, "poll").values())
     with pytest.raises(lz.LeaseLost):
         leases.renew(old)
-    assert tuple(row(db, "poll")) == before
+    assert tuple(row(db, "poll").values()) == before
     assert row(db, "poll")["token"] == new.token
 
 
@@ -388,7 +394,7 @@ def rnd(db: Store) -> str:
 
 
 def round_row(db: Store, round_id: str = ROUND1):
-    return db.conn.execute("SELECT * FROM rounds WHERE id = ?", (round_id,)).fetchone()
+    return _one(db, "SELECT * FROM rounds WHERE id = ?", (round_id,))
 
 
 def test_commit_applies_updates_and_bumps_rev(leases, db, rnd, fc) -> None:
@@ -403,10 +409,10 @@ def test_commit_applies_updates_and_bumps_rev(leases, db, rnd, fc) -> None:
 
 def test_commit_with_stale_rev_loses_and_changes_nothing(leases, db, rnd) -> None:
     leases.commit_round(rnd, expected_rev=0, expected_state="queued", updates={"phase": "a"})
-    before = tuple(round_row(db))
+    before = tuple(round_row(db).values())
     with pytest.raises(lz.CasLost) as info:
         leases.commit_round(rnd, expected_rev=0, expected_state="queued", updates={"phase": "b"})
-    assert tuple(round_row(db)) == before
+    assert tuple(round_row(db).values()) == before
     assert info.value.details["round_id"] == rnd
     assert info.value.details["state"] == "queued"
     assert info.value.details["rev"] == 1
@@ -553,10 +559,7 @@ def test_beat_store_busy_is_transient_until_local_age_runs_out(db, fc, plat, roo
         def renew(self, lease):  # type: ignore[no-untyped-def]
             raise StoreBusy("locked")
 
-        def ensure_held_locally(self, lease):  # type: ignore[no-untyped-def]
-            return leases.ensure_held_locally(lease)
-
-    hb = lz.Heartbeat(lambda: Busy(), lease, interval=0.01)  # type: ignore[arg-type,return-value]
+    hb = lz.Heartbeat(lambda: Busy(), lease, interval=0.01, clock=fc.clock())  # type: ignore[arg-type,return-value]
     fc.advance(60)
     assert hb.beat() is True and not hb.lost.is_set()
     fc.advance(250)
@@ -571,7 +574,7 @@ def test_heartbeat_thread_keeps_lease_and_stops_on_loss(root) -> None:
     lost_event = threading.Event()
     hb = lz.Heartbeat(
         lambda: lz.Leases(Store.open(root), ttl=0.6), lease, interval=0.05,
-        on_lost=lambda e: lost_event.set(),
+        on_lost=lambda e: lost_event.set(), close_when_done=True,
     )  # fmt: skip
     hb.start()
     try:
@@ -678,15 +681,15 @@ def test_many_processes_steal_one_expired_lease_exactly_one_wins(
         go.write_text("1")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            done = [o for o in outs if o.exists() or o.with_suffix(".won").exists()]
-            losers = [p for p in procs if p.poll() is not None]
-            if len(done) + len(losers) >= 6 and any(o.exists() for o in outs):
+            if sum(p.poll() is not None for p in procs) >= 5 and any(o.exists() for o in outs):
                 break
             time.sleep(0.02)
-        winners = [json.loads(o.read_text()) for o in outs if o.exists()]
+        results = [json.loads(o.read_text()) for o in outs if o.exists()]
+        winners = [r for r in results if r["won"]]
         finish.write_text("1")
         for p in procs:
             p.wait(timeout=30)
+        assert len(results) == 6
         assert len(winners) == 1
         assert winners[0]["fence"] == 2
         assert all(p.returncode == 0 for p in procs)
@@ -735,7 +738,7 @@ def test_concurrent_cas_increments_lose_no_update(root, tmp_path: Path) -> None:
         for p in procs:
             assert p.wait(timeout=120) == 0
         with Store.open(root) as store:
-            r = store.conn.execute("SELECT rev, attempt FROM rounds WHERE id = ?", (rid,)).fetchone()
+            r = _one(store, "SELECT rev, attempt FROM rounds WHERE id = ?", (rid,))
         assert r["attempt"] == 60
         assert r["rev"] == 60
         assert sum(json.loads(o.read_text())["done"] for o in outs) == 60

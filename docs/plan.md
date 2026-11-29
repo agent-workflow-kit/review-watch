@@ -18,7 +18,8 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | Module | Stage | Responsibility |
 |---|---|---|
 | `config` | 0 | Pydantic models, drop-ins, precedence, the stricter-only rule for per-repo safety values |
-| `store` | 0 | SQLite, migrations, leases with a heartbeat, compare-and-set |
+| `store` | 0 | SQLite, migrations, the state directory, revisions, events and the outbox |
+| `leases` | 0 | leases with a heartbeat, fencing tokens, the compare-and-set round commit (on `store`) |
 | `sanitize`, `log`, `audit` | 0 | the one sanitizer, `log.jsonl`, `audit.jsonl` |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
 | `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
