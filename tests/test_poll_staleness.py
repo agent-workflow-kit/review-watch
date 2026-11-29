@@ -260,3 +260,24 @@ def test_the_poll_report_stays_valid(fake_tools: Toolbox, rw: Cli) -> None:
     code, doc = rw.json("poll", "--no-start")
     assert code == 0
     assert_valid(doc, "cli/poll")
+
+
+def test_a_damaged_closure_list_is_reported_and_the_cycle_still_completes(
+    fake_tools: Toolbox, rw: Cli
+) -> None:
+    tool, iid = first_item(rw, fake_tools)
+    jc = fj.install(fake_tools, fj.world([fj.job("jb-aaaaaa24", status="queued")]))
+    fr.install(fake_tools, fr.world())
+    rid = add(iid, state="closed", closed_reason="pr_merged", job_id="jb-aaaaaa24")
+    with Store.open() as store:
+        with store.conn:
+            store.conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
+                ("closure_cancel_pending", "{not json", "2026-01-01T00:00:00Z"),
+            )
+    report = full_cycle(rw)
+    assert [e["details"]["reason"] for e in report["errors"] if e["code"] == "store_corrupt"] == [
+        "store_corrupt"
+    ]
+    assert cancel_calls(jc) == []
+    assert round_row(rid)["state"] == "closed"

@@ -51,7 +51,7 @@ from .log import LogWriter
 from .rounds import Rounds
 from .sanitize import LowerContractMismatch, sanitize_text
 from .skiprules import SkipConfig
-from .store import Store, StoreInputError, utc_now
+from .store import Store, StoreCorrupt, StoreInputError, utc_now
 
 LEASE_NAME: Final = "poll"
 ERROR_MESSAGE_MAX: Final = 256
@@ -645,22 +645,30 @@ def _settle_closures(
         ),
     )
     guard()
-    only: set[str] | None = None
-    if repo is not None:
-        wanted = discover.ascii_lower(repo)
-        only = set()
-        for round_id in closer.pending():
-            found = store.conn.execute(_ROUND_PR, (round_id,)).fetchone()
-            if found is not None and discover.ascii_lower(found[1].rpartition("#")[0]) == wanted:
-                only.add(round_id)
+    try:
+        only: set[str] | None = None
+        if repo is not None:
+            wanted = discover.ascii_lower(repo)
+            only = set()
+            for round_id in closer.pending():
+                found = store.conn.execute(_ROUND_PR, (round_id,)).fetchone()
+                if found is None:
+                    continue
+                if discover.ascii_lower(found[1].rpartition("#")[0]) == wanted:
+                    only.add(round_id)
 
-    def should_stop() -> bool:
-        return cancel.is_set() or (rec.health is not None and rec.health.expired())
+        def should_stop() -> bool:
+            return cancel.is_set() or (rec.health is not None and rec.health.expired())
 
-    for result in closer.settle(should_stop=should_stop, only=only):
-        if result.status in ("pending", "busy"):
-            guard()
-            _warn_closure(store, result)
+        for result in closer.settle(should_stop=should_stop, only=only):
+            if result.status in ("pending", "busy"):
+                guard()
+                _warn_closure(store, result)
+    except StoreCorrupt:  # a damaged pending list: report it and let the cycle persist
+        entry = _entry(None, None, "store_corrupt", "the closure list is damaged")
+        entry["details"] = {"reason": "store_corrupt"}
+        rec.errors.append(entry)
+        return
     if rec.health is not None:
         rec.health_expired = rec.health.expired()
 
