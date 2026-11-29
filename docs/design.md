@@ -16,7 +16,7 @@ Layer 3 (workflow). Finds the PRs that ask you to review them by name, runs a re
 | gatectl | A (optional) | `check` (`--actor`, `--timeout` in seconds), `outcome`, `stats`; without it nothing is ever automatic |
 | jobsctl | A (optional) | `add` (`--unique-key review:<round id>:<attempt>`, `--max-retries 0`, `--kill-grace`, `--cwd`), `capacity`, `show <job id>` (`show --unique-key` only to recover a job whose id was not stored), `resolve`, `cancel`; without it, `poll` runs `review-run run --no-wait --json` itself under an internal cap (no review process is detached) |
 
-pr-watch is not a dependency (D-9). Third parties: none directly; `$VISUAL` or `$EDITOR` for `edit`. The package's own dependencies are `pyyaml` (the stdlib cannot read YAML) and `pydantic` (config validation), as the design guide prescribes, plus `textual` as an optional extra (`review-watch[tui]`, imported only by `browse`; without it `browse` exits 12 `tool_missing`); everything else is the standard library (`argparse`, `sqlite3`, `subprocess`, `json`, `os`, `shlex`). Path globs use a small segment matcher in `tiers`, not `fnmatch` ([Path matching](interface.md#path-matching)). The dev-only dependencies `jsonschema` (the draft 2020-12 reference implementation; tests validate every `--json` output, hook payload and record against `schemas/`, and check the shipped schemas and `config.example.yaml` against the models) and `types-pyyaml` (pyright stubs) are never imported by the package.
+pr-watch is not a dependency (D-9). Third parties: none directly; `$VISUAL` or `$EDITOR` for `edit`. The package's own dependencies are `pyyaml` (the stdlib cannot read YAML) and `pydantic` (config validation), as the design guide prescribes, plus `textual` as an optional extra (`review-watch[tui]`, imported only by `browse`; without it `browse` exits 12 `tool_missing`); everything else is the standard library (`argparse`, `sqlite3`, `subprocess`, `json`, `os`, `shlex`). Path globs use a small segment matcher in `pathmatch`, not `fnmatch` ([Path matching](interface.md#path-matching)). The dev-only dependencies `jsonschema` (the draft 2020-12 reference implementation; tests validate every `--json` output, hook payload and record against `schemas/`, and check the shipped schemas and `config.example.yaml` against the models) and `types-pyyaml` (pyright stubs) are never imported by the package.
 
 ## Decisions
 
@@ -78,7 +78,8 @@ No third-party behavior is wrapped directly: git-host behavior is forgectl's, an
 | `config` | Pydantic models, drop-ins, precedence, per-repo overrides, the stricter-only rule |
 | `store` | SQLite access, migrations, leases with a heartbeat, compare-and-set transitions |
 | `discover` | host listing, snapshots, scope, identity, skip rules, item matching |
-| `tiers` | deterministic risk tiers, the path matcher, fact binding and the hard rules |
+| `pathmatch` | the one path matcher and glob validator: `compile_veto`, `compile_allowlist`, `compile_repo_id`, `matches_any`, `all_match`, `check_path` |
+| `tiers` | deterministic risk tiers, fact binding and the hard rules |
 | `rounds` | the state machine, caps, the daily limit, retries, staleness |
 | `launch` | jobsctl submission or inline `--no-wait` starts, capacity |
 | `finalize` | reading review-run, the run-outcomes table, copying drafts, resolving held jobs, cancel |
