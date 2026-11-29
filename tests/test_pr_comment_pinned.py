@@ -14,7 +14,6 @@ import importlib.util
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -42,17 +41,6 @@ def fake_module() -> ModuleType:
 
 def golden(name: str) -> Any:
     return json.loads((PIN_DIR / "golden" / f"{name}.json").read_text(encoding="utf-8"))
-
-
-def sp(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["pr-comment", *args],
-        capture_output=True,
-        text=True,
-        input=stdin,
-        check=False,
-        stdin=None if stdin is not None else subprocess.DEVNULL,
-    )
 
 
 # --- the pin ----------------------------------------------------------------------------

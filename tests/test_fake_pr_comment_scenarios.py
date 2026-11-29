@@ -121,29 +121,74 @@ TABLE: dict[str, tuple[int, str | None, str]] = {
 }
 
 
+# scenario -> (landed, retry) of the error envelope (exit 12 codes have a pair, others have none)
+_UNKNOWN = (None, "same_command")
+_CLEAN = (False, "same_command")
+PAIRS: dict[str, tuple[bool | None, str | None]] = {
+    "quick_action_ran": (True, "none"),
+    "approved_stale_head": (True, "none"),
+    "audit_failed_posted": (True, "none"),
+    "forgectl_audit_failed_posted": (True, "none"),
+    "pushed": (None, None),
+    "retargeted": (None, None),
+    "closed": (None, None),
+    "merged": (None, None),
+    "gitlab_drafts_present": (None, None),
+    "github_pending_review": (None, None),
+    "rate_limited": _CLEAN,
+    "auth_required": _CLEAN,
+    "permission_denied": _CLEAN,
+    "network_error": _CLEAN,
+    "upstream_error": _CLEAN,
+    "unsupported_host_version": _CLEAN,
+    "wrong_host_response": _CLEAN,
+    "invalid_position_on_write": _CLEAN,
+    "tool_missing": _CLEAN,
+    "audit_unavailable": _CLEAN,
+    "state_unsafe": _CLEAN,
+    "lower_contract_mismatch": _CLEAN,
+    "not_found": (None, None),
+    "internal": (None, None),
+    "outcome_unknown_lands": _UNKNOWN,
+    "outcome_unknown_lost": _UNKNOWN,
+    "outcome_unknown_then_veto": _UNKNOWN,
+    "vetoed": (None, None),
+    "escalated": (None, None),
+    "escalated_by_forgectl": (None, None),
+    "host_rejected": _CLEAN,
+    "host_rejected_leftover": (False, "none"),
+}
+
+
 @pytest.mark.parametrize("name", sorted(TABLE))
 def test_each_scenario_lands_in_its_row_of_the_table(
     fake_tools: Toolbox, tmp_path: Path, name: str
 ) -> None:
+    """The dry run passes on an open PR; the scenario is what the host answers to the post."""
     exit_code, code, expected_row = TABLE[name]
-    fp.install(fake_tools, fp.scenario(name))
-    pr = fp.GL_PR if name.startswith("gitlab") else fp.GH_PR
+    gitlab = name.startswith("gitlab")
+    pr = fp.GL_PR if gitlab else fp.GH_PR
+    tool = fp.install(fake_tools, fp.scenario("gitlab_open" if gitlab else "github_open"))
     f = flow(tmp_path, pr, head=fp.HEAD)
-    plan = None
-    got = f.dry()
-    if got.returncode == 0:
-        plan = str(doc(got)["plan_sha256"])
-        got = f.post(plan)
+    plan = f.plan()
+    tool.set_scenario(fp.scenario(name))
+    got = f.post(plan)
     assert got.returncode == exit_code, got.stdout + got.stderr
     document = doc(got)
     if exit_code == 0:
         assert_valid(document, "pr-comment", "cli/review")
-        assert row(0, None) == expected_row
+        assert row(got.returncode, document) == expected_row
         return
     if name != "forgectl_audit_failed_posted":  # its null details break the schema (see below)
         assert_valid(document, "pr-comment", "cli/error")
     assert document["error"]["code"] == code
     assert row(got.returncode, document) == expected_row
+    err = document["error"]
+    assert (err["landed"], err["retry"]) == PAIRS[name]
+
+
+def test_every_failing_scenario_of_the_table_has_its_pair() -> None:
+    assert set(PAIRS) == {name for name, (exit_code, _, _) in TABLE.items() if exit_code != 0}
 
 
 def test_the_table_covers_every_row() -> None:
@@ -632,6 +677,21 @@ def test_a_sleep_fault_delays_the_answer(fake_tools: Toolbox, tmp_path: Path) ->
         {"faults": [{"error": {"code": "quick_action_ran", "write": [True, "none"]}}]},
         {"faults": [{"stage": "later"}]},
         {"prs": [{"pr": "github.com/a/b#1", "backend": "svn", "state": "open"}]},
+        # numbers a hang or a sleep could never honor (a finite, bounded wait)
+        {"max_hang_seconds": float("inf")},
+        {"max_hang_seconds": float("nan")},
+        {"max_hang_seconds": -1},
+        {"max_hang_seconds": 120.5},
+        {"max_hang_seconds": 1e12},
+        {"faults": [{"sleep": float("inf")}]},
+        {"faults": [{"sleep": float("nan")}]},
+        {"faults": [{"sleep": -0.5}]},
+        {"faults": [{"sleep": 60.5}]},
+        {"faults": [{"sleep": 1e12}]},
+        # keys, modes and commands the fake would silently ignore
+        {"faults": [{"hangs": True}]},
+        {"faults": [{"when": {"command": "review", "mode": "dryrun"}, "hang": True}]},
+        {"faults": [{"when": {"command": "reveiw"}, "hang": True}]},
     ],
 )
 def test_a_scenario_the_fake_cannot_honor_is_a_harness_error(
@@ -681,8 +741,12 @@ def wait_for(predicate: Any, what: str) -> None:
     raise AssertionError(f"timed out waiting for {what}")
 
 
+SIGNALS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
+
+
+@pytest.mark.parametrize("sig", SIGNALS)
 def test_a_signal_during_a_hung_write_is_outcome_unknown_and_the_write_landed(
-    fake_tools: Toolbox, tmp_path: Path
+    fake_tools: Toolbox, tmp_path: Path, sig: signal.Signals
 ) -> None:
     tool = tool_of(fake_tools, "hang_on_write")
     f = flow(tmp_path)
@@ -691,8 +755,8 @@ def test_a_signal_during_a_hung_write_is_outcome_unknown_and_the_write_landed(
     try:
         wait_for(lambda: (tool.state_dir / "posted.json").exists(), "the write to land")
         time.sleep(0.2)
-        child.send_signal(signal.SIGTERM)
-        out, _ = child.communicate(timeout=20)
+        child.send_signal(sig)
+        out, err_text = child.communicate(timeout=20)
     finally:
         if child.poll() is None:
             child.kill()  # a child this test started, by its own handle
@@ -700,26 +764,32 @@ def test_a_signal_during_a_hung_write_is_outcome_unknown_and_the_write_landed(
     assert child.returncode == 12
     err = json.loads(out)["error"]
     assert (err["code"], err["landed"], err["retry"]) == ("outcome_unknown", None, "same_command")
+    assert err_text == (
+        f"pr-comment: interrupted by signal {int(sig)} during the write; "
+        "whether it posted is unknown\n"
+    )
     rerun = f.post(plan)  # the hang is for the first write only; the key finds the landed review
     assert rerun.returncode == 0 and doc(rerun)["already_posted"] is True
 
 
+@pytest.mark.parametrize("sig", SIGNALS)
 def test_a_signal_before_any_write_is_128_plus_n_with_no_output(
-    fake_tools: Toolbox, tmp_path: Path
+    fake_tools: Toolbox, tmp_path: Path, sig: signal.Signals
 ) -> None:
+    """SIGINT too: pr-comment v0.39.1 holds and handles SIGINT, SIGTERM and SIGHUP alike."""
     tool = tool_of(fake_tools, "hang_on_dry_run")
     f = flow(tmp_path)
     child = start(fp.review_args(f.path))
     try:
         wait_for(lambda: len(tool.calls) == 1, "the call to start")
         time.sleep(0.2)
-        child.send_signal(signal.SIGTERM)
-        out, _ = child.communicate(timeout=20)
+        child.send_signal(sig)
+        out, err_text = child.communicate(timeout=20)
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
-    assert (child.returncode, out) == (128 + signal.SIGTERM, "")
+    assert (child.returncode, out, err_text) == (128 + int(sig), "", "")
 
 
 def test_forgectls_audit_failed_has_null_details_and_the_pinned_schema_rejects_it(
@@ -732,10 +802,13 @@ def test_forgectls_audit_failed_has_null_details_and_the_pinned_schema_rejects_i
 
     fp.install(fake_tools, fp.scenario("forgectl_audit_failed_posted"))
     f = flow(tmp_path)
-    err = doc(f.post())["error"]
+    first = f.post()
+    assert first.returncode == 12
+    err = doc(first)["error"]
     assert (err["landed"], err["retry"], err["details"]) == (True, "none", None)
     assert err["lower_error"]["details"] == {"outcome": "posted"}
-    assert problems(json.loads(f.post().stdout), "pr-comment", "cli/error") != []
+    found = problems(doc(first), "pr-comment", "cli/error")
+    assert found != [] and any("details" in p for p in found)
 
 
 def test_own_audit_failed_carries_the_result_document_of_the_landed_write(
@@ -747,3 +820,596 @@ def test_own_audit_failed_carries_the_result_document_of_the_landed_write(
     assert (err["landed"], err["retry"]) == (True, "none")
     assert_valid(err["details"]["outcome"], "pr-comment", "cli/review")
     assert err["details"]["outcome"]["review_id"].startswith("gh:r:")
+
+
+# --- the bounds a scenario may ask for ------------------------------------------------------
+
+
+def test_the_largest_hang_and_sleep_a_scenario_may_ask_for_are_accepted(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    scenario = {**fp.scenario("github_open"), "max_hang_seconds": 120}
+    scenario["faults"] = [{"when": {"command": "review", "mode": "dry_run"}, "sleep": 0}]
+    fp.install(fake_tools, scenario)
+    assert flow(tmp_path).dry().returncode == 0
+
+
+# --- helpers for the flows below -------------------------------------------------------------
+
+
+def raw(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Any argv shape (the gateway's typed call only runs `review` and `draft check`)."""
+    return subprocess.run(
+        ["pr-comment", *args],
+        capture_output=True,
+        text=True,
+        input=stdin,
+        check=False,
+        stdin=None if stdin is not None else subprocess.DEVNULL,
+        timeout=30,
+    )
+
+
+def keyed(f: Flow, key: str, *, post: bool) -> Result:
+    """The dry run or the post of ``f`` under an explicit ``--dedupe-key``."""
+    dry_args = [*fp.review_args(f.path, **f.kw), "--dedupe-key", key]
+    if not post:
+        return call(*dry_args)
+    plan = str(doc(call(*dry_args))["plan_sha256"])
+    return call(*fp.review_args(f.path, **f.kw, plan=plan), "--dedupe-key", key)
+
+
+def posted_state(tool: FakeTool) -> dict[str, Any]:
+    result: dict[str, Any] = json.loads((tool.state_dir / "posted.json").read_text("utf-8"))
+    return result
+
+
+def sub_flow(tmp_path: Path, name: str, pr: str = fp.GH_PR, **kw: Any) -> Flow:
+    (tmp_path / name).mkdir()
+    return flow(tmp_path / name, pr, **kw)
+
+
+# --- the dedupe store: per PR, shared by concurrent runs -----------------------------------
+
+
+def test_the_same_dedupe_key_on_another_pr_posts_again(fake_tools: Toolbox, tmp_path: Path) -> None:
+    pr8 = "github.com/acme/widgets#8"
+    tool = fp.install(fake_tools, fp.world([fp.pr_state(fp.GH_PR), fp.pr_state(pr8)]))
+    f7 = sub_flow(tmp_path, "a")
+    f8 = sub_flow(tmp_path, "b", pr8)
+    assert doc(keyed(f7, "k:1", post=True))["already_posted"] is False
+    assert doc(keyed(f8, "k:1", post=True))["already_posted"] is False
+    assert doc(keyed(f7, "k:1", post=True))["already_posted"] is True
+    assert doc(keyed(f8, "k:1", post=True))["already_posted"] is True
+    assert posted_state(tool)["seq"] == 2
+
+
+def test_two_concurrent_writes_with_one_key_land_one_post(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    # both runs pass the pre-check before either writes (the write sleeps first)
+    slow = fp.fault(command="review", mode="write", sleep=0.5)
+    tool = fp.install(fake_tools, fp.world([fp.pr_state()], faults=[slow]))
+    f = flow(tmp_path)
+    argv = fp.review_args(f.path, plan=f.plan())
+    children = [start(argv), start(argv)]
+    outs: list[tuple[int, str]] = []
+    try:
+        for child in children:
+            out, _ = child.communicate(timeout=30)
+            outs.append((child.returncode, out))
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    assert [code for code, _ in outs] == [0, 0]
+    docs = [json.loads(out) for _, out in outs]
+    assert sorted(d["already_posted"] for d in docs) == [False, True]
+    assert docs[0]["ids"] == docs[1]["ids"] and docs[0]["review_id"] == docs[1]["review_id"]
+    state = posted_state(tool)
+    assert state["seq"] == 1 and len(state["keys"]) == 1
+    writes = [c.seq for c in tool.calls if c.extra["mode"] == "write"]
+    assert sorted(writes) == [2, 3]  # the two posts are numbered 2 and 3, once each
+
+
+def test_a_dry_run_is_not_blocked_by_a_hung_write(fake_tools: Toolbox, tmp_path: Path) -> None:
+    tool = tool_of(fake_tools, "hang_on_write")
+    f = flow(tmp_path)
+    plan = f.plan()
+    child = start(fp.review_args(f.path, plan=plan))
+    try:
+        wait_for(lambda: (tool.state_dir / "posted.json").exists(), "the write to land")
+        started = time.monotonic()
+        got = subprocess.run(
+            ["pr-comment", *fp.review_args(f.path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+        )
+        assert time.monotonic() - started < 10
+        assert got.returncode == 0, got.stdout + got.stderr
+        assert json.loads(got.stdout)["already_posted"] is True
+    finally:
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=20)
+
+
+def test_a_dry_run_after_a_landed_post_reports_already_posted_with_no_ids(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    tool_of(fake_tools, "github_open")
+    f = flow(tmp_path)
+    assert f.post().returncode == 0
+    got = doc(f.dry())
+    assert_valid(got, "pr-comment", "cli/review")
+    assert got["already_posted"] is True
+    assert (got["ids"], got["thread_ids"], got["review_id"]) == ([], [], None)
+
+
+def test_different_keys_never_share_ids(fake_tools: Toolbox, tmp_path: Path) -> None:
+    tool_of(fake_tools, "github_open")
+    f = flow(tmp_path)
+    first = doc(keyed(f, "k:a", post=True))
+    second = doc(keyed(f, "k:b", post=True))
+    assert first["review_id"] != second["review_id"]
+    assert not set(first["ids"]) & set(second["ids"])
+    fp.install(fake_tools, fp.world([fp.pr_state(fp.GL_PR)]))
+    gitlab = sub_flow(tmp_path, "g", fp.GL_PR)
+    one = doc(keyed(gitlab, "k:a", post=True))
+    two = doc(keyed(gitlab, "k:b", post=True))
+    assert not set(one["ids"]) & set(two["ids"])
+    assert not set(one["thread_ids"]) & set(two["thread_ids"])
+
+
+# --- a write that landed is complete, whatever ends the run --------------------------------
+
+
+def test_a_gitlab_write_that_landed_before_a_signal_is_complete_on_rerun(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    hang = fp.fault(command="review", mode="write", nth=1, hang=True, lands=True)
+    tool = fp.install(fake_tools, fp.world([fp.pr_state(fp.GL_PR)], faults=[hang]))
+    f = flow(tmp_path, fp.GL_PR, actor=fp.HUMAN, approve=True)
+    plan = f.plan()
+    child = start(fp.review_args(f.path, **f.kw, plan=plan))
+    try:
+        wait_for(lambda: (tool.state_dir / "posted.json").exists(), "the write to land")
+        time.sleep(0.3)
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=20)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert child.returncode == 12
+    rerun = doc(f.post(plan))
+    assert_valid(rerun, "pr-comment", "cli/review")
+    assert (rerun["already_posted"], rerun["follow_up_done"]) == (True, False)
+    assert rerun["body_thread_resolved"] is True and rerun["event"] == "approve"
+
+
+def test_a_clean_gitlab_approval_then_its_rerun(fake_tools: Toolbox, tmp_path: Path) -> None:
+    """What the test above must equal: the rerun of a write that finished."""
+    tool_of(fake_tools, "gitlab_open")
+    f = flow(tmp_path, fp.GL_PR, actor=fp.HUMAN, approve=True)
+    plan = f.plan()
+    assert f.post(plan).returncode == 0
+    rerun = doc(f.post(plan))
+    assert (rerun["already_posted"], rerun["follow_up_done"]) == (True, False)
+    assert rerun["body_thread_resolved"] is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "quick_action_ran",
+        "approved_stale_head",
+        "audit_failed_posted",
+        "forgectl_audit_failed_posted",
+    ],
+)
+def test_a_write_that_landed_with_its_error_is_found_by_the_rerun_and_not_posted_twice(
+    fake_tools: Toolbox, tmp_path: Path, name: str
+) -> None:
+    tool = tool_of(fake_tools, name)
+    f = flow(tmp_path)
+    plan = f.plan()
+    assert f.post(plan).returncode == 12
+    again = f.post(plan)
+    assert again.returncode == 0, again.stdout
+    assert doc(again)["already_posted"] is True
+    assert posted_state(tool)["seq"] == 1
+
+
+def test_a_gitlab_outcome_partial_has_landed_and_is_not_posted_twice(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    tool = tool_of(fake_tools, "gitlab_partial_approve")
+    f = flow(tmp_path, fp.GL_PR, actor=fp.HUMAN, approve=True)
+    plan = f.plan()
+    assert f.post(plan).returncode == 12
+    tool.set_scenario(fp.scenario("gitlab_open"))
+    again = doc(f.post(plan))
+    assert again["already_posted"] is True
+    assert posted_state(tool)["seq"] == 1
+
+
+def test_gitlab_redo_after_a_state_step_failure(fake_tools: Toolbox, tmp_path: Path) -> None:
+    tool = tool_of(fake_tools, "gitlab_partial_approve")
+    f = flow(tmp_path, fp.GL_PR, actor=fp.HUMAN, approve=True)
+    plan = f.plan()
+    first = doc(f.post(plan))["error"]
+    # the host still fails: the same partial answer, and nothing new was posted
+    second = f.post(plan)
+    assert second.returncode == 12
+    again = doc(second)["error"]
+    assert (again["code"], again["landed"], again["retry"]) == (
+        "outcome_partial",
+        True,
+        "same_command",
+    )
+    assert again["details"] == first["details"]
+    assert posted_state(tool)["seq"] == 1
+    tool.set_scenario(fp.scenario("gitlab_open"))
+    redo = doc(f.post(plan))
+    assert (redo["already_posted"], redo["follow_up_done"]) == (True, True)
+    assert redo["body_thread_resolved"] is True
+    third = doc(f.post(plan))  # a clean hit now
+    assert (third["already_posted"], third["follow_up_done"]) == (True, False)
+
+
+def test_gitlab_request_changes_with_a_failing_state_step(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    fp.install(fake_tools, fp.world([fp.pr_state(fp.GL_PR, state_step_fails=True)]))
+    f = flow(tmp_path, fp.GL_PR, draft={"event": "request_changes"})
+    got = f.post()
+    assert got.returncode == 12
+    err = doc(got)["error"]
+    assert (err["code"], err["landed"], err["retry"]) == ("outcome_partial", True, "same_command")
+    assert err["details"]["failed"] == "request_changes"
+    assert_valid(doc(got), "pr-comment", "cli/error")
+
+
+# --- error pairs --------------------------------------------------------------------------
+
+
+def write_fault(code: str, **fields: Any) -> dict[str, Any]:
+    lands = fields.pop("lands", None)
+    behavior: dict[str, Any] = {"error": fp.error(code, **fields)}
+    if lands is not None:
+        behavior["lands"] = lands
+    return fp.fault(command="review", mode="write", nth=1, **behavior)
+
+
+@pytest.mark.parametrize(
+    ("landed", "expected"),
+    [
+        ({"ids": [], "thread_ids": []}, False),
+        ({"ids": [], "thread_ids": ["gl:d:" + "a" * 40]}, True),
+        ({"ids": ["gl:n:101"], "thread_ids": []}, True),
+    ],
+)
+def test_a_gitlab_outcome_partial_has_landed_when_it_names_ids_or_threads(
+    fake_tools: Toolbox, tmp_path: Path, landed: dict[str, Any], expected: bool
+) -> None:
+    details = {"landed": landed, "failed": "approve"}
+    fault = write_fault("outcome_partial", details=details, lands=False)
+    fp.install(fake_tools, fp.world([fp.pr_state(fp.GL_PR)], faults=[fault]))
+    err = doc(flow(tmp_path, fp.GL_PR).post())["error"]
+    assert (err["landed"], err["retry"]) == (expected, "same_command")
+
+
+@pytest.mark.parametrize(
+    ("write", "pair"),
+    [
+        (None, (False, "same_command")),
+        ([True, "none"], (True, "none")),
+        ([None, "same_command"], (None, "same_command")),
+        ([False, "new_key"], (False, "new_key")),
+    ],
+)
+def test_lower_contract_mismatch_takes_the_pair_of_its_write(
+    fake_tools: Toolbox, tmp_path: Path, write: list[Any] | None, pair: tuple[Any, str]
+) -> None:
+    fields = {} if write is None else {"write": write}
+    fp.install(
+        fake_tools,
+        fp.world([fp.pr_state()], faults=[write_fault("lower_contract_mismatch", **fields)]),
+    )
+    err = doc(flow(tmp_path).post())["error"]
+    assert (err["landed"], err["retry"]) == pair
+
+
+@pytest.mark.parametrize(
+    ("outcome", "pair", "lands"),
+    [
+        ("posted", (True, "none"), True),
+        ("approved", (True, "none"), True),
+        ("resolved", (True, "none"), True),
+        ("unresolved", (True, "none"), True),
+        ("quick_action_ran", (True, "none"), True),
+        ("failed", (False, "same_command"), False),
+        ("other", (None, "same_command"), False),
+        (None, (None, "same_command"), False),  # no details.outcome at all
+    ],
+)
+def test_forgectls_audit_failed_outcomes(
+    fake_tools: Toolbox,
+    tmp_path: Path,
+    outcome: str | None,
+    pair: tuple[bool | None, str],
+    lands: bool,
+) -> None:
+    fields = {} if outcome is None else {"details": {"outcome": outcome}}
+    fp.install(
+        fake_tools, fp.world([fp.pr_state()], faults=[write_fault("audit_failed", **fields)])
+    )
+    f = flow(tmp_path)
+    plan = f.plan()
+    first = f.post(plan)
+    assert first.returncode == 12
+    err = doc(first)["error"]
+    assert (err["landed"], err["retry"]) == pair
+    assert doc(f.post(plan))["already_posted"] is lands  # the default of `lands` follows the pair
+
+
+def test_own_audit_failed_lands_by_default_with_the_post_result(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    fp.install(
+        fake_tools, fp.world([fp.pr_state()], faults=[write_fault("audit_failed", own=True)])
+    )
+    f = flow(tmp_path)
+    plan = f.plan()
+    first = f.post(plan)
+    assert first.returncode == 12
+    err = doc(first)["error"]
+    assert (err["landed"], err["retry"]) == (True, "none")
+    assert err["details"]["outcome"]["already_posted"] is False
+    assert err["details"]["outcome"]["ids"]
+    assert_valid(doc(first), "pr-comment", "cli/error")
+    assert doc(f.post(plan))["already_posted"] is True
+
+
+# --- the pre-check order and the shape of a write refusal ---------------------------------
+
+
+def test_self_approval_is_checked_before_drafts_present(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    fp.install(fake_tools, fp.world([fp.pr_state(fp.GL_PR, author_is_me=True, drafts=2)]))
+    got = flow(tmp_path, fp.GL_PR, actor=fp.HUMAN, approve=True).dry()
+    assert got.returncode == 20
+    err = doc(got)["error"]
+    assert err["reason"] == "self_approval"
+    assert "would_refuse" in err["lower_error"]  # a dry run's refusal
+
+
+def test_drafts_present_is_not_checked_when_the_key_is_already_on_the_host(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    tool = tool_of(fake_tools, "gitlab_open")
+    f = flow(tmp_path, fp.GL_PR)
+    plan = f.plan()
+    assert f.post(plan).returncode == 0
+    tool.set_scenario(fp.world([fp.pr_state(fp.GL_PR, drafts=2)]))
+    again = f.post(plan)  # nothing to post: no drafts check
+    assert again.returncode == 0, again.stdout
+    assert doc(again)["already_posted"] is True
+    assert doc(f.dry())["already_posted"] is True
+    new_key = keyed(f, "k:new", post=False)  # text to post: refused
+    assert new_key.returncode == 20
+    assert doc(new_key)["error"]["details"] == {"count": 2}
+
+
+def test_a_pending_review_refused_at_the_write_carries_forgectls_error_object(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    tool_of(fake_tools, "github_pending_review")
+    f = flow(tmp_path)
+    assert f.dry().returncode == 0
+    got = f.post()
+    assert got.returncode == 20
+    err = doc(got)["error"]
+    assert (err["reason"], err["details"]) == ("pending_review_exists", None)
+    lower = err["lower_error"]
+    assert "would_refuse" not in lower
+    assert (lower["code"], lower["reason"]) == ("refused", "pending_review_exists")
+    assert_valid({"error": lower}, "forgectl", "cli/error")
+    assert_valid(doc(got), "pr-comment", "cli/error")
+
+
+def test_drafts_present_is_refused_only_on_gitlab_and_reports_the_count(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    fp.install(fake_tools, fp.world([fp.pr_state(fp.GH_PR, drafts=2)]))
+    assert flow(tmp_path).post().returncode == 0  # GitHub has no draft notes
+    fp.install(fake_tools, fp.scenario("gitlab_drafts_present"))
+    got = flow(tmp_path, fp.GL_PR).dry()
+    err = doc(got)["error"]
+    assert (got.returncode, err["reason"], err["details"]) == (20, "drafts_present", {"count": 2})
+
+
+def test_a_pending_review_is_refused_only_on_github(fake_tools: Toolbox, tmp_path: Path) -> None:
+    fp.install(fake_tools, fp.world([fp.pr_state(fp.GL_PR, pending_review=True)]))
+    assert flow(tmp_path, fp.GL_PR).post().returncode == 0
+
+
+def test_a_post_time_stale_head_posts_nothing_and_the_rerun_posts(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    tool = tool_of(fake_tools, "github_open")
+    f = flow(tmp_path)
+    plan = f.plan()
+    tool.set_scenario(fp.scenario("pushed"))  # the author pushed after the dry run
+    got = f.post(plan)
+    assert got.returncode == 20
+    err = doc(got)["error"]
+    assert (err["reason"], err["details"]) == ("stale_head", {"head_sha": fp.HEAD2})
+    assert not (tool.state_dir / "posted.json").exists()
+    tool.set_scenario(fp.scenario("github_open"))
+    assert doc(f.post(plan))["already_posted"] is False
+
+
+def test_a_pr_that_vanishes_after_the_dry_run_is_exit_10_at_the_post(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    tool = tool_of(fake_tools, "github_open")
+    f = flow(tmp_path)
+    plan = f.plan()
+    tool.set_scenario(fp.world([]))
+    got = f.post(plan)
+    assert got.returncode == 10
+    err = doc(got)["error"]
+    assert (err["code"], err["details"]) == ("not_found", {"what": "pr", "id": fp.GH_PR})
+    assert row(got.returncode, doc(got)) == "stays_posting"
+
+
+def test_a_fault_that_lands_survives_a_write_that_refuses(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    """A fault's landing step swallows a refusal of the write itself; the fault's error wins."""
+    fault = write_fault("network_error", lands=True)
+    fp.install(fake_tools, fp.world([fp.pr_state(pending_review=True)], faults=[fault]))
+    got = flow(tmp_path).post()
+    assert got.returncode == 12
+    assert doc(got)["error"]["code"] == "network_error"
+
+
+def test_a_dry_run_fault_comes_before_the_plan_check(fake_tools: Toolbox, tmp_path: Path) -> None:
+    fault = fp.fault(command="review", mode="dry_run", nth=1, error=fp.error("network_error"))
+    fp.install(fake_tools, fp.world([fp.pr_state()], faults=[fault]))
+    f = flow(tmp_path)
+    args = [*fp.review_args(f.path), "--expect-plan", "f" * 64]
+    first = call(*args)
+    assert (first.returncode, doc(first)["error"]["code"]) == (12, "network_error")
+    second = call(*args)
+    assert second.returncode == 20
+    assert doc(second)["error"]["reason"] == "plan_changed"
+
+
+# --- rendering ---------------------------------------------------------------------------
+
+
+def inline_text(got: dict[str, Any], finding: str = "f1") -> str:
+    return {b["role"]: b["text"] for b in got["plan"]["bodies"]}[f"inline:{finding}"]
+
+
+def test_an_empty_suggestion_renders_an_empty_fence(fake_tools: Toolbox, tmp_path: Path) -> None:
+    tool_of(fake_tools, "github_open")
+
+    def planned(name: str, lines: list[str]) -> dict[str, Any]:
+        findings = [fp.finding("f1", line=3, suggestion={"lines": lines})]
+        return doc(sub_flow(tmp_path, name, draft={"findings": findings}).dry())  # type: ignore[no-any-return]
+
+    empty = planned("a", [])
+    assert "```suggestion\n```" in inline_text(empty)
+    assert "```suggestion\n\n```" not in inline_text(empty)
+    assert planned("b", [])["plan_sha256"] == empty["plan_sha256"]
+    assert planned("c", [""])["plan_sha256"] != empty["plan_sha256"]  # one empty line is not none
+
+
+def test_a_title_is_neutralized_before_it_is_escaped(fake_tools: Toolbox, tmp_path: Path) -> None:
+    tool_of(fake_tools, "github_open")
+    title = "see @org/team <b> ![x]"
+    findings = [fp.finding("f1", line=3, severity="major", title=title)]
+    got = doc(flow(tmp_path, draft={"findings": findings}).dry())
+    assert inline_text(got).startswith("**major · see ＠org\\/team ＜b\\> ！\\[x\\]**\n\n")
+    assert got["mentions_neutralized"] == ["org/team"]
+
+
+# --- the plan hash ---------------------------------------------------------------------------
+
+
+def test_the_plan_hash_changes_with_exactly_one_input(fake_tools: Toolbox, tmp_path: Path) -> None:
+    tool_of(fake_tools, "github_open")
+
+    def plan_of(name: str, *, key: str | None = None, **draft: Any) -> str:
+        draft.setdefault("findings", [fp.finding("f1", line=10)])
+        f = sub_flow(tmp_path, name, draft=draft)
+        args = [*fp.review_args(f.path, **f.kw), *([] if key is None else ["--dedupe-key", key])]
+        return str(doc(call(*args))["plan_sha256"])
+
+    base = plan_of("base")
+    variants = {
+        "event": plan_of("event", event="request_changes"),
+        "key": plan_of("key", key="k:other"),
+        "line": plan_of("line", findings=[fp.finding("f1", line=11)]),
+        "side": plan_of("side", findings=[fp.finding("f1", line=10, side="left")]),
+    }
+    assert base not in variants.values()
+    assert len(set(variants.values())) == len(variants)
+
+
+def test_the_plan_hash_follows_the_gitlab_body_thread_setting(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    def plan_of(name: str, setting: str, event: str) -> str:
+        config = {"gitlab_resolve_body_thread": setting}
+        fp.install(fake_tools, fp.world([fp.pr_state(fp.GL_PR)], config=config))
+        f = sub_flow(tmp_path, name, fp.GL_PR, draft={"event": event})
+        return str(doc(f.dry())["plan_sha256"])
+
+    assert plan_of("a", "never", "comment") != plan_of("b", "non_blocking", "comment")
+    assert plan_of("c", "always", "request_changes") != plan_of(
+        "d", "non_blocking", "request_changes"
+    )
+
+
+def test_a_reanchored_human_approval_is_keyed_by_the_new_head(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    fp.install(fake_tools, fp.world([fp.pr_state(head_sha=fp.HEAD2)]))
+    f = flow(tmp_path, actor=fp.HUMAN, approve=True, head=fp.HEAD2, reanchor_to=fp.HEAD2)
+    got = doc(f.dry())
+    assert got["dedupe_key"] == f"prc:ra:{fp.DRAFT_ID}:{fp.HEAD2[:12]}"
+    assert not got["dedupe_key"].endswith(fp.HEAD[:12])
+
+
+# --- small pins ---------------------------------------------------------------------------
+
+
+def test_a_draft_under_another_name_of_the_same_pr_is_accepted(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    alias = "github.com/acme/renamed#7"  # the same pr_id as widgets#7
+    other = "github.com/acme/other#7"
+    fp.install(
+        fake_tools,
+        fp.world([fp.pr_state(fp.GH_PR), fp.pr_state(alias), fp.pr_state(other, pr_id="PR_other")]),
+    )
+    ok = fp.write_draft(tmp_path / "ok.json", fp.draft(alias))
+    got = call(*fp.review_args(ok))
+    assert got.returncode == 0, got.stdout
+    assert doc(got)["pr"] == fp.GH_PR
+    bad = fp.write_draft(tmp_path / "bad.json", fp.draft(other))
+    refused = call(*fp.review_args(bad))
+    assert refused.returncode == 2
+    assert doc(refused)["error"]["code"] == "draft_pr_mismatch"
+
+
+def test_expect_plan_is_only_valid_with_a_posting_command(
+    fake_tools: Toolbox, tmp_path: Path
+) -> None:
+    tool_of(fake_tools, "github_open")
+    text = json.dumps(fp.draft())
+    for argv in (
+        ["draft", "check", "-", "--expect-plan", "a" * 64, "--json"],
+        ["--json", "export", "--expect-plan", "a" * 64],
+        ["--json", "validate", "--expect-plan", "a" * 64],
+    ):
+        got = raw(*argv, stdin=text)
+        assert got.returncode == 2, argv
+        err = json.loads(got.stdout)["error"]
+        assert err["code"] == "usage"
+        assert err["message"].startswith("--expect-plan is only valid with ")
+
+
+def test_without_a_scenario_version_the_fake_reports_the_pinned_one(fake_tools: Toolbox) -> None:
+    fp.install(fake_tools, {})
+    got = raw("--version")
+    assert (got.returncode, got.stdout) == (0, f"pr-comment {fp.VERSION}\n")

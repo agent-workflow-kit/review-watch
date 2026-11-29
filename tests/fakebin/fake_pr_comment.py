@@ -14,7 +14,7 @@ order (read, state, head and base pins, re-anchoring, left-side check, pre-check
 run, confirmation, write), the dedupe keys and the idempotent replies of forgectl's dedupe hits,
 the automatic approval guard, the GitLab state step and body thread, the error envelope with the
 real ``landed`` and ``retry`` rules, exit codes and signal behavior. The other commands accept
-their real flags and exit 99 (not modeled), as does ``--help``.
+their real flags and exit 99 (not modeled). ``--help`` prints a short usage on stdout and exits 0.
 
 Deliberate simplifications (never a reason to relax a test): the plan's bodies come from a small
 renderer (attribution line, marker, neutralized characters and mentions, finding entries); it
@@ -62,6 +62,10 @@ MAX_ITEMS = 500
 MAX_INLINE_COMMENTS = 200
 MAX_REPORTED_ERRORS = 100
 MAX_PR_CHARS = 2048
+MAX_SLEEP_SECONDS = 60.0  # a scenario may sleep this long at most
+MAX_HANG_SECONDS = fakecommon.MAX_HANG_SECONDS  # and may shorten a hang, never lengthen it
+FAULT_KEYS = frozenset({"when", "error", "raw", "hang", "sleep", "lands", "stage"})
+FAULT_MODES = frozenset({"dry_run", "write", "check"})
 OMITTED = "further errors omitted"
 MARKER = "<!-- pr-comment:v1 -->"
 MOVED_NOTE = "Suggestion shown as code: this finding could not be posted inline."
@@ -454,16 +458,18 @@ def usage(message: str, code: str = "usage") -> Fail:
 
 
 def refused(
-    reason: str, message: str, details: dict[str, Any] | None = None, lower: bool = False
+    reason: str, message: str, details: dict[str, Any] | None = None, lower: str | None = None
 ) -> Fail:
-    lower_error = {"would_refuse": {"reason": reason, "message": message, "details": details}}
-    return Fail(
-        "refused",
-        message,
-        reason=reason,
-        details=details,
-        lower_error=lower_error if lower else None,
-    )
+    """A refusal; ``lower`` is how forgectl said it: ``would_refuse`` (a dry run's document, the
+    pre-check) or ``error`` (its error object, a write's refusal), None when pr-comment's own."""
+    lowers = {
+        "would_refuse": {
+            "would_refuse": {"reason": reason, "message": message, "details": details}
+        },
+        "error": {"code": "refused", "message": message, "reason": reason, "details": details},
+        None: None,
+    }
+    return Fail("refused", message, reason=reason, details=details, lower_error=lowers[lower])
 
 
 def dumps(data: Any) -> str:
@@ -532,6 +538,15 @@ class Args:
         return self.values.get(name, default)
 
 
+def help_text(command: str | None) -> str:
+    """A short stand-in for argparse's help: usage on stdout, exit 0, with or without --json."""
+    shown = f" {command}" if command else " <command>"
+    flags = " ".join(
+        f"[{name}]" for name in sorted(known_options(command)) if name.startswith("--")
+    )
+    return f"usage: {PROG}{shown} {flags}\n(fake pr-comment: the help text is not modeled)\n"
+
+
 def known_options(command: str | None) -> set[str]:
     names = {*GLOBAL_BOOL, *GLOBAL_VALUE, "--version", "--help", "-h"}
     if command in COMMANDS:
@@ -550,10 +565,15 @@ def looks_like_option(token: str, known: set[str]) -> bool:
     return True
 
 
+def positional_names(command: str) -> tuple[str, ...]:
+    return ("path",) if command == "draft check" else COMMANDS[command][0]
+
+
 def parse(argv: list[str]) -> Args:
     args = Args()
     extras: list[str] = []
     words: list[str] = []
+    after_positional = False  # the previous token was taken as a positional
     i = 0
 
     def need_command() -> bool:
@@ -562,9 +582,25 @@ def parse(argv: list[str]) -> Args:
     while i < len(argv):
         tok = argv[i]
         i += 1
+        was_positional, after_positional = after_positional, False
         known = known_options(args.command)
         if tok == "--":
-            args.positional.extend(argv[i:]) if args.command else extras.extend(argv[i:])
+            # argparse (3.12 and 3.13 agree, probed on a replica of the real parser's structure):
+            # a `--` is absorbed by the positional slot it touches, i.e. one that follows it or that
+            # was just filled before it; anywhere else it and what follows are unrecognized.
+            rest = argv[i:]
+            if args.command is None:  # refused by dash_dash_before_command before parse() runs
+                extras.extend(rest)
+            elif not rest:
+                if not was_positional:
+                    extras.append("--")
+            else:
+                free = len(positional_names(args.command)) - len(args.positional)
+                if free <= 0:
+                    extras.extend(["--", *rest])
+                else:
+                    args.positional.extend(rest[:free])
+                    extras.extend(rest[free:])
             break
         if tok in ("-h", "--help"):
             args.help = True
@@ -608,9 +644,7 @@ def parse(argv: list[str]) -> Args:
                     raise usage(f"{name} given more than once with different values")
                 args.values[name] = value
             continue
-        if tok.startswith("-") and tok != "-":
-            extras.append(tok)
-            continue
+        # a token that is not an option (a negative number, one with a space, `-`) is a positional
         if need_command():
             words.append(tok)
             path = " ".join(words)
@@ -621,11 +655,11 @@ def parse(argv: list[str]) -> Args:
             args.command = path
         else:
             args.positional.append(tok)
+            after_positional = True
     if args.command is None:
         raise usage("the following arguments are required: <command>")
-    names, _, _, required = COMMANDS[args.command]
-    if args.command == "draft check":
-        names = ("path",)
+    _, _, _, required = COMMANDS[args.command]
+    names = positional_names(args.command)
     missing = [n for n in names[len(args.positional) :]] + [
         r for r in required if r not in args.values
     ]
@@ -646,7 +680,10 @@ def has_flag(argv: list[str], flag: str) -> bool:
     return flag in head
 
 
-VALUE_FLAGS = set(GLOBAL_VALUE) | {f for spec in COMMANDS.values() for f in spec[2]}
+# the real cli.py: _VALUE_FLAGS (the global value flags) for the `--`-before-command and the command
+# scans; VALUE_FLAGS (global and per command) only for the leading-dash PR scan
+GLOBAL_VALUE_FLAGS = frozenset(GLOBAL_VALUE)
+VALUE_FLAGS = GLOBAL_VALUE_FLAGS | {f for spec in COMMANDS.values() for f in spec[2]}
 VALUELESS_FLAGS = {
     "--approve",
     "--dry-run",
@@ -670,7 +707,7 @@ def dash_dash_before_command(argv: list[str]) -> bool:
             return True
         if skip:
             skip = False
-        elif token in VALUE_FLAGS:
+        elif token in GLOBAL_VALUE_FLAGS:
             skip = True
         elif token.startswith("-"):
             continue
@@ -687,7 +724,7 @@ def command_path(argv: list[str]) -> tuple[list[str], int]:
     for index, token in enumerate(argv):
         if skip:
             skip = False
-        elif token in VALUE_FLAGS:
+        elif token in GLOBAL_VALUE_FLAGS:
             skip = True
         elif token.startswith("-"):
             continue
@@ -1383,12 +1420,8 @@ def finding_text(
         title = parts[-1] if f.get("title") and (f["title"].strip()) else None
         shown = list(parts)
         if title is not None:
-            esc = re.sub(
-                r"([!-/:-?\[-`{-~])",
-                lambda m: m.group(1) if m.group(1) == "@" else "\\" + m.group(1),
-                title,
-            )
-            shown[-1] = neut.untrusted(esc)
+            # step 3 first (mentions, then < and ![), the backslash escaping after it (render.py)
+            shown[-1] = re.sub(r"([!-/:-?\[-`{-~])", r"\\\1", neut.untrusted(title))
         prefix = "**" + " · ".join(shown) + "**\n\n"
     text = prefix + neut.untrusted(f["body"])
     sug = f.get("suggestion")
@@ -1397,11 +1430,11 @@ def finding_text(
         if applicable:
             n = (f["line"] - f["start_line"]) if f.get("start_line") else 0
             tag = f"suggestion:-{n}+0" if backend == "gitlab" else "suggestion"
-            text += f"\n\n```{tag}\n" + "\n".join(lines) + "\n```"
+            text += "\n\n" + "\n".join([f"```{tag}", *lines, "```"])
         else:
             longest = max((len(r) for r in re.findall("`+", "\n".join(lines))), default=0)
             ticks = "`" * max(3, longest + 1)
-            text += f"\n\n_{degraded_note}_\n\n{ticks}text\n" + "\n".join(lines) + f"\n{ticks}"
+            text += f"\n\n_{degraded_note}_\n\n" + "\n".join([f"{ticks}text", *lines, ticks])
     return text
 
 
@@ -1482,29 +1515,62 @@ class World:
 def save_state(state_dir: str, state: dict[str, Any]) -> None:
     path = os.path.join(state_dir, "posted.json")
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # a leftover temp file from an older run keeps its mode otherwise
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(state, f)
     os.replace(tmp, path)
 
 
+def slot(pr: str, key: str) -> str:
+    """The dedupe store key: per target PR, as forgectl's is (a PR never holds a newline)."""
+    return f"{pr.lower()}\n{key}"
+
+
+def _load(state_dir: str, scenario: dict[str, Any]) -> dict[str, Any]:
+    try:
+        with open(os.path.join(state_dir, "posted.json"), encoding="utf-8") as f:
+            loaded: dict[str, Any] = json.load(f)
+        return loaded
+    except FileNotFoundError:
+        pass
+    keys: dict[str, Any] = {}
+    prs = [p["pr"] for p in scenario.get("prs", [])]
+    for key, entry in scenario.get("landed", {}).items():
+        # a landed entry belongs to its own `pr`, else to every PR of the scenario
+        for pr in [entry["pr"]] if "pr" in entry else prs:
+            keys[slot(pr, key)] = copy.deepcopy({k: v for k, v in entry.items() if k != "pr"})
+    return {"seq": 0, "keys": keys}
+
+
 @contextmanager
-def posted_state(state_dir: str, scenario: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """The keys on the host, loaded under a lock and saved however the run ends (a write that
-    landed stays landed when its answer is an error)."""
+def state_lock(state_dir: str) -> Iterator[None]:
     fd = os.open(os.path.join(state_dir, "posted.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            with open(os.path.join(state_dir, "posted.json"), encoding="utf-8") as f:
-                state = json.load(f)
-        except FileNotFoundError:
-            state = {"seq": 0, "keys": copy.deepcopy(scenario.get("landed", {}))}
+        yield
+    finally:
+        os.close(fd)  # closing releases the lock
+
+
+def snapshot(state_dir: str, scenario: dict[str, Any]) -> dict[str, Any]:
+    """The keys on the host as of now, read under the lock; nothing is kept locked or written."""
+    with state_lock(state_dir):
+        return _load(state_dir, scenario)
+
+
+@contextmanager
+def posted_state(state_dir: str, scenario: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Load, modify and save the keys on the host in one locked step, saved however the step ends
+    (a write that landed stays landed when its answer is an error). Never held across a hang, a
+    sleep or a raw answer: two simultaneous runs can both post (docs/interface.md), and the
+    second one to write finds the key of the first."""
+    with state_lock(state_dir):
+        state = _load(state_dir, scenario)
         try:
             yield state
         finally:
             save_state(state_dir, state)
-    finally:
-        os.close(fd)
 
 
 def thread_id(n: int, i: int) -> str:
@@ -1535,7 +1601,6 @@ class Review:
         self.override: list[str] = list(args.get("--override-escalation", []))
         self.pr: dict[str, Any] = {}
         self.backend = "github"
-        self.persist: Callable[[dict[str, Any]], None] = lambda state: None
 
     # step 2 -------------------------------------------------------------------------------
     def read(self) -> None:
@@ -1644,6 +1709,7 @@ class Review:
             else f"prc:rv:{data['draft_id']}"
         )
         self.key = key
+        self.slot = slot(pr["pr"], key)
         self.event = "approve" if self.approving else data["event"]
         neut = Neutralizer(
             self.world.config.get("mentions_allow", []) + list(self.args.get("--allow-mention", []))
@@ -1804,20 +1870,22 @@ class Review:
 
     # step 5: the pre-check (forgectl's dry run) ----------------------------------------------
     def precheck(self, entry: dict[str, Any] | None) -> None:
+        """forgectl's order: self approval (step 2), then the drafts check (step 5), which only
+        runs with text to post: a key already on the host has none."""
         pr = self.pr
-        if self.backend == "gitlab" and pr.get("drafts"):
-            raise refused(
-                "drafts_present",
-                "the account has unpublished draft notes on the MR",
-                {"count": pr["drafts"]},
-                lower=True,
-            )
         if self.event == "approve" and pr.get("author_is_me"):
             raise refused(
                 "self_approval",
                 "the PR's author is the authenticated user",
                 {"basis": "authenticated"},
-                lower=True,
+                lower="would_refuse",
+            )
+        if entry is None and self.backend == "gitlab" and pr.get("drafts"):
+            raise refused(
+                "drafts_present",
+                "the account has unpublished draft notes on the MR",
+                {"count": pr["drafts"]},
+                lower="would_refuse",
             )
         if entry is not None and self.backend == "github" and entry["event"] != self.event:
             raise self.partial(entry, self.event)
@@ -1840,16 +1908,16 @@ class Review:
     # step 9: the write -------------------------------------------------------------------------
     def write(self, state: dict[str, Any], *, tolerate: bool = False) -> dict[str, Any]:
         """What forgectl does with the real call; the key's entry is created or completed."""
-        pr, key, event = self.pr, self.key, self.event
+        pr, event = self.pr, self.event
         keys = state["keys"]
-        entry = keys.get(key)
+        entry = keys.get(self.slot)
         gitlab = self.backend == "gitlab"
         stateful = gitlab and event in ("approve", "request_changes")
         out: dict[str, Any] = {"already_posted": False, "follow_up_done": False, "warnings": []}
         if entry is None:
             if not gitlab and pr.get("pending_review"):
                 raise refused(
-                    "pending_review_exists", "the account has a pending review", None, lower=True
+                    "pending_review_exists", "the account has a pending review", None, lower="error"
                 )
             state["seq"] += 1
             n = state["seq"]
@@ -1871,8 +1939,7 @@ class Review:
                 "state_done": not stateful,
                 "body_thread_resolved": None,
             }
-            keys[key] = entry
-            self.persist(state)
+            keys[self.slot] = entry
             if stateful and pr.get("state_step_fails"):
                 if not tolerate:
                     raise self.partial(entry, event)
@@ -1995,7 +2062,8 @@ def lands_by_default(spec: dict[str, Any], backend: str | None) -> bool:
     if code in ("quick_action_ran", "approved_stale_head"):
         return True
     if code == "audit_failed":
-        return audit_failed_pair(spec.get("details"))[0] is True
+        # pr-comment's own audit trail fails after its write; forgectl's says what it did
+        return bool(spec.get("own")) or audit_failed_pair(spec.get("details"))[0] is True
     return code == "outcome_partial" and backend == "gitlab"
 
 
@@ -2061,8 +2129,9 @@ def fail_from(
 
 
 def validate_scenario(scenario: dict[str, Any]) -> None:
-    def number(v: Any) -> bool:
-        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    def bounded(v: Any, ceiling: float) -> bool:
+        number = isinstance(v, (int, float)) and not isinstance(v, bool)
+        return number and math.isfinite(v) and 0 <= v <= ceiling
 
     prs = scenario.get("prs", [])
     if not isinstance(prs, list):
@@ -2079,16 +2148,25 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
         if not isinstance(fault, dict) or not isinstance(fault.get("when", {}), dict):
             raise ValueError(f"scenario fault {n} must be an object with an object `when`")
         when = fault.get("when", {})
+        if unknown := set(fault) - FAULT_KEYS:
+            raise ValueError(f"scenario fault {n}: unknown keys {sorted(unknown)}")
         if unknown := set(when) - {"command", "host", "pr", "mode", "nth"}:
             raise ValueError(f"scenario fault {n}: unknown `when` keys {sorted(unknown)}")
+        if "mode" in when and when["mode"] not in FAULT_MODES:
+            raise ValueError(f"scenario fault {n}: when.mode must be one of {sorted(FAULT_MODES)}")
+        if "command" in when and when["command"] not in {*COMMANDS, "--version"}:
+            raise ValueError(f"scenario fault {n}: when.command is not a pr-comment command")
         nth = when.get("nth")
         if nth is not None and not (
             (isinstance(nth, int) and not isinstance(nth, bool))
             or (isinstance(nth, list) and nth and all(isinstance(x, int) for x in nth))
         ):
             raise ValueError(f"scenario fault {n}: nth must be an integer or a list of integers")
-        if "sleep" in fault and not number(fault["sleep"]):
-            raise ValueError(f"scenario fault {n}: sleep must be a number of seconds")
+        if "sleep" in fault and not bounded(fault["sleep"], MAX_SLEEP_SECONDS):
+            raise ValueError(
+                f"scenario fault {n}: sleep must be a finite number of seconds, "
+                f"0 to {MAX_SLEEP_SECONDS:g}"
+            )
         if "raw" in fault and not isinstance(fault["raw"], dict):
             raise ValueError(f"scenario fault {n}: raw must be an object")
         if fault.get("stage", "call") not in ("call", "read"):
@@ -2097,8 +2175,13 @@ def validate_scenario(scenario: dict[str, Any]) -> None:
             spec = fault["error"]
             if not isinstance(spec, dict) or spec.get("code") not in EXIT_BY_CODE:
                 raise ValueError(f"scenario fault {n}: error needs a known code")
-    if "max_hang_seconds" in scenario and not number(scenario["max_hang_seconds"]):
-        raise ValueError("scenario max_hang_seconds must be a number")
+    if "max_hang_seconds" in scenario and not bounded(
+        scenario["max_hang_seconds"], MAX_HANG_SECONDS
+    ):
+        raise ValueError(
+            "scenario max_hang_seconds must be a finite number of seconds, "
+            f"0 to {MAX_HANG_SECONDS:g}"
+        )
 
 
 # --- driver ------------------------------------------------------------------------------------
@@ -2122,10 +2205,10 @@ def emit_fail(err: Fail, json_mode: bool, quiet: bool, verbose: bool) -> int:
     return err.exit_code
 
 
-def apply_pre(run: fakecommon.FakeRun, fault: dict[str, Any]) -> None:
-    """sleep, hang (before any write) and raw answers."""
+def apply_pre(fault: dict[str, Any]) -> None:
+    """The fault's sleep (validate_scenario bounds it)."""
     if "sleep" in fault:
-        time.sleep(min(float(fault["sleep"]), 60.0))
+        time.sleep(float(fault["sleep"]))
 
 
 def run_check(
@@ -2137,7 +2220,7 @@ def run_check(
     fault: dict[str, Any] | None,
 ) -> int:
     if fault is not None:
-        apply_pre(run, fault)
+        apply_pre(fault)
         if fault.get("hang"):
             run.hang()
         if "raw" in fault:
@@ -2188,54 +2271,50 @@ def run_review(
         apply_fault(run, fault, backend, json_mode, landing=None)
     review.read()
     review.reanchor()
-    with posted_state(run.state_dir, scenario) as state:
-        review.render()
-        entry = state["keys"].get(review.key)
-        review.precheck(entry)
-        hint = entry is not None
-        call_fault = fault if fault is not None and fault.get("stage", "call") == "call" else None
-        if review.dry_run:
-            if call_fault is not None:
-                apply_fault(run, call_fault, backend, json_mode, landing=None)
-            expect = args.get("--expect-plan")
-            if expect is not None and expect != review.plan_hash:
-                raise refused(
-                    "plan_changed",
-                    "the plan changed since it was previewed",
-                    {"plan_sha256": review.plan_hash},
-                )
-            doc = review.result(None, hint, True)
-            fakecommon.write_text(sys.stdout, dumps(doc) + "\n") if json_mode else None
-            return 0
-        expect = args.get("--expect-plan")
-        if expect is not None and expect != review.plan_hash:
-            raise refused(
-                "plan_changed",
-                "the plan changed since it was previewed",
-                {"plan_sha256": review.plan_hash},
-            )
-        if "--yes" not in args.flags:
-            if ctx.interactive:
-                raise RuntimeError("the interactive confirmation dialog is not modeled")
-            raise Fail(
-                "confirmation_required",
-                "confirmation required: run on a terminal to answer, or pass --yes",
-            )
-        install_write_signals(json_mode)
-        review.persist = lambda st: save_state(run.state_dir, st)
-        if call_fault is not None:
-            box: dict[str, Any] = {}
+    # Nothing is locked while the run decides, sleeps or hangs; a write loads, changes and saves
+    # the store in one locked step (posted_state).
+    review.render()
+    entry = snapshot(run.state_dir, scenario)["keys"].get(review.slot)
+    review.precheck(entry)
+    hint = entry is not None
+    call_fault = fault if fault is not None and fault.get("stage", "call") == "call" else None
+    if review.dry_run and call_fault is not None:
+        apply_fault(run, call_fault, backend, json_mode, landing=None)
+    expect = args.get("--expect-plan")
+    if expect is not None and expect != review.plan_hash:
+        raise refused(
+            "plan_changed",
+            "the plan changed since it was previewed",
+            {"plan_sha256": review.plan_hash},
+        )
+    if review.dry_run:
+        doc = review.result(None, hint, True)
+        fakecommon.write_text(sys.stdout, dumps(doc) + "\n") if json_mode else None
+        return 0
+    if "--yes" not in args.flags:
+        if ctx.interactive:
+            raise RuntimeError("the interactive confirmation dialog is not modeled")
+        raise Fail(
+            "confirmation_required",
+            "confirmation required: run on a terminal to answer, or pass --yes",
+        )
+    install_write_signals(json_mode)
+    if call_fault is not None:
+        box: dict[str, Any] = {}
 
-            def land() -> None:
+        def land() -> None:
+            # the write reaches the host (and is saved) before the fault hangs or answers
+            with posted_state(run.state_dir, scenario) as state:
                 try:
                     box["wrote"] = review.write(state, tolerate=True)
                 except Fail:
                     pass
 
-            def outcome() -> dict[str, Any]:
-                return review.result(box["wrote"], None, False) if "wrote" in box else {}
+        def outcome() -> dict[str, Any]:
+            return review.result(box["wrote"], None, False) if "wrote" in box else {}
 
-            apply_fault(run, call_fault, backend, json_mode, landing=land, outcome=outcome)
+        apply_fault(run, call_fault, backend, json_mode, landing=land, outcome=outcome)
+    with posted_state(run.state_dir, scenario) as state:
         wrote = review.write(state)
     doc = review.result(wrote, None, False)
     if json_mode:
@@ -2269,7 +2348,7 @@ def apply_fault(
     outcome: Callable[[], dict[str, Any]] | None = None,
 ) -> None:
     """Do what the fault says: sleep, land, then hang, answer raw or raise its error."""
-    apply_pre(run, fault)
+    apply_pre(fault)
     lands = fault.get("lands")
     if "error" in fault and lands is None:
         lands = lands_by_default(fault["error"], backend)
@@ -2283,6 +2362,21 @@ def apply_fault(
         os._exit(code)
     if "error" in fault:
         raise fail_from(fault["error"], backend, outcome)
+
+
+def record_stdin(run: fakecommon.FakeRun, text: str) -> None:
+    """Add the stdin text to this call's line of the record. FakeRun.record writes one line per
+    call and has no second write, so the line is rewritten in place under the record's own lock
+    (the other fakes record once, after EOF)."""
+    with run._locked():  # noqa: SLF001 - the shared record lock; fakecommon is not edited here
+        lines = run.previous_calls()
+        fd = os.open(run.calls_path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            for line in lines:
+                if line["seq"] == run.seq:
+                    line["stdin"] = text
+                f.write(json.dumps(line, ensure_ascii=True) + "\n")
+        os.replace(run.calls_path + ".tmp", run.calls_path)
 
 
 def main(argv: list[str]) -> int:
@@ -2318,7 +2412,7 @@ def main(argv: list[str]) -> int:
             record(command="--version", mode="version")
             fault = run.matching_fault(command="--version", mode="version")
             if fault is not None:
-                apply_pre(run, fault)
+                apply_pre(fault)
                 if "raw" in fault:
                     return fakecommon.run_raw(fault["raw"])
                 if fault.get("hang"):
@@ -2331,14 +2425,10 @@ def main(argv: list[str]) -> int:
             return 0
         if args.help:
             record(command=args.command, mode="help")
-            fakecommon.write_text(sys.stderr, "fake pr-comment: not modeled: --help\n")
-            return NOT_MODELED
+            fakecommon.write_text(sys.stdout, help_text(args.command))
+            return 0
         assert args.command is not None
         ctx = validate_args(args, scenario.get("me_name", "reviewer"))
-        stdin_bytes: bytes | None = None
-        if reads_stdin(args):
-            stdin_bytes = sys.stdin.buffer.read(MAX_DRAFT_BYTES + 1)
-        stdin_text = None if stdin_bytes is None else stdin_bytes.decode("utf-8", "surrogateescape")
         pr_text = host_text = None
         if args.command in COMMANDS_WITH_PR or args.command == "draft new":
             try:
@@ -2350,7 +2440,15 @@ def main(argv: list[str]) -> int:
             "review": "dry_run" if "--dry-run" in args.flags else "write",
             "draft check": "check",
         }.get(args.command, "write")
-        record(stdin=stdin_text, command=args.command, pr=pr_text, host=host_text, mode=mode)
+        # The call is recorded before stdin is read, so a caller that holds the pipe open never
+        # leaves it unrecorded; the text is added to the record at EOF (record_stdin). The read
+        # happens only for ``-`` and is bounded.
+        record(command=args.command, pr=pr_text, host=host_text, mode=mode)
+        stdin_bytes: bytes | None = None
+        if reads_stdin(args):
+            data: bytes = sys.stdin.buffer.read(MAX_DRAFT_BYTES + 1)
+            stdin_bytes = data
+            record_stdin(run, data.decode("utf-8", "surrogateescape"))
         if args.command not in ("review", "draft check"):
             fakecommon.write_text(
                 sys.stderr, f"fake pr-comment: not modeled: command {args.command}\n"

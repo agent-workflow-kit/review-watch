@@ -12,19 +12,25 @@ The fake models the two commands review-watch runs, ``review`` (dry run and post
 - ``prs``: what forgectl would report for each PR (``pr_state(...)``), plus the host's behavior
   (``state_step_fails``, ``drafts``, ``pending_review``, ``author_is_me``, ``moves``,
   ``invalid_positions``, ``body_thread_fails``, ``ids``).
-- ``landed``: dedupe keys already on the host, ``{key: entry}`` (``landed_entry(...)``); a post
-  that lands adds its key, so a rerun answers ``already_posted`` (state kept in ``posted.json`` of
-  the state dir, not in the scenario, so ``FakeTool.set_scenario`` between calls keeps it).
+- ``landed``: dedupe keys already on the host, ``{key: entry}`` (``landed_entry(...)``; an entry
+  holds the key for the scenario's PRs, or for the one named by its ``pr``); a post that lands
+  adds its key for its target PR (a key is per PR), so a rerun answers ``already_posted`` (state
+  kept in ``posted.json`` of the state dir, mode 0600, not in the scenario, so
+  ``FakeTool.set_scenario`` between calls keeps it). Two simultaneous runs can both post: the
+  state is locked only while a write loads, changes and saves it, never across a hang or sleep.
 - ``faults``: ordered; the first whose ``when`` (``command``, ``host``, ``pr``, ``mode``, ``nth``)
   matches wins. ``mode`` is ``dry_run`` or ``write`` for ``review``. ``nth`` is the call's number
   among recorded calls that match the rest. A fault does one of ``error`` (an envelope the fake
   builds with the real ``landed`` and ``retry`` rules), ``raw`` (an off-contract answer, never
   validated), ``hang`` (block; a signal during a hung write ends it as the real tool does), and may
-  first ``sleep``. ``lands`` says whether the write reached the host before the fault (default:
-  true for ``quick_action_ran``, ``approved_stale_head`` and a GitLab ``outcome_partial``, else
-  false); ``stage`` is ``call`` (the forgectl call: the pre-check of a dry run, the write of a post;
-  the default) or ``read`` (before the PR is read).
-- ``max_hang_seconds``, ``record_env``: as for the other fakes.
+  first ``sleep`` (0 to 60 seconds). ``lands`` says whether the write reached the host before the
+  fault (default: true for ``quick_action_ran``, ``approved_stale_head``, a GitLab
+  ``outcome_partial``, an own ``audit_failed`` and a forgectl ``audit_failed`` whose
+  ``details.outcome`` landed, else false); ``stage`` is ``call`` (the forgectl call: the pre-check
+  of a dry run, the write of a post; the default) or ``read`` (before the PR is read). A fault
+  has no other key, ``mode`` is ``dry_run``, ``write`` or ``check`` and ``command`` a pr-comment
+  command or ``--version``.
+- ``max_hang_seconds`` (0 to 120), ``record_env``: as for the other fakes.
 
 A scenario the fake cannot honor is a harness error: ``fake pr-comment: harness error: ...`` on
 stderr and exit 99, never a pr-comment exit code.
@@ -351,16 +357,18 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "tool_missing": lambda: _github(
         fault(
             command="review",
+            mode="write",
             stage="read",
             error=error("tool_missing", details={"install": "pipx install forgectl"}),
         )
     ),
     "audit_unavailable": lambda: _github(
-        fault(command="review", stage="read", error=error("audit_unavailable"))
+        fault(command="review", mode="write", stage="read", error=error("audit_unavailable"))
     ),
     "state_unsafe": lambda: _github(
         fault(
             command="review",
+            mode="write",
             stage="read",
             error=error("state_unsafe", details={"path": "/state/pr-comment", "errno": "EACCES"}),
         )
@@ -368,13 +376,16 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "lower_contract_mismatch": lambda: _github(
         fault(
             command="review",
+            mode="write",
             stage="read",
             error=error(
                 "lower_contract_mismatch", details={"command": "show", "lower_version": None}
             ),
         )
     ),
-    "internal": lambda: _github(fault(command="review", error=error("internal", "unexpected"))),
+    "internal": lambda: _github(
+        fault(command="review", mode="write", error=error("internal", "unexpected"))
+    ),
     # row: everything else: the round stays posting
     "outcome_unknown_lands": lambda: _github(
         _write_error("outcome_unknown", lands=True)  # posted, the answer was lost

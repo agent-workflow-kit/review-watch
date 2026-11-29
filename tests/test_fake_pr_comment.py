@@ -7,7 +7,10 @@ validated against the pinned schemas.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -58,34 +61,52 @@ def test_version(tool: FakeTool) -> None:
     assert (result.returncode, result.stdout) == (0, f"pr-comment {fp.VERSION}\n")
 
 
+USAGE = "usage"
+INVALID_PR = "invalid_pr"
+
+
 @pytest.mark.parametrize(
-    "args",
+    ("args", "code"),
     [
-        ("review",),
-        ("review", fp.GH_PR),  # no --draft-file
-        ("review", fp.GH_PR, "--draft-file"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--expected-base", "main"),  # no such flag
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--bogus"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "extra"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--dry-run=1"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--actor", "robot"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--actor", "human:a", "--actor", "auto:b"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--decision-id", "-x"),  # needs =
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--expect-plan", "abc"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--expected-head", "abc"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--rev", "x"),  # no abbreviations
-        ("review", "-x", "--draft-file", "d.json"),
-        ("--", "review", fp.GH_PR, "--draft-file", "d.json"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--override-escalation=nope"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--override-escalation=forgectl"),
-        ("review", fp.GH_PR, "--draft-file", "d.json", "--allow-mention", "bob"),
+        (("review",), USAGE),
+        (("review", fp.GH_PR), USAGE),  # no --draft-file
+        (("review", fp.GH_PR, "--draft-file"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--expected-base", "main"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--bogus"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "extra"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--dry-run=1"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--actor", "robot"), USAGE),
+        (
+            (
+                "review",
+                fp.GH_PR,
+                "--draft-file",
+                "d.json",
+                "--actor",
+                "human:a",
+                "--actor",
+                "auto:b",
+            ),
+            USAGE,
+        ),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--decision-id", "-x"), USAGE),  # needs =
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--expect-plan", "abc"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--expected-head", "abc"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--rev", "x"), USAGE),  # no abbreviations
+        (("review", "-x", "--draft-file", "d.json"), INVALID_PR),
+        (("--", "review", fp.GH_PR, "--draft-file", "d.json"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--override-escalation=nope"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--override-escalation=forgectl"), USAGE),
+        (("review", fp.GH_PR, "--draft-file", "d.json", "--allow-mention", "bob"), USAGE),
     ],
 )
-def test_usage_errors_exit_2_with_the_envelope(tool: FakeTool, args: Sequence[str]) -> None:
+def test_usage_errors_exit_2_with_the_envelope(
+    tool: FakeTool, args: Sequence[str], code: str
+) -> None:
     result = sp("--json", *args)
     assert result.returncode == 2, result.stderr
     got = doc(result)
-    assert got["error"]["code"] in ("usage", "invalid_pr")
+    assert got["error"]["code"] == code
     assert_valid(got, "pr-comment", "cli/error")
 
 
@@ -198,35 +219,108 @@ def test_a_scalar_flag_given_twice_with_the_same_value_is_accepted(
 
 
 @pytest.mark.parametrize(
-    "argv",
+    ("argv", "code"),
     [
-        ["review", fp.GH_PR, "--draft-file", "d", "--json=1"],
-        ["review", "-", "--draft-file", "d"],
-        ["review", "--draft-file", "d", "--json"],  # no PR
-        ["review", fp.GH_PR, "--draft-file", "d", "--decision-id", "x/", "--decision-id", "a b"],
-        ["draft", "check"],
-        ["draft", "new"],
-        ["draft", "bogus"],
-        ["export", "--since", "7"],
-        ["comment", fp.GH_PR, "--body-file", "b", "--expected-base", "main"],
-        ["resolve", fp.GH_PR, "--thread", "gh:ic:X"],
-        ["reply", fp.GH_PR, "--body-file", "-", "--to", "nonsense"],
-        ["review", fp.GH_PR, "--draft-file", "d", "--hook", "post-merge=true"],
-        ["review", fp.GH_PR, "--draft-file", "d", "--reanchor-to", "ab"],
-        ["review", fp.GH_PR, "--draft-file", "d", "--dedupe-key", "bad key"],
-        ["review", fp.GH_PR, "--draft-file", "d", "--expect-plan", "A" * 64],
-        [*(["review"] * 1), fp.GH_PR, "--draft-file", "d", *(["--yes"] * 1100)],
+        (["review", fp.GH_PR, "--draft-file", "d", "--json=1"], USAGE),
+        (["review", "-", "--draft-file", "d"], INVALID_PR),
+        (["review", "--draft-file", "d", "--json"], USAGE),  # no PR
+        (
+            [
+                "review",
+                fp.GH_PR,
+                "--draft-file",
+                "d",
+                "--decision-id",
+                "x/",
+                "--decision-id",
+                "a b",
+            ],
+            USAGE,
+        ),
+        (["draft", "check"], USAGE),
+        (["draft", "new"], USAGE),
+        (["draft", "bogus"], USAGE),
+        (["export", "--since", "7"], USAGE),
+        (["comment", fp.GH_PR, "--body-file", "b", "--expected-base", "main"], USAGE),
+        (["resolve", fp.GH_PR, "--thread", "gh:ic:X"], USAGE),
+        (["reply", fp.GH_PR, "--body-file", "-", "--to", "nonsense"], USAGE),
+        (["review", fp.GH_PR, "--draft-file", "d", "--hook", "post-merge=true"], USAGE),
+        (["review", fp.GH_PR, "--draft-file", "d", "--reanchor-to", "ab"], USAGE),
+        (["review", fp.GH_PR, "--draft-file", "d", "--dedupe-key", "bad key"], USAGE),
+        (["review", fp.GH_PR, "--draft-file", "d", "--expect-plan", "A" * 64], USAGE),
+        ([*(["review"] * 1), fp.GH_PR, "--draft-file", "d", *(["--yes"] * 1100)], USAGE),
     ],
 )
-def test_more_refused_command_lines(tool: FakeTool, argv: list[str]) -> None:
+def test_more_refused_command_lines(tool: FakeTool, argv: list[str], code: str) -> None:
     got = sp(*argv, "--json")
     assert got.returncode == 2, (got.stdout, got.stderr)
-    assert doc(got)["error"]["code"] in ("usage", "invalid_pr")
+    assert doc(got)["error"]["code"] == code
     assert tool.calls[-1].extra.get("command") is None  # nothing was run
 
 
-def test_help_is_not_modeled(tool: FakeTool) -> None:
-    assert sp("--help").returncode == 99
+# `--` (argparse, allow_abbrev=False): the real parser was read at v0.39.1 and a replica of its
+# structure (subparsers, a required option, a positional) was run on Python 3.12 and 3.13, which
+# agree on every case below. A `--` that does not touch a positional is an unrecognized argument.
+@pytest.mark.parametrize(
+    ("argv", "code", "message"),
+    [
+        (("review", fp.GH_PR, "--draft-file", "d", "--"), USAGE, "unrecognized arguments"),
+        (("review", fp.GH_PR, "--draft-file", "d", "--", "extra"), USAGE, "unrecognized"),
+        (("comment", fp.GH_PR, "--body-file", "b", "--"), USAGE, "unrecognized arguments"),
+        (("export", "--"), USAGE, "unrecognized arguments"),
+        (("validate", "--"), USAGE, "unrecognized arguments"),
+        (("review", "--draft-file", "d", "--", "-x"), INVALID_PR, "invalid PR"),
+        (("review", "--", "-x", "--draft-file", "d"), USAGE, ""),
+        (("--", "review", fp.GH_PR, "--draft-file", "d"), USAGE, "not allowed before the command"),
+        (("draft", "--", "check", "x"), USAGE, "not allowed before the command"),
+        # the pre-check scans the global value flags only, as the real _VALUE_FLAGS does
+        (
+            ("--dedupe-key", "--", "review", fp.GH_PR, "--draft-file", "d"),
+            USAGE,
+            "not allowed before the command",
+        ),
+        (("--dedupe-key", "review", "-", "--draft-file", "d"), INVALID_PR, "invalid PR"),
+    ],
+)
+def test_dash_dash_handling(tool: FakeTool, argv: Sequence[str], code: str, message: str) -> None:
+    got = sp("--json", *argv)
+    assert got.returncode == 2, (got.stdout, got.stderr)
+    err = doc(got)["error"]
+    assert err["code"] == code
+    assert message in err["message"]
+    assert_valid(doc(got), "pr-comment", "cli/error")
+
+
+def test_a_dash_dash_that_touches_a_positional_is_accepted(tool: FakeTool, tmp_path: Path) -> None:
+    path = draft_path(tmp_path)
+    before = sp("review", "--draft-file", str(path), "--dry-run", "--actor", fp.ACTOR, "--json",
+                "--", fp.GH_PR)  # fmt: skip
+    assert before.returncode == 0, before.stdout + before.stderr
+    check = sp("draft", "check", "--json", str(path), "--")
+    assert check.returncode == 0, check.stdout + check.stderr
+
+
+def test_a_negative_number_like_token_is_the_positional(tool: FakeTool, tmp_path: Path) -> None:
+    """argparse takes ``-1`` as the path of ``draft check`` (the parser has no such option)."""
+    got = sp("draft", "check", "-1", "--json")
+    assert got.returncode == 2
+    assert doc(got)["errors"] == [
+        {"pointer": "", "message": "draft file cannot be opened", "kind": None}
+    ]
+    assert tool.calls[-1].extra["command"] == "draft check"
+
+
+@pytest.mark.parametrize("extra", [["--json"], []])
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_help_prints_usage_on_stdout_and_exits_0(
+    tool: FakeTool, flag: str, extra: list[str]
+) -> None:
+    got = sp(flag, *extra)
+    assert (got.returncode, got.stderr) == (0, "")
+    assert got.stdout.startswith("usage: pr-comment")
+    sub = sp("review", flag, *extra)
+    assert (sub.returncode, sub.stderr) == (0, "")
+    assert sub.stdout.startswith("usage: pr-comment")
 
 
 def test_a_draft_that_cannot_be_read_is_invalid_draft(tool: FakeTool, tmp_path: Path) -> None:
@@ -291,3 +385,124 @@ def test_the_human_output_of_an_error_is_one_line_and_verbose_adds_the_code(
     assert "code=invalid_draft" in got.stderr
     quiet = sp("review", fp.GH_PR, "--draft-file", str(tmp_path / "x"), "--quiet", "--verbose")
     assert "code=" not in quiet.stderr and quiet.stderr.count("\n") == 1
+
+
+# --- the limits of the grammars (grammars.py and cli.py at v0.39.1) ---------------------------
+
+
+def dry(path: Path, *extra: str, actor: str = fp.ACTOR) -> subprocess.CompletedProcess[str]:
+    return sp("review", fp.GH_PR, "--draft-file", str(path), "--dry-run", "--actor", actor,
+              "--json", *extra)  # fmt: skip
+
+
+def test_the_argv_token_cap_is_1024(tool: FakeTool, tmp_path: Path) -> None:
+    path = draft_path(tmp_path)
+    base = [
+        "review",
+        fp.GH_PR,
+        "--draft-file",
+        str(path),
+        "--dry-run",
+        "--actor",
+        fp.ACTOR,
+        "--json",
+    ]
+    padding = ["--yes"] * (1024 - len(base))
+    assert sp(*base, *padding).returncode == 0
+    over = sp(*base, *padding, "--yes")
+    assert over.returncode == 2
+    assert doc(over)["error"]["code"] == "usage"
+    assert "too many arguments" in doc(over)["error"]["message"]
+
+
+def test_at_most_32_decision_ids(tool: FakeTool, tmp_path: Path) -> None:
+    path = draft_path(tmp_path)
+    ids = [f"--decision-id=d{i}" for i in range(33)]
+    assert dry(path, *ids[:32]).returncode == 0
+    over = dry(path, *ids)
+    assert over.returncode == 2
+    err = doc(over)["error"]
+    assert (err["code"], err["message"]) == ("usage", "at most 32 --decision-id values")
+
+
+@pytest.mark.parametrize(
+    ("flag", "ok", "too_long"),
+    [
+        ("--dedupe-key", "k" * 128, "k" * 129),
+        ("--decision-id", "d" * 128, "d" * 129),
+        ("--actor", "auto:" + "a" * 64, "auto:" + "a" * 65),
+    ],
+)
+def test_a_value_of_the_longest_length_is_accepted_and_one_more_is_refused(
+    tool: FakeTool, tmp_path: Path, flag: str, ok: str, too_long: str
+) -> None:
+    path = draft_path(tmp_path)
+    if flag == "--actor":
+        assert dry(path, actor=ok).returncode == 0
+        refused = dry(path, actor=too_long)
+    else:
+        assert dry(path, f"{flag}={ok}").returncode == 0
+        refused = dry(path, f"{flag}={too_long}")
+    assert refused.returncode == 2
+    assert doc(refused)["error"]["code"] == "usage"
+
+
+# --- state files and the record ---------------------------------------------------------------
+
+
+def test_the_state_files_are_private_to_the_user(tool: FakeTool, tmp_path: Path) -> None:
+    path = draft_path(tmp_path)
+    old = os.umask(0o022)  # the fake inherits the umask of its caller
+    try:
+        plan = doc(run(*fp.review_args(path)))["plan_sha256"]
+        assert run(*fp.review_args(path, plan=plan)).returncode == 0
+    finally:
+        os.umask(old)
+    files = sorted(p.name for p in tool.state_dir.iterdir())
+    assert "posted.json" in files and "posted.json.tmp" not in files
+    for name in ("posted.json", "posted.lock", "calls.jsonl"):
+        assert stat.S_IMODE((tool.state_dir / name).stat().st_mode) == 0o600, name
+
+
+def wait_for(predicate: Any, what: str) -> None:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def test_a_caller_holding_stdin_open_does_not_keep_the_call_unrecorded(
+    tool: FakeTool,
+) -> None:
+    """The call is recorded (with its argv) before stdin is read; the text is added at EOF."""
+    text = json.dumps(fp.draft())
+    child = subprocess.Popen(
+        [
+            "pr-comment",
+            "review",
+            fp.GH_PR,
+            "--draft-file",
+            "-",
+            "--dry-run",
+            "--actor",
+            fp.ACTOR,
+            "--json",
+        ],  # fmt: skip
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_for(lambda: len(tool.calls) == 1, "the call to be recorded")
+        assert tool.calls[0].stdin is None and tool.calls[0].extra["mode"] == "dry_run"
+        out, _ = child.communicate(text, timeout=20)
+    finally:
+        if child.poll() is None:
+            child.kill()  # a child this test started, by its own handle
+            child.wait()
+    assert child.returncode == 0, out
+    (call,) = tool.calls
+    assert call.stdin == text and call.extra["command"] == "review"
