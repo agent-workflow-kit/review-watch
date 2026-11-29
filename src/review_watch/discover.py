@@ -12,9 +12,11 @@ what a host legitimately reports (an error code, ``complete: false``) is returne
 :class:`HostFailure` or a flag. The scope is the configuration's alone: forgectl is asked about
 one configured host at a time and anything it says about another host is ignored or refused.
 
-Seams (not built here): snapshot selection, the budget and the deadline's effect on snapshots
-(todo(#13)); the skip rules (todo(#14)); item matching and transitions (todo(#15)); the poll
-command and its report (todo(#16)).
+Snapshot selection, the budget and the deadline live in :mod:`review_watch.snapshots`; this
+module owns the typed ``forgectl snapshot`` read (:func:`fetch_snapshot`).
+
+Seams (not built here): the skip rules (todo(#14)); item matching and transitions (todo(#15));
+the poll command and its report (todo(#16)).
 """
 
 from __future__ import annotations
@@ -87,7 +89,8 @@ _BACKENDS: Final = frozenset({"github", "gitlab"})
 _LOWER: Final = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def _ascii_lower(text: str) -> str:
+def ascii_lower(text: str) -> str:
+    """ASCII case folding only (no Unicode folding), the one fold used to compare references."""
     return text.translate(_LOWER)
 
 
@@ -264,8 +267,7 @@ class HostListing:
 
 class CycleHealth:
     """One cycle's host health and clock: two timeouts or a ``rate_limited`` skip a host for the
-    rest of the cycle; ``deadline`` is an absolute value of ``clock`` (todo(#13): the poll cycle
-    uses it to stop new snapshots)."""
+    rest of the cycle; ``deadline`` is an absolute value of ``clock`` (the snapshots stop at it)."""
 
     def __init__(
         self,
@@ -525,7 +527,7 @@ def _resolve_identity(
     matches = _bool_or_none(_need(entry, "me_matches_login", "hosts[]"), "hosts[].me_matches_login")
     if login is None or account_id is None:
         return _failure(host, "auth_required", "forgectl has no account for this host", health)
-    if matches is False or me is None or _ascii_lower(me) != _ascii_lower(login):
+    if matches is False or me is None or ascii_lower(me) != ascii_lower(login):
         return _failure(
             host,
             "config_invalid",
@@ -696,7 +698,7 @@ def _list_requests(
     items = _list(_need(doc, "items", "prs"), "items")
     if len(items) > LISTING_LIMIT:
         raise _mismatch("items", "count", f"{len(items)} items for --limit {LISTING_LIMIT}")
-    wanted = None if repo is None else _ascii_lower(repo)
+    wanted = None if repo is None else ascii_lower(repo)
     seen_ids: set[str] = set()
     seen_prs: set[str] = set()
     seen_repos: set[str] = set()
@@ -704,7 +706,7 @@ def _list_requests(
     out_of_scope = repo_filtered = 0
     for raw in items:
         cand = _candidate(raw, host)
-        folded_pr = _ascii_lower(cand.pr)
+        folded_pr = ascii_lower(cand.pr)
         if cand.pr_id in seen_ids or folded_pr in seen_prs:
             raise _mismatch("items[]", "duplicate", cand.pr)
         seen_ids.add(cand.pr_id)
@@ -712,7 +714,7 @@ def _list_requests(
         seen_repos.add(cand.repo)
         if not scope.contains(cand.repo):
             out_of_scope += 1
-        elif wanted is not None and _ascii_lower(cand.repo) != wanted:
+        elif wanted is not None and ascii_lower(cand.repo) != wanted:
             repo_filtered += 1
         else:
             kept.append(cand)
@@ -727,6 +729,187 @@ def _list_requests(
         repo_filter=repo,
         seen_repos=frozenset(seen_repos),
     )
+
+
+# --- snapshots --------------------------------------------------------------------------------
+
+_SNAPSHOT_STATES: Final = frozenset({"open", "closed", "merged"})
+_INCOMPLETE_PARTS: Final = frozenset({"review_requests", "reviews", "threads", "ci"})
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """One ``forgectl snapshot`` of a candidate, bound to it: same ``pr_id`` and number, on the
+    candidate's host. ``pr`` and ``repo`` are the snapshot's own and may differ from the
+    candidate's (a rename: the caller logs it); they are checked for the grammar and for
+    ``pr == repo#number``.
+
+    ``doc`` is the whole document (untrusted; the fields poll consumes are type-checked, no
+    duplicate keys) for the skip rules (todo(#14)) and item matching (todo(#15)). Read it as the
+    PR's current state only when :attr:`Taken.current`: ``head_sha`` is the head the snapshot
+    saw, which may differ from the listing's, and a lagging replica may show an older state.
+    """
+
+    pr: str
+    pr_id: str
+    repo: str
+    number: int
+    state: str  # open, closed or merged
+    draft: bool
+    updated_at: str
+    head_sha: str
+    complete: bool
+    incomplete: tuple[str, ...]  # parts forgectl could not read completely
+    doc: Mapping[str, Any]
+
+
+_REQUEST_STATES: Final = frozenset({"outstanding", "reviewed"})
+_REVIEWER_KINDS: Final = frozenset({"user", "team"})
+_CI_STATES: Final = frozenset({"passing", "failing", "pending", "none"})
+
+
+def _opt_text(value: object, what: str) -> None:
+    if value is not None and not isinstance(value, str):
+        raise _mismatch(what, "string", value)
+
+
+def _count_or_none(value: object, what: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise _mismatch(what, "count", value)
+
+
+def _check_consumed(doc: Mapping[str, Any]) -> None:
+    """Light type checks of the fields ``poll`` reads (the pinned schema, not a dependency): a
+    wrong type is this pull request's contract mismatch, never a crash or a silent coercion
+    later. Values are not interpreted here."""
+    author = _obj(_need(doc, "author", "snapshot"), "author")
+    _opt_text(_need(author, "login", "author"), "author.login")
+    _account_id(_need(author, "id", "author"), "author.id")
+    _bool_or_none(_need(author, "is_bot", "author"), "author.is_bot")
+    labels = _list(_need(doc, "labels", "snapshot"), "labels")
+    if not all(isinstance(x, str) for x in labels):
+        raise _mismatch("labels", "strings", labels[:4])
+    _opt_text(_need(doc, "author_association", "snapshot"), "author_association")
+    head = _obj(_need(doc, "head", "snapshot"), "head")
+    _bool_or_none(_need(head, "is_fork", "head"), "head.is_fork")
+    blockers = _list(_need(doc, "blocked_by", "snapshot"), "blocked_by")
+    for blocker in blockers:
+        if not isinstance(_need(_obj(blocker, "blocked_by[]"), "code", "blocked_by[]"), str):
+            raise _mismatch("blocked_by[].code", "string", blocker)
+    for key in ("additions", "deletions", "changed_files"):
+        _count_or_none(_need(doc, key, "snapshot"), key)
+    for review in _list(_need(doc, "reviews", "snapshot"), "reviews"):
+        _obj(review, "reviews[]")
+    ci = _obj(_need(doc, "ci", "snapshot"), "ci")
+    ci_state = _need(ci, "state", "ci")
+    if not isinstance(ci_state, str) or ci_state not in _CI_STATES:
+        raise _mismatch("ci.state", "state", ci_state)
+    _bool(_need(ci, "for_current_head", "ci"), "ci.for_current_head")
+    _bool(_need(ci, "complete", "ci"), "ci.complete")
+    _list(_need(ci, "checks", "ci"), "ci.checks")
+    for entry in _list(_need(doc, "review_requests", "snapshot"), "review_requests"):
+        req = _obj(entry, "review_requests[]")
+        who = _obj(_need(req, "reviewer", "review_requests[]"), "review_requests[].reviewer")
+        if not isinstance(_need(who, "login", "reviewer"), str):
+            raise _mismatch("review_requests[].reviewer.login", "string", who["login"])
+        _account_id(_need(who, "id", "reviewer"), "review_requests[].reviewer.id")
+        kind = _need(who, "kind", "reviewer")
+        if not isinstance(kind, str) or kind not in _REVIEWER_KINDS:
+            raise _mismatch("review_requests[].reviewer.kind", "kind", kind)
+        state = _need(req, "state", "review_requests[]")
+        if not isinstance(state, str) or state not in _REQUEST_STATES:
+            raise _mismatch("review_requests[].state", "state", state)
+        _bool_or_none(_need(req, "code_owner", "review_requests[]"), "review_requests[].code_owner")
+        _opt_text(_need(req, "instance", "review_requests[]"), "review_requests[].instance")
+        _opt_text(_need(req, "requested_at", "review_requests[]"), "review_requests[].requested_at")
+
+
+def fetch_snapshot(
+    cmd: Sequence[str],
+    candidate: Candidate,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> Snapshot | HostFailure:
+    """``forgectl snapshot <pr> --json`` for one listed candidate.
+
+    A failure (an error, a timeout, a reply that breaks the contract or is about another pull
+    request) is a :class:`HostFailure` for this one read; the caller decides whether it also ends
+    the host's snapshots. ``tool_missing`` raises.
+    """
+    host = candidate.repo.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        return _fetch_snapshot(cmd, candidate, host, health, cancel)
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+def _fetch_snapshot(
+    cmd: Sequence[str],
+    cand: Candidate,
+    host: str,
+    health: CycleHealth,
+    cancel: threading.Event | None,
+) -> Snapshot | HostFailure:
+    if len(cand.pr) > MAX_REPO_ID_CHARS + 16 or _PR_RE.fullmatch(cand.pr) is None:
+        # Never passed to forgectl (a leading dash would be an option): this PR's failure only.
+        return _failure(host, "invalid_pr", "not a valid pull request reference", health)
+    reply = _call(cmd, ["--json", "snapshot", cand.pr], host, health, cancel)
+    if reply.failure is not None:
+        return reply.failure
+    assert reply.doc is not None
+    if reply.partial:
+        return _failure(host, "partial_results", "forgectl reported partial results", health)
+    doc = reply.doc
+    pr_id = validate_id("pr_id", _need(doc, "pr_id", "snapshot"), lower_tool=TOOL, field="pr_id")
+    if pr_id != cand.pr_id:
+        raise _mismatch("pr_id", "binding", pr_id)  # a snapshot of another pull request
+    number = _need(doc, "number", "snapshot")
+    if isinstance(number, bool) or not isinstance(number, int) or number != cand.number:
+        raise _mismatch("number", "binding", number)
+    # The binding is the pr_id and the number on the candidate's host; the repo path may have been
+    # renamed since the listing, so ``repo`` and ``pr`` are checked for their own consistency.
+    repo = _need(doc, "repo", "snapshot")
+    if (
+        not isinstance(repo, str)
+        or len(repo) > MAX_REPO_ID_CHARS
+        or _REPO_ID_RE.fullmatch(repo) is None
+    ):
+        raise _mismatch("repo", "repo", repo)
+    if ascii_lower(repo.split("/", 1)[0]) != ascii_lower(host):
+        raise _mismatch("repo", "binding", repo)
+    pr = _need(doc, "pr", "snapshot")
+    if not isinstance(pr, str) or _PR_RE.fullmatch(pr) is None or pr != f"{repo}#{number}":
+        raise _mismatch("pr", "pr", pr)
+    state = _need(doc, "state", "snapshot")
+    if not isinstance(state, str) or state not in _SNAPSHOT_STATES:
+        raise _mismatch("state", "state", state)
+    draft = _bool(_need(doc, "draft", "snapshot"), "draft")
+    updated_at = _need(doc, "updated_at", "snapshot")
+    if not _timestamp(updated_at):
+        raise _mismatch("updated_at", "timestamp", updated_at)
+    head = _obj(_need(doc, "head", "snapshot"), "head")
+    sha = _need(head, "sha", "head")
+    if not isinstance(sha, str) or _SHA_RE.fullmatch(sha) is None:
+        raise _mismatch("head.sha", "sha", sha)
+    complete = _bool(_need(doc, "complete", "snapshot"), "complete")
+    raw_incomplete = _list(_need(doc, "incomplete", "snapshot"), "incomplete")
+    incomplete = tuple(str(x) for x in raw_incomplete if isinstance(x, str))
+    if (
+        len(incomplete) != len(raw_incomplete)
+        or len(set(incomplete)) != len(incomplete)
+        or not set(incomplete) <= _INCOMPLETE_PARTS
+        or complete == bool(incomplete)
+    ):
+        raise _mismatch("incomplete", "parts", raw_incomplete[:4])
+    _check_consumed(doc)
+    return Snapshot(
+        pr=pr, pr_id=pr_id, repo=repo, number=cand.number, state=state, draft=draft,
+        updated_at=updated_at, head_sha=sha, complete=complete, incomplete=incomplete, doc=doc,
+    )  # fmt: skip
 
 
 # --- the cycle's discovery --------------------------------------------------------------------
