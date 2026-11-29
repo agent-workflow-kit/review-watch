@@ -20,6 +20,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `config` | 0 | Pydantic models, drop-ins, precedence, the stricter-only rule for per-repo safety values |
 | `store` | 0 | SQLite, migrations, leases with a heartbeat, compare-and-set |
 | `sanitize`, `log`, `audit` | 0 | the one sanitizer, `log.jsonl`, `audit.jsonl` |
+| `errors`, `command`, `render` | 0 | exit codes and the error envelope, the handler contract (`Context`, `CommandResult`), the one place that prints (sanitized, EPIPE-safe, NO_COLOR) |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
 | `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
 | `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
