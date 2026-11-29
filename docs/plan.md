@@ -42,7 +42,8 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `finalize` | 3 | reading review-run, the run-outcomes table, copying drafts, resolving held jobs, cancel |
 | `hooks` | 3 | hook execution, payloads, the outbox, `pre-round` |
 | `cron` | 3 | the cron block writer and parser |
-| `post` | 4 | edit revisions, accept, the post intent and its recovery, re-anchoring, pr-comment calls |
+| `edit` | 4 | `edit`: revisions with hashes, the editor round trip, identity-field refusals, the compare-and-set store step |
+| `post` | 4 | accept, the post intent and its recovery, re-anchoring, pr-comment calls |
 | `gate` | 5 | gatectl calls, the declared input, outcomes |
 | `tui` | 6 | the optional Textual browser |
 | `cli` | 0 to 6 | subcommands, exit codes, `--json`, the error envelope |

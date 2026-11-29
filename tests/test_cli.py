@@ -41,7 +41,9 @@ COMMANDS = [
 
 # Commands whose handler is still the stub (an implemented command is tested in its own file).
 STUBBED = [
-    name for name in COMMANDS if name not in ("cron", "poll", "list", "show", "status", "logs")
+    name
+    for name in COMMANDS
+    if name not in ("cron", "poll", "list", "show", "status", "logs", "edit")
 ]
 
 # One valid invocation per command (a flag from every row of the interface table).
