@@ -160,8 +160,14 @@ def _recheck_due(item: KnownItem, cand: Candidate, now: float, interval: float) 
         return None
     if item.state == "skipped":
         if item.skip_reason == "draft":
-            # Listed ready now: due whatever the age of the last snapshot.
-            return -math.inf if not cand.draft else None
+            # Listed ready now and the listing is newer than the last snapshot: due at once. A
+            # snapshot taken at or after the listing's update already saw the PR (a lagging
+            # replica contradicted the listing), so the normal interval applies.
+            if cand.draft:
+                return None
+            listed = _instant(cand.updated_at)
+            if listed is None or _last(item) < _epoch(cand.updated_at):
+                return _last(item)  # an unreadable listing time or a never-snapshotted item: due
         elif item.skip_reason not in {"already_reviewed", "hook_veto"}:
             return None  # author_external is never rechecked by age
     elif item.state not in {"open", "posted"}:
@@ -304,7 +310,10 @@ class Taken:
     @property
     def renamed(self) -> bool:
         """The snapshot names the pull request differently than the listing did (the repo was
-        renamed or moved on the host; the ``pr_id`` and number are the same)."""
+        renamed or moved on the host; the ``pr_id`` and number are the same).
+
+        Selection does not scope-check ``snapshot.repo``: the poll must re-apply scope to it
+        before logging ``item_renamed`` and treat an out-of-scope repo as filtered."""
         return self.snapshot.pr != self.pick.candidate.pr
 
     @property

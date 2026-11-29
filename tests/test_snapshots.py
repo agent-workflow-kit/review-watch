@@ -10,6 +10,7 @@ import math
 import random
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -268,13 +269,23 @@ def test_listed_head_is_compared_exactly() -> None:
     assert [p.klass for p in plan([c], known).selected] == ["changed"]
 
 
-def test_a_draft_skip_whose_listing_says_ready_is_due_whatever_the_snapshot_age() -> None:
-    c = cand(1, draft=False)  # the stored listing value agrees: only the item says draft
+def test_a_draft_skip_whose_listing_is_newer_than_the_snapshot_is_due_at_once() -> None:
+    newer = datetime.fromtimestamp(NOW - 30.0, tz=UTC).isoformat()
+    c = cand(1, draft=False, updated=newer)  # the stored listing value agrees
     known = {c.pr_id: stored(c, item("skipped", "draft", last_snapshot_at=fresh()))}
     assert [p.klass for p in plan([c], known).selected] == ["recheck"]
     still = cand(2, draft=True)
     known = {still.pr_id: stored(still, item("skipped", "draft", last_snapshot_at=old()))}
     assert plan([still], known).selected == ()
+
+
+def test_a_draft_skip_the_snapshot_already_contradicted_waits_for_the_interval() -> None:
+    # the snapshot is newer than the listing's update (a lagging replica said ready)
+    c = cand(1, draft=False)
+    known = {c.pr_id: stored(c, item("skipped", "draft", last_snapshot_at=fresh()))}
+    assert plan([c], known).selected == ()
+    due = {c.pr_id: stored(c, item("skipped", "draft", last_snapshot_at=old()))}
+    assert [p.klass for p in plan([c], due).selected] == ["recheck"]
 
 
 def test_an_unchanged_fresh_open_item_is_not_due() -> None:
