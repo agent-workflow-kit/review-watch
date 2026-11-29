@@ -551,3 +551,38 @@ def test_a_stdin_nobody_closes_is_a_harness_error_not_a_hang(fake_tools: Toolbox
     assert child.returncode == 99, err
     assert "harness error" in err and "max_hang_seconds" in err
     assert len(tool.calls) == 1
+
+
+def _load_fake_module() -> Any:
+    import importlib.util
+
+    path = Path(__file__).parent / "fakebin" / "fake_pr_comment.py"
+    spec = importlib.util.spec_from_file_location("fake_pr_comment_under_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("code", "forbidden"),
+    [
+        (0x00, True),
+        (0x08, True),
+        (0x09, False),
+        (0x0A, False),
+        (0x0B, True),
+        (0x1F, True),
+        (0x20, False),
+        (0x7E, False),
+        (0x7F, True),
+        (0x9F, True),
+        (0xA0, False),
+        (0xD800, True),
+        (0xDFFF, True),
+        (0xE000, False),
+    ],
+)
+def test_fake_forbidden_character_boundaries(code: int, forbidden: bool) -> None:
+    module = _load_fake_module()
+    assert module.has_forbidden("a" + chr(code) + "b") is forbidden

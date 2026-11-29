@@ -211,7 +211,13 @@ BRANCH_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 BRANCH_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 SURROGATE_RE = re.compile("[\ud800-\udfff]")
 SEPARATOR_RE = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85  ]")
-FORBIDDEN_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+FORBIDDEN_RANGES = ((0x00, 0x08), (0x0B, 0x1F), (0x7F, 0x9F), (0xD800, 0xDFFF))
+
+
+def has_forbidden(text: str) -> bool:
+    return any(lo <= ord(ch) <= hi for ch in text for lo, hi in FORBIDDEN_RANGES)
+
+
 FENCE_RE = re.compile(r"(?:`{3,}|~{3,})([^`~\n]*)")
 INVISIBLE_POINTS = (
     {0x034F, 0x17B4, 0x17B5, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}
@@ -945,7 +951,7 @@ def is_marked(ch: str) -> bool:
 
 def is_blank_text(text: str) -> bool:
     normalized = normalize_lines(text)
-    if FORBIDDEN_RE.search(normalized):
+    if has_forbidden(normalized):
         return False
     return all(ch.isspace() or is_marked(ch) for ch in set(normalized))
 
@@ -1245,7 +1251,7 @@ def text_issues(document: Any) -> list[dict[str, str]]:
     controls, fences = [], []
     for pointer, text, check_fence in fields:
         normalized = normalize_lines(text)
-        if FORBIDDEN_RE.search(normalized):
+        if has_forbidden(normalized):
             controls.append({"pointer": pointer, "kind": "control_character"})
         elif check_fence and suggestion_fence(normalized):
             fences.append({"pointer": pointer, "kind": "suggestion_fence"})
