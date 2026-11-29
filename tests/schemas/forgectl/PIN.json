@@ -1,0 +1,59 @@
+{
+  "tool": "forgectl",
+  "tag": "v0.56.2",
+  "commit": "d7746e8d0d702f07c068a4cab9782614a02f6e8f",
+  "files": {
+    "cli/error.json": {
+      "source": "schemas/cli/error.json",
+      "sha256": "a0c60a7dc8dca5bf4d2778d6596e2c9aebd1950f74ff65af2091847d8cf9ce88"
+    },
+    "cli/files.json": {
+      "source": "schemas/cli/files.json",
+      "sha256": "cbc8e256d9741e9a4b91ad9e3d01a2583d58fcffa6d06e5b3ff16d0f39960ad6"
+    },
+    "cli/prs.json": {
+      "source": "schemas/cli/prs.json",
+      "sha256": "f888f84e4a36990a50cc92e0eba045a6c36a108150a462c5cd4429cd5fbdb4f3"
+    },
+    "cli/show.json": {
+      "source": "schemas/cli/show.json",
+      "sha256": "331de00265e33a5c067fcae236aedf5a038731ca1991b42118249801494cf239"
+    },
+    "cli/snapshot.json": {
+      "source": "schemas/cli/snapshot.json",
+      "sha256": "b92348a1b4ee02f0a390ff07c6a5d1ce23127445473a39e42ba33321c15df9a9"
+    },
+    "cli/whoami.json": {
+      "source": "schemas/cli/whoami.json",
+      "sha256": "be01b1d06ad4ff19d275b5a186f47f2447c2437836ef752943d98d1644d72e79"
+    },
+    "defs.json": {
+      "source": "schemas/defs.json",
+      "sha256": "f673676cf68da077a26f4adefd679e1d65837d3b5ead3a3bd72ca3cf161cff27"
+    },
+    "golden/files-github-complete.json": {
+      "source": "tests/golden/files/github-complete.json",
+      "sha256": "058de5c094f02dc0700ad7511a31628a85af72edb71b1e9df4c9330cc4c07e6e"
+    },
+    "golden/harness-usage-error.json": {
+      "source": "tests/golden/harness/usage-error.json",
+      "sha256": "abcd8b93be44a61cd28766e4760ec7cb44d9700eaabfd69f7b9914f8d65586e7"
+    },
+    "golden/prs-github-open.json": {
+      "source": "tests/golden/prs/github-open.json",
+      "sha256": "7e7985baed1436705554ea429ec966b62f4546aa18b7465a8f7bd045a55da2b0"
+    },
+    "golden/show-github-open-clean.json": {
+      "source": "tests/golden/show/github-open-clean.json",
+      "sha256": "ea4f3894b05659b466e06e90d5dfc5f8f13641e3fdd7ee5a9e3adaf312bad23c"
+    },
+    "golden/snapshot-github-open.json": {
+      "source": "tests/golden/snapshot/github-open.json",
+      "sha256": "e7909235e3bbda5c151de3d2e75db1d4b394e7f7422f961acbe6991094b4f347"
+    },
+    "golden/whoami-github.json": {
+      "source": "tests/golden/whoami/github.json",
+      "sha256": "a47f869716dc669c9912b29b9b3abd02bcc43a1a9aa0633789af6818509e6cb6"
+    }
+  }
+}
