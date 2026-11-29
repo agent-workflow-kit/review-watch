@@ -186,9 +186,7 @@ def test_own_pr_wins_over_external_and_reviewed() -> None:
 
 
 def test_external_wins_over_already_reviewed() -> None:
-    f = facts(
-        author_association="NONE", i_reviewed=True, request=MyRequest("outstanding", None)
-    )
+    f = facts(author_association="NONE", i_reviewed=True, request=MyRequest("outstanding", None))
     skipped(decide(f, cfg()), "author_external")
 
 
@@ -399,7 +397,9 @@ def test_unknown_own_identity_is_undecided_never_open(v: object) -> None:
 
 def test_github_needs_both_a_null_requested_at_and_my_review() -> None:
     c = cfg()
-    assert decide(facts(request=MyRequest("outstanding", None), i_reviewed=False), c).outcome == "open"
+    assert (
+        decide(facts(request=MyRequest("outstanding", None), i_reviewed=False), c).outcome == "open"
+    )
     f = facts(request=MyRequest("outstanding", "2026-10-02T08:00:00Z"), i_reviewed=True)
     assert decide(f, c).outcome == "open"
 
@@ -438,7 +438,9 @@ def test_unreadable_review_facts_are_undecided_not_open_when_they_matter() -> No
 
 
 def test_unknown_review_facts_do_not_matter_when_a_round_exists_or_the_pr_is_withdrawn() -> None:
-    assert decide(facts(request=MISSING, i_reviewed=MISSING, has_round=True), cfg()).outcome == "open"
+    assert (
+        decide(facts(request=MISSING, i_reviewed=MISSING, has_round=True), cfg()).outcome == "open"
+    )
     assert decide(facts(request=None, i_reviewed=MISSING), cfg()).outcome == "open"
     # an earlier rule still decides
     skipped(decide(facts(draft=True, request=MISSING), cfg()), "draft")
@@ -753,7 +755,7 @@ def test_a_pr_is_open_only_when_every_rule_is_known_clear() -> None:
             continue
         assert f.current is True and f.draft is False
         assert f.author_is_bot is False and f.author_is_me is False
-        assert "review_requests" not in f.incomplete
+        assert isinstance(f.incomplete, tuple) and "review_requests" not in f.incomplete
         if c.external_authors == "skip":
             ident = f.author_id
             assert isinstance(ident, str) and ident
@@ -777,8 +779,12 @@ NOW_UPDATED = "2026-10-02T10:00:00Z"
 SHA = "a" * 40
 
 
-def identity(host: str = GH, backend: str = "github", account_id: str = "9000") -> discover.Identity:
-    return discover.Identity(host=host, backend=backend, login="review-bot-me", account_id=account_id)
+def identity(
+    host: str = GH, backend: str = "github", account_id: str = "9000"
+) -> discover.Identity:
+    return discover.Identity(
+        host=host, backend=backend, login="review-bot-me", account_id=account_id
+    )
 
 
 def candidate(host: str = GH, **kw: Any) -> discover.Candidate:
@@ -1017,7 +1023,16 @@ def test_builder_gitlab_reviewed_state() -> None:
 def test_builder_incomplete_and_complete_are_carried() -> None:
     f = build(taken(complete=False, incomplete=("ci",)))
     assert (f.complete, f.incomplete) == (False, ("ci",))
-    d = decide(build(taken(doc(author={"id": "1001", "login": "a", "is_bot": True}), complete=False, incomplete=("ci",))), cfg())
+    d = decide(
+        build(
+            taken(
+                doc(author={"id": "1001", "login": "a", "is_bot": True}),
+                complete=False,
+                incomplete=("ci",),
+            )
+        ),
+        cfg(),
+    )
     assert (d.outcome, d.why) == ("undecided", "incomplete_snapshot")
 
 

@@ -137,9 +137,17 @@ class SkipConfig:
     trusted_author_ids: frozenset[str]
 
     def __post_init__(self) -> None:
-        if self.external_authors not in {"skip", "review"} or type(self.external_authors) is not str:
-            raise ValueError(f"start.external_authors must be skip or review: {self.external_authors!r}")
-        if type(self.trusted_authors) is not frozenset or type(self.trusted_author_ids) is not frozenset:
+        if (
+            self.external_authors not in {"skip", "review"}
+            or type(self.external_authors) is not str
+        ):
+            raise ValueError(
+                f"start.external_authors must be skip or review: {self.external_authors!r}"
+            )
+        if (
+            type(self.trusted_authors) is not frozenset
+            or type(self.trusted_author_ids) is not frozenset
+        ):
             raise ValueError("trust lists must be frozensets")
         for a in self.trusted_authors:
             if type(a) is not str or _LOGIN.fullmatch(a) is None or a != ascii_lower(a):
@@ -169,7 +177,7 @@ class SkipConfig:
         )
 
     def fingerprint(self) -> str:
-        """A digest of every input that can change who belongs; equal for equal sets in any order."""
+        """A digest of every input that can change who belongs (set order never matters)."""
         doc = [self.external_authors, sorted(self.trusted_authors), sorted(self.trusted_author_ids)]
         return hashlib.sha256(json.dumps(doc, separators=(",", ":")).encode()).hexdigest()
 
@@ -477,4 +485,3 @@ def facts_from_taken(
         request=_my_request(doc, who, instance),
         i_reviewed=_i_reviewed(doc, who, incomplete),
     )
-
