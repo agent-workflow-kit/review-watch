@@ -1,11 +1,11 @@
 [project]
 name = "review-watch"
-version = "0.0.3"
+version = "0.1.0"
 description = "Watch for review requests and run reviews hands-free, with drafts you accept."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-dependencies = []
+dependencies = ["pydantic>=2.7", "pyyaml>=6"]
 
 [project.scripts]
 review-watch = "review_watch.cli:main"
@@ -24,6 +24,7 @@ dev = [
     "pyright>=1.1.380",
     "pymarkdownlnt>=0.9.41",
     "jsonschema>=4.26",
+    "types-pyyaml>=6",
 ]
 
 [tool.ruff]
