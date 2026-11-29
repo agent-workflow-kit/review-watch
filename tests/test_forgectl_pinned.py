@@ -119,6 +119,9 @@ def test_the_goldens_themselves_validate_against_the_pinned_schemas() -> None:
     assert_valid(golden("whoami-github"), "forgectl", "cli/whoami")
     assert_valid(golden("files-github-complete"), "forgectl", "cli/files")
     assert_valid(golden("harness-usage-error"), "forgectl", "cli/error")
+    assert_valid(golden("prs-gitlab-repo"), "forgectl", "cli/prs")
+    assert_valid(golden("show-gitlab-open-ready"), "forgectl", "cli/show")
+    assert_valid(golden("snapshot-gitlab-open"), "forgectl", "cli/snapshot")
 
 
 def test_snapshot_and_show_reproduce_the_real_goldens(fake_tools: Toolbox) -> None:
@@ -247,3 +250,52 @@ def test_builders_produce_schema_valid_documents_for_each_command(fake_tools: To
         "cli/prs",
     )
     assert_valid(run_json("--json", "whoami"), "forgectl", "cli/whoami")
+
+
+# --- the builder's GitLab output has the real GitLab key structure ----------------------------
+
+
+def key_differences(got: Any, real: Any, path: str = "") -> list[str]:
+    """Differences in the key sets of nested objects (lists: their first element when both have
+    one; values are not compared, and a null on either side ends the comparison there)."""
+    if isinstance(got, dict) and isinstance(real, dict):
+        found = [f"{path}/{k}: only in the builder" for k in sorted(got.keys() - real.keys())]
+        found += [f"{path}/{k}: only in the golden" for k in sorted(real.keys() - got.keys())]
+        for key in sorted(got.keys() & real.keys()):
+            found += key_differences(got[key], real[key], f"{path}/{key}")
+        return found
+    if isinstance(got, list) and isinstance(real, list) and got and real:
+        return key_differences(got[0], real[0], f"{path}[0]")
+    return []
+
+
+def test_the_builders_gitlab_snapshot_and_show_have_the_goldens_key_structure(
+    fake_tools: Toolbox,
+) -> None:
+    pr = "gitlab.com/grp/sub/proj#3"
+    ff.install(
+        fake_tools,
+        ff.world({"gitlab.com": ff.host("gitlab", id="11")}, [ff.snapshot(pr)]),
+    )
+    assert key_differences(run_json("--json", "snapshot", pr), golden("snapshot-gitlab-open")) == []
+    assert key_differences(run_json("--json", "show", pr), golden("show-gitlab-open-ready")) == []
+
+
+def test_the_builders_gitlab_prs_item_has_the_goldens_key_structure(fake_tools: Toolbox) -> None:
+    real = golden("prs-gitlab-repo")
+    pr = "gitlab.com/user-9/proj#31"
+    ff.install(
+        fake_tools,
+        ff.world({"gitlab.com": ff.host("gitlab", id="11")}, [ff.snapshot(pr)]),
+    )
+    got = run_json("--json", "prs", "--repo", "gitlab.com/user-9/proj", "--state", "all")
+    assert key_differences(got, real) == []
+    assert key_differences(got["items"][0], real["items"][0]) == []
+
+
+def test_the_key_structure_check_can_fail() -> None:
+    assert key_differences({"a": {"b": 1}, "c": 1}, {"a": {}, "d": 1}) == [
+        "/c: only in the builder",
+        "/d: only in the golden",
+        "/a/b: only in the builder",
+    ]

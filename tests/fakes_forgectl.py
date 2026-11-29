@@ -16,12 +16,21 @@ A scenario is one JSON document (``world(...)``):
   call's number among calls that match the rest) matches wins. A fault does one of: ``error``
   (a forgectl error with its envelope and exit), ``raw`` (an off-contract answer, for contract
   mismatch tests; never validated against the schemas), ``hang`` (block until signalled), and may
-  first ``sleep`` seconds.
+  first ``sleep`` seconds. ``--version`` is a command like the others (``command="--version"``).
+- ``max_hang_seconds``: how long a ``hang`` lasts when nothing signals the process (default 120).
+- ``record_env``: extra environment names to record in ``calls.jsonl`` (never credentials).
+
+A scenario the fake cannot honor (a fault with a bad ``nth``, ``sleep``, error code, a host with no
+backend) is a harness error: ``fake forgectl: harness error: ...`` on stderr and exit 99.
+
+Named scenarios (``scenario(name)``, ``SCENARIOS``) cover the shapes review-watch must handle;
+see the table at the end of this module.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from tests.faketools import FAKEBIN, FakeTool, Toolbox
@@ -67,21 +76,63 @@ def host(
     return entry
 
 
+_REQUEST_FIELDS = frozenset({"kind", "instance", "requested_at", "code_owner", "id"})
+
+
+def request(login: str, state: str = "outstanding", **fields: Any) -> dict[str, Any]:
+    """One review request for ``snapshot(requested=[...])``.
+
+    ``fields`` (``kind`` user or team, ``instance``, ``requested_at``, ``code_owner``, ``id``)
+    replace the defaults; pass ``instance=None`` or ``requested_at=None`` for a null.
+    """
+    if unknown := set(fields) - _REQUEST_FIELDS:
+        raise ValueError(f"unknown review request fields {sorted(unknown)}")
+    return {"login": login, "state": state, **fields}
+
+
+def review(
+    login: str, state: str = "commented", *, submitted_at: str = T0, commit_sha: str | None = SHA
+) -> dict[str, Any]:
+    """A GitHub review object (``snapshot(reviews=[...])``)."""
+    return {
+        "id": f"gh:r:{re.sub('[^A-Za-z0-9]', '', login)}1",
+        "author": {"login": login, "id": f"u-{login}", "is_bot": False},
+        "state": state,
+        "commit_sha": commit_sha,
+        "submitted_at": submitted_at,
+        "body": "",
+    }
+
+
+def latest(login: str, state: str = "commented", *, at: str | None = T0) -> dict[str, Any]:
+    """The ``latest_by_reviewer`` entry that matches ``review(login, state)``."""
+    return {
+        "login": login,
+        "id": f"u-{login}",
+        "state": state,
+        "commit_sha": SHA,
+        "at": at,
+        "can_push": None,
+    }
+
+
 def snapshot(
     pr: str = "github.com/acme/widgets#7",
     *,
     author: str = "alice",
+    author_is_bot: bool | None = False,
     head_sha: str = SHA,
     updated_at: str = T1,
     state: str = "open",
     draft: bool = False,
-    requested: Iterable[tuple[str, str]] | None = None,
+    requested: Iterable[tuple[str, str] | Mapping[str, Any]] | None = None,
     **overrides: Any,
 ) -> dict[str, Any]:
     """A snapshot document that validates against the pinned ``cli/snapshot`` schema.
 
-    ``requested`` is ``(login, state)`` pairs (default: the host's me, outstanding); extra keyword
-    arguments replace top-level fields.
+    ``requested`` is ``(login, state)`` pairs or ``request(...)`` dicts (default: the host's me,
+    outstanding); ``author_is_bot=None`` is the unknown bot flag; extra keyword arguments replace
+    top-level fields.
     """
     host_, _, rest = pr.partition("/")
     path, _, number_text = rest.rpartition("#")
@@ -92,7 +143,9 @@ def snapshot(
         if gitlab == "gitlab"
         else f"https://{host_}/{path}/pull/{number}"
     )
-    pairs = [(ME, "outstanding")] if requested is None else list(requested)
+    asked = [request(ME)] if requested is None else [
+        request(*r) if isinstance(r, tuple) else dict(r) for r in requested
+    ]  # fmt: skip
     ts = "2026-10-02T09:00:00Z"
     merged = state == "merged"
     doc: dict[str, Any] = {
@@ -105,7 +158,7 @@ def snapshot(
         "backend": gitlab,
         "title": f"Change {number}",
         "body": "A change.",
-        "author": {"login": author, "id": f"u-{author}", "is_bot": False},
+        "author": {"login": author, "id": f"u-{author}", "is_bot": author_is_bot},
         "state": state,
         "draft": draft,
         "created_at": T0,
@@ -145,13 +198,21 @@ def snapshot(
         "approvals_left": None,
         "review_requests": [
             {
-                "reviewer": {"login": login, "id": f"u-{login}", "kind": "user"},
-                "state": request_state,
-                "code_owner": None,
-                "instance": f"RRE_{number}_{login}",
-                "requested_at": T0,
+                "reviewer": {
+                    "login": r["login"],
+                    "id": r.get("id", f"u-{r['login']}"),
+                    "kind": r.get("kind", "user"),
+                },
+                "state": r["state"],
+                "code_owner": r.get("code_owner"),
+                "instance": (
+                    r["instance"]
+                    if "instance" in r
+                    else f"RRE_{number}_{re.sub('[^A-Za-z0-9]', '', r['login'])}"
+                ),
+                "requested_at": r["requested_at"] if "requested_at" in r else T0,
             }
-            for login, request_state in pairs
+            for r in asked
         ],
         "teams_visible": True,
         "reviews": [],
@@ -206,7 +267,22 @@ def fault(
     nth: int | list[int] | None = None,
     **behavior: Any,
 ) -> dict[str, Any]:
-    when = {k: v for k, v in {"command": command, "host": host, "pr": pr, "nth": nth}.items() if v}
+    """A fault (``behavior``: ``error``, ``raw``, ``hang``, ``sleep``) for the calls ``when`` names.
+
+    A selector that is given must be meaningful: an empty ``host`` or ``pr``, or an ``nth`` below 1
+    (calls count from 1), would never match or silently match everything, so it is a ValueError.
+    """
+    for name, value in (("command", command), ("host", host), ("pr", pr)):
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"fault {name} must be a non-empty string, not {value!r}")
+    if nth is not None:
+        numbers = nth if isinstance(nth, list) else [nth]
+        if not numbers or not all(
+            isinstance(n, int) and not isinstance(n, bool) and n >= 1 for n in numbers
+        ):
+            raise ValueError(f"fault nth counts calls from 1: {nth!r}")
+    selectors = {"command": command, "host": host, "pr": pr, "nth": nth}
+    when = {k: v for k, v in selectors.items() if v is not None}
     return {"when": when, **behavior}
 
 
@@ -233,3 +309,91 @@ def world(
 
 def install(tools: Toolbox, scenario: Mapping[str, Any]) -> FakeTool:
     return tools.install("forgectl", FAKE_SCRIPT, scenario)
+
+
+# --- named scenarios ----------------------------------------------------------------------
+
+_GH_PR = "github.com/acme/widgets#7"
+_GL_PR = "gitlab.com/grp/sub/proj#3"
+
+
+def _github(*prs: Mapping[str, Any]) -> dict[str, Any]:
+    return world({"github.com": host()}, prs)
+
+
+def _gitlab(*prs: Mapping[str, Any]) -> dict[str, Any]:
+    return world({"gitlab.com": host("gitlab", id="11")}, prs)
+
+
+def _team_and_direct() -> dict[str, Any]:
+    """My direct request next to a team request: only the direct one counts."""
+    asked = [request("platform", kind="team", id="t-platform", instance="RRE_team"), request(ME)]
+    return _github(snapshot(_GH_PR, requested=asked))
+
+
+def _null_instance() -> dict[str, Any]:
+    return _github(snapshot(_GH_PR, requested=[request(ME, instance=None)]))
+
+
+def _null_is_bot() -> dict[str, Any]:
+    return _github(snapshot(_GH_PR, author_is_bot=None))
+
+
+def _null_requested_at() -> dict[str, Any]:
+    return _github(snapshot(_GH_PR, requested=[request(ME, requested_at=None)]))
+
+
+def _draft() -> dict[str, Any]:
+    return _github(snapshot(_GH_PR, draft=True))
+
+
+def _draft_ready() -> dict[str, Any]:
+    """``draft`` after the author marked it ready (switch with ``FakeTool.set_scenario``)."""
+    return _github(snapshot(_GH_PR, draft=False, updated_at="2026-10-02T10:00:00Z"))
+
+
+def _already_reviewed_github() -> dict[str, Any]:
+    """GitHub clears a finished request, so the signal is a null ``requested_at`` plus my review."""
+    return _github(
+        snapshot(
+            _GH_PR,
+            requested=[request(ME, requested_at=None)],
+            reviews=[review(ME, "approved")],
+            latest_by_reviewer=[latest(ME, "approved")],
+        )
+    )
+
+
+def _already_reviewed_gitlab() -> dict[str, Any]:
+    """GitLab keeps a finished request, with state ``reviewed``."""
+    return _gitlab(snapshot(_GL_PR, requested=[request(ME, "reviewed")]))
+
+
+def _gitlab_finished_requests() -> dict[str, Any]:
+    """GitLab lists finished requests next to outstanding ones (forgectl CF-2)."""
+    return _gitlab(
+        snapshot("gitlab.com/grp/sub/proj#3", requested=[request(ME, "reviewed")]),
+        snapshot("gitlab.com/grp/sub/proj#4", requested=[request(ME, "outstanding")]),
+    )
+
+
+SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
+    "team_and_direct": _team_and_direct,
+    "null_instance": _null_instance,
+    "null_is_bot": _null_is_bot,
+    "null_requested_at": _null_requested_at,
+    "draft": _draft,
+    "draft_ready": _draft_ready,
+    "already_reviewed_github": _already_reviewed_github,
+    "already_reviewed_gitlab": _already_reviewed_gitlab,
+    "gitlab_finished_requests": _gitlab_finished_requests,
+}
+
+
+def scenario(name: str) -> dict[str, Any]:
+    """The named scenario (a ``world``); one PR, ``github.com/acme/widgets#7`` or
+    ``gitlab.com/grp/sub/proj#3``, unless the name says otherwise."""
+    try:
+        return SCENARIOS[name]()
+    except KeyError:
+        raise ValueError(f"unknown scenario {name!r}; known: {sorted(SCENARIOS)}") from None

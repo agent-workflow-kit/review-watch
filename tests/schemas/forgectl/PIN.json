@@ -43,13 +43,25 @@
       "source": "tests/golden/prs/github-open.json",
       "sha256": "7e7985baed1436705554ea429ec966b62f4546aa18b7465a8f7bd045a55da2b0"
     },
+    "golden/prs-gitlab-repo.json": {
+      "source": "tests/golden/prs/gitlab-repo.json",
+      "sha256": "e5ff04310e81e2eb4ec7570fa3f88873d5bddb56b3bf476412b0fcd17505c3b6"
+    },
     "golden/show-github-open-clean.json": {
       "source": "tests/golden/show/github-open-clean.json",
       "sha256": "ea4f3894b05659b466e06e90d5dfc5f8f13641e3fdd7ee5a9e3adaf312bad23c"
     },
+    "golden/show-gitlab-open-ready.json": {
+      "source": "tests/golden/gitlab/show-open-ready.json",
+      "sha256": "1be2ab1f1e074104407ab979bc6badf03ebb35a68fdebf748c35014bbb109fa1"
+    },
     "golden/snapshot-github-open.json": {
       "source": "tests/golden/snapshot/github-open.json",
       "sha256": "e7909235e3bbda5c151de3d2e75db1d4b394e7f7422f961acbe6991094b4f347"
+    },
+    "golden/snapshot-gitlab-open.json": {
+      "source": "tests/golden/gitlab/snapshot-open.json",
+      "sha256": "db49154c43a2ca79f2288c0a7ebda24b90b6c8cca4d8b33d3a4c65207b52ce74"
     },
     "golden/whoami-github.json": {
       "source": "tests/golden/whoami/github.json",

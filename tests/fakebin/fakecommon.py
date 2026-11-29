@@ -8,18 +8,26 @@ A fake program is started by a generated shim as
   pid, stdin), one JSON line per call, written before any behavior runs;
 - signals end the process as the real tools do (``128 + N``, no output) once the handlers are
   installed, which happens before the call is recorded;
-- faults (``scenario["faults"]``) select a behavior by command, host, pr and call number.
+- faults (``scenario["faults"]``) select a behavior by command, host, pr and call number;
+- a fake that reads stdin must record it: ``record(stdin=<text read>)``, so tests can assert on
+  what the code under test piped in (untrusted text travels on stdin, never in argv).
+
+Concurrent invocations are safe: the call number, the append and the ``nth`` count happen under an
+``flock`` on ``<state_dir>/calls.lock``.
 
 Nothing here touches the network, the real home or any path outside ``state_dir``.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 # Environment names recorded for assertions: locations and locale only, never credentials.
@@ -80,7 +88,9 @@ class FakeRun:
                 loaded = json.load(f)
         except FileNotFoundError:
             return {}
-        return loaded if isinstance(loaded, dict) else {}
+        if not isinstance(loaded, dict):
+            raise ValueError("scenario.json must hold a JSON object")
+        return loaded
 
     @property
     def calls_path(self) -> str:
@@ -93,32 +103,45 @@ class FakeRun:
         except FileNotFoundError:
             return []
 
-    def record(self, stdin: str | None = None, **extra: Any) -> None:
-        """Append this call to the record (one ``O_APPEND`` write, so calls never interleave)."""
-        self.seq = len(self.previous_calls()) + 1
-        line = {
-            "seq": self.seq,
-            "argv": self.argv,
-            "cwd": os.getcwd(),
-            "pid": os.getpid(),
-            "env": recorded_env(dict(os.environ), tuple(self.scenario.get("record_env", ()))),
-            "stdin": stdin,
-            **extra,
-        }
-        data = (json.dumps(line, ensure_ascii=True) + "\n").encode("ascii")
-        fd = os.open(self.calls_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        fd = os.open(os.path.join(self.state_dir, "calls.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
         try:
-            os.write(fd, data)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
         finally:
-            os.close(fd)
+            os.close(fd)  # closing releases the lock
+
+    def record(self, stdin: str | None = None, **extra: Any) -> None:
+        """Append this call to the record. The number and the append are one locked step, so
+        concurrent calls get unique, contiguous numbers. A fake that reads stdin passes it here."""
+        with self._locked():
+            self.seq = len(self.previous_calls()) + 1
+            line = {
+                "seq": self.seq,
+                "argv": self.argv,
+                "cwd": os.getcwd(),
+                "pid": os.getpid(),
+                "env": recorded_env(dict(os.environ), tuple(self.scenario.get("record_env", ()))),
+                "stdin": stdin,
+                **extra,
+            }
+            data = (json.dumps(line, ensure_ascii=True) + "\n").encode("ascii")
+            fd = os.open(self.calls_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
 
     def matching_fault(self, **facts: Any) -> dict[str, Any] | None:
         """The first scenario fault whose ``when`` matches ``facts`` and this call's number.
 
-        ``nth`` counts this call among earlier recorded calls that match the same facts (this
-        call is already recorded, so the first matching call is number 1).
+        ``nth`` counts this call among the recorded calls that match the same facts, up to and
+        including this call's own line (the first matching call is number 1), so a call that
+        started later never changes the number.
         """
-        previous = self.previous_calls()
+        with self._locked():
+            previous = [c for c in self.previous_calls() if not self.seq or c["seq"] <= self.seq]
         for fault in self.scenario.get("faults", ()):
             when = fault.get("when", {})
             keys = {k: v for k, v in when.items() if k != "nth"}
@@ -133,8 +156,10 @@ class FakeRun:
         return None
 
     def hang(self) -> None:
-        """Block until a signal ends the process (bounded, so a leaked fake still ends)."""
-        deadline = time.monotonic() + MAX_HANG_SECONDS
+        """Block until a signal ends the process (bounded, so a leaked fake still ends: after
+        ``MAX_HANG_SECONDS``, or the scenario's ``max_hang_seconds``)."""
+        limit = float(self.scenario.get("max_hang_seconds", MAX_HANG_SECONDS))
+        deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
             time.sleep(0.05)
         os._exit(124)

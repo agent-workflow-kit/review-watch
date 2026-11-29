@@ -110,7 +110,10 @@ def test_the_scenario_can_be_replaced_between_calls(forgectl: FakeTool) -> None:
     assert len(forgectl.calls) == 2
 
 
-@pytest.mark.parametrize("name", ["crontab", "tmux", "ssh-add", "launchctl", "/crontab"])
+@pytest.mark.parametrize(
+    "name",
+    ["crontab", "tmux", "ssh-add", "launchctl", "/crontab", "Tmux", "CRONTAB", "tmux.exe"],
+)
 def test_a_fake_cannot_be_installed_under_a_state_changing_name(
     fake_tools: Toolbox, name: str
 ) -> None:
@@ -118,7 +121,7 @@ def test_a_fake_cannot_be_installed_under_a_state_changing_name(
         fake_tools.install(name, ff.FAKE_SCRIPT, {})
 
 
-@pytest.mark.parametrize("name", ["", "a/b", "..", ".", "a b", "-x", "a\0b"])
+@pytest.mark.parametrize("name", ["", "a/b", "..", ".", "a b", "-x", "a\0b", "Forgectl", "a.b"])
 def test_install_rejects_bad_names(fake_tools: Toolbox, name: str) -> None:
     with pytest.raises(ValueError):
         fake_tools.install(name, ff.FAKE_SCRIPT, {})
@@ -202,3 +205,108 @@ def test_the_gateway_timeout_kills_a_hung_fake(fake_tools: Toolbox) -> None:
     result = gateway.run(["forgectl", "whoami", "--json"], timeout=1)
     assert result.outcome is Outcome.TIMEOUT
     assert len(tool.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "name", ["sh", "bash", "zsh", "dash", "env", "python", "python3", "python-real"]
+)
+def test_a_fake_cannot_shadow_a_shell_env_or_interpreter(fake_tools: Toolbox, name: str) -> None:
+    with pytest.raises(ValueError, match="never use it"):
+        fake_tools.install(name, ff.FAKE_SCRIPT, {})
+    assert not (fake_tools.bin_dir / name).exists()
+
+
+@pytest.mark.parametrize("program", ["Tmux", "CRONTAB", "/usr/bin/Ssh-Add"])
+def test_the_exec_guard_refuses_case_variants_of_state_changing_tools(
+    forgectl: FakeTool, program: str
+) -> None:
+    with pytest.raises(AssertionError, match=program.rsplit("/", 1)[-1].lower()):
+        subprocess.run([program, "ls"], check=False)
+    with pytest.raises(AssertionError, match="launchctl"):
+        subprocess.run(["sh", "-c", "LaunchCtl list"], check=False)
+    assert forgectl.calls == []
+
+
+# --- concurrency, timing, scenario keys ---------------------------------------------------
+
+
+def test_concurrent_calls_get_unique_contiguous_numbers_and_one_nth_hit(
+    fake_tools: Toolbox,
+) -> None:
+    fault = ff.fault(command="whoami", nth=1, error=ff.error("upstream_error"))
+    tool = ff.install(fake_tools, ff.world(faults=[fault]))
+    count = 12
+    procs = [
+        subprocess.Popen(
+            ["forgectl", "--json", "whoami"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )  # fmt: skip
+        for _ in range(count)
+    ]
+    codes = []
+    for proc in procs:
+        proc.communicate(timeout=60)
+        codes.append(proc.returncode)
+    assert sorted(c.seq for c in tool.calls) == list(range(1, count + 1))
+    assert sorted(codes) == [0] * (count - 1) + [12]  # exactly one call was the first
+
+
+def test_a_sleep_fault_delays_the_answer_then_answers_normally(fake_tools: Toolbox) -> None:
+    ff.install(fake_tools, ff.world(faults=[ff.fault(command="whoami", sleep=0.6)]))
+    started = time.monotonic()
+    result = gateway.forgectl(["forgectl"], ["--json", "whoami"])
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0
+    assert 0.5 <= elapsed < 20
+
+
+def test_a_hang_ends_by_itself_after_the_scenarios_max_hang_seconds(fake_tools: Toolbox) -> None:
+    scenario = ff.world(faults=[ff.fault(command="whoami", hang=True)])
+    scenario["max_hang_seconds"] = 0.4
+    ff.install(fake_tools, scenario)
+    started = time.monotonic()
+    result = gateway.forgectl(["forgectl"], ["--json", "whoami"])
+    assert result.returncode == 124
+    assert result.stdout == "" and result.stderr == ""
+    assert 0.3 <= time.monotonic() - started < 20
+
+
+def test_record_env_adds_named_variables_but_never_secrets(
+    fake_tools: Toolbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REVIEW_WATCH_PROBE", "seen")
+    monkeypatch.setenv("REVIEW_WATCH_API_TOKEN", "secret")
+    monkeypatch.setenv("REVIEW_WATCH_OTHER", "unlisted")
+    scenario = ff.world()
+    scenario["record_env"] = ["REVIEW_WATCH_PROBE", "REVIEW_WATCH_API_TOKEN"]
+    tool = ff.install(fake_tools, scenario)
+    gateway.forgectl(["forgectl"], ["--json", "whoami"])
+    (call,) = tool.calls
+    assert call.env["REVIEW_WATCH_PROBE"] == "seen"
+    assert "REVIEW_WATCH_API_TOKEN" not in call.env
+    assert "REVIEW_WATCH_OTHER" not in call.env
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"nth": 0}, {"nth": -1}, {"nth": []}, {"nth": [1, 0]}, {"nth": True}, {"nth": "1"},
+        {"host": ""}, {"pr": ""}, {"command": ""},
+    ],
+)  # fmt: skip
+def test_ff_fault_rejects_selectors_that_would_never_or_always_match(
+    kwargs: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError):
+        ff.fault(error=ff.error("upstream_error"), **kwargs)  # type: ignore[arg-type]
+
+
+def test_ff_fault_keeps_every_selector_it_is_given() -> None:
+    got = ff.fault(command="show", host="github.com", pr="github.com/a/b#1", nth=[1, 3], hang=True)
+    assert got == {
+        "when": {"command": "show", "host": "github.com", "pr": "github.com/a/b#1", "nth": [1, 3]},
+        "hang": True,
+    }
+    assert ff.fault(hang=True) == {"when": {}, "hang": True}

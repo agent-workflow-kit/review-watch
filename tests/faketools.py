@@ -14,7 +14,10 @@ Convention every fake (forgectl, review-run, jobsctl, pr-comment, gatectl) follo
 - ``tool.calls`` lists the recorded invocations; ``tool.set_scenario`` changes the answers between
   calls; ``Toolbox.remove`` makes the tool vanish (``NOT_FOUND``).
 - Fakes cannot be installed under the names of the tools the autouse exec guard refuses
-  (crontab, tmux, ssh-add, launchctl); those are never run, even as fakes.
+  (crontab, tmux, ssh-add, launchctl); those are never run, even as fakes. Tool names are
+  lower-case (``[a-z0-9][a-z0-9_-]*``, so ``Tmux`` and ``tmux.exe`` are refused too) and never
+  ``sh``, ``bash``, ``zsh``, ``dash``, ``env`` or ``python*``.
+- A fake that reads stdin records it (``FakeRun.record(stdin=...)``, ``Invocation.stdin``).
 - Everything lives in per-test temp dirs; nothing is written elsewhere. Decoding is UTF-8 with
   surrogateescape.
 """
@@ -32,7 +35,10 @@ from pathlib import Path
 from typing import Any
 
 FAKEBIN = Path(__file__).resolve().parent / "fakebin"
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
+_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# Never shadowed by a fake: a shim named like a shell, env or an interpreter would be run by the
+# shims themselves, the gateway or the exec guard's wrapper handling.
+_DENIED_NAMES = frozenset({"sh", "bash", "zsh", "dash", "env"})
 
 
 @dataclass(frozen=True)
@@ -90,8 +96,10 @@ class Toolbox:
     def install(self, name: str, script: Path, scenario: Mapping[str, Any]) -> FakeTool:
         from tests.conftest import STATE_CHANGING_TOOLS
 
-        if not _NAME.fullmatch(name) or name in (".", ".."):
-            raise ValueError(f"bad fake tool name {name!r}")
+        if not _NAME.fullmatch(name):
+            raise ValueError(f"bad fake tool name {name!r} (lower-case letters, digits, _ and -)")
+        if name in _DENIED_NAMES or name.startswith("python"):
+            raise ValueError(f"{name!r} is a shell, env or interpreter name; fakes never use it")
         if name in STATE_CHANGING_TOOLS:
             raise ValueError(f"{name!r} is refused by the exec guard; fakes never use that name")
         state_dir = self.root / "state" / name

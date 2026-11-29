@@ -7,6 +7,7 @@ document is also validated against the pinned schemas.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -512,3 +513,280 @@ def test_calls_record_the_command_pr_and_host(two_hosts: FakeTool) -> None:
     first, second = two_hosts.calls
     assert first.extra["command"] == "show" and first.extra["pr"] == PR7
     assert second.extra["host"] == GL
+
+
+# --- --version honors faults ----------------------------------------------------------------
+
+
+def test_version_honors_an_error_fault(fake_tools: Toolbox) -> None:
+    fault = ff.fault(command="--version", error=ff.error("internal", "boom"))
+    ff.install(fake_tools, ff.world(faults=[fault]))
+    result = run("--version")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "forgectl: error: internal: boom\n"
+
+
+def test_version_honors_a_raw_fault(fake_tools: Toolbox) -> None:
+    raw = {"stdout": "forgectl banana\n", "stderr": "", "exit": 0}
+    ff.install(fake_tools, ff.world(faults=[ff.fault(command="--version", raw=raw)]))
+    assert run("--version").stdout == "forgectl banana\n"
+
+
+def test_version_honors_a_sleep_fault(fake_tools: Toolbox) -> None:
+    ff.install(fake_tools, ff.world(faults=[ff.fault(command="--version", sleep=0.5)]))
+    started = time.monotonic()
+    result = run("--version")
+    assert result.stdout == f"forgectl {ff.VERSION}\n"
+    assert 0.4 <= time.monotonic() - started < 20
+
+
+def test_version_honors_a_hang_fault_and_nth(fake_tools: Toolbox) -> None:
+    scenario = ff.world(faults=[ff.fault(command="--version", nth=2, hang=True)])
+    scenario["max_hang_seconds"] = 0.3
+    ff.install(fake_tools, scenario)
+    assert run("--version").returncode == 0
+    assert run("--version").returncode == 124
+
+
+# --- harness errors are never forgectl exit codes -------------------------------------------
+
+
+def _write_raw_scenario(tool: FakeTool, text: str) -> None:
+    (tool.state_dir / "scenario.json").write_text(text, encoding="utf-8")
+
+
+def _bad_fault(**fields: Any) -> dict[str, Any]:
+    return {"hosts": {GH: ff.host()}, "faults": [{"when": {"command": "whoami"}, **fields}]}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        [],
+        "text",
+        {"hosts": []},
+        {"hosts": {GH: {"login": "x"}}},  # no backend
+        {"hosts": {GH: {"backend": "bitbucket"}}},
+        {"hosts": {GH: ff.host()}, "faults": {}},
+        _bad_fault(error={"code": "no_such_code"}),
+        _bad_fault(error={"message": "no code"}),
+        _bad_fault(error={"code": "refused", "message": "no reason"}),
+        _bad_fault(sleep="fast"),
+        _bad_fault(sleep=True),
+        _bad_fault(raw="text"),
+        {"hosts": {GH: ff.host()}, "faults": [{"when": {"nth": "1", "command": "whoami"}}]},
+        {"hosts": {GH: ff.host()}, "faults": [{"when": {"nth": [1, "2"]}}]},
+        {"hosts": {GH: ff.host()}, "faults": [{"when": {"nth": []}}]},
+        {"hosts": {GH: ff.host()}, "faults": [{"when": {"nth": True}}]},
+        {"hosts": {GH: ff.host()}, "faults": [{"when": {"colour": "red"}}]},
+        {"hosts": {GH: ff.host()}, "max_hang_seconds": "soon"},
+    ],
+)
+def test_a_bad_scenario_is_a_harness_error_with_exit_99(fake_tools: Toolbox, scenario: Any) -> None:
+    tool = ff.install(fake_tools, ff.world())
+    _write_raw_scenario(tool, json.dumps(scenario))
+    result = run("--json", "whoami")
+    assert result.returncode == 99
+    assert result.stdout == ""
+    assert result.stderr.startswith("fake forgectl: harness error: ")
+
+
+def test_an_unparseable_scenario_file_is_a_harness_error(fake_tools: Toolbox) -> None:
+    tool = ff.install(fake_tools, ff.world())
+    _write_raw_scenario(tool, "{not json")
+    result = run("--json", "whoami")
+    assert result.returncode == 99
+    assert result.stderr.startswith("fake forgectl: harness error: ")
+
+
+def test_a_valid_scenario_with_every_fault_key_is_accepted(fake_tools: Toolbox) -> None:
+    faults = [
+        ff.fault(command="show", nth=[1, 2], sleep=0, error=ff.error("refused", reason="x")),
+        ff.fault(command="whoami", raw={"stdout": "x"}),
+    ]
+    ff.install(fake_tools, ff.world(faults=faults))
+    assert run("--version").returncode == 0
+
+
+# --- surplus positionals --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("args", "extra"),
+    [
+        (("--json", "prs", "--author", "me", "extra"), "extra"),
+        (("--json", "prs", "--author", "me", "a", "b"), "a b"),
+        (("--json", "whoami", "extra"), "extra"),
+        (("--json", "show", PR7, "extra"), "extra"),
+        (("--json", "snapshot", PR7, "x", "y"), "x y"),
+        (("--json", "files", PR7, "extra"), "extra"),
+    ],
+)
+def test_surplus_positionals_are_unrecognized_arguments(
+    two_hosts: FakeTool, args: Sequence[str], extra: str
+) -> None:
+    result = run(*args)
+    assert result.returncode == 2
+    assert doc(result)["error"]["code"] == "usage"
+    assert doc(result)["error"]["message"] == f"unrecognized arguments: {extra}"
+
+
+def test_an_invalid_pr_is_reported_before_surplus_arguments(two_hosts: FakeTool) -> None:
+    result = run("--json", "show", "nonsense", "extra")
+    assert doc(result)["error"]["code"] == "invalid_pr"
+
+
+# --- durations and times --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--updated-since", "2026-13-45T00:00:00Z"),
+        ("--updated-since", "2026-02-30T00:00:00Z"),
+        ("--updated-since", "2026-10-01T25:00:00+00:00"),
+        ("--updated-since", "0"),
+        ("--updated-since", "0s"),
+        ("--updated-since", "0.0d"),
+        ("--updated-since", "36501d"),
+        ("--updated-since", "99999999999999999999d"),
+        ("--timeout", "0"),
+        ("--timeout", "0ms"),
+        ("--timeout", "36501d"),
+    ],
+)
+def test_impossible_times_and_non_positive_or_huge_durations_are_usage_errors(
+    two_hosts: FakeTool, args: tuple[str, str]
+) -> None:
+    result = run("--json", "prs", "--host", GH, "--author", "me", *args)
+    assert result.returncode == 2
+    assert doc(result)["error"]["code"] == "usage"
+    assert "Traceback" not in result.stderr
+    assert_valid(doc(result), "forgectl", "cli/error")
+
+
+@pytest.mark.parametrize("value", ["36500d", "0.5", "1ms", "2026-10-01T00:00:00.5Z"])
+def test_the_edge_of_the_allowed_durations_and_times_is_accepted(
+    two_hosts: FakeTool, value: str
+) -> None:
+    base = ("--json", "prs", "--host", GH, "--author", "me")
+    assert run(*base, "--updated-since", value).returncode == 0
+    if "T" not in value:
+        assert run("--json", "--timeout", value, "whoami").returncode == 0
+
+
+# --- unmodeled commands accept their real flags ---------------------------------------------
+
+_SHA40 = "a" * 40
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("merge", PR7, "--yes", "--dry-run", "--actor", "human:me", "--decision-id", "a",
+         "--decision-id", "b", "--expected-head", _SHA40, "--expected-base", "main",
+         "--method", "squash", "--override-escalation", "--auto", "--override-blocks"),
+        ("review", PR7, "--file", "-", "--allow-self", "--dedupe-key", "k", "--yes"),
+        ("comment", PR7, "--body-file", "-", "--dedupe-key", "k", "--dry-run"),
+        ("reply", PR7, "--to", "gh:ic:x", "--body-file", "-", "--actor", "auto:rw"),
+        ("resolve", PR7, "--thread", "gh:rt:x", "--yes"),
+        ("unresolve", PR7, "--thread", "gh:rt:x"),
+        ("approve", PR7, "--expected-head", _SHA40, "--allow-self", "--body-file", "f"),
+        ("compare", PR7, "--from", _SHA40, "--to", _SHA40, "--no-diff"),
+        ("snapshots", PR7, "--bulk-only", "--lookup"),
+        ("snapshots", "-"),
+        ("diff", PR7), ("comments", PR7), ("reviews", PR7), ("ci", PR7),
+        ("access", "github.com/acme/widgets", "bob"),
+        ("poll",),
+        ("browse", "--focus", PR7, "--interval", "0", "--result-file", "out"),
+        ("export", "--since", "1d"),
+    ],
+)  # fmt: skip
+def test_an_unmodeled_command_with_its_real_flags_exits_99_not_2(
+    two_hosts: FakeTool, args: tuple[str, ...]
+) -> None:
+    result = run("--json", *args)
+    assert result.returncode == 99, result.stderr
+    assert "not modeled" in result.stderr
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "args",
+    [("--help",), ("-h",), ("show", "--help"), ("prs", "-h"), ("--json", "merge", PR7, "--help")],
+)
+def test_help_is_unmodeled_real_forgectl_prints_help_and_exits_0(
+    two_hosts: FakeTool, args: tuple[str, ...]
+) -> None:
+    result = run(*args)
+    assert result.returncode == 99
+    assert "not modeled" in result.stderr and "--help" in result.stderr
+
+
+def test_write_flags_are_still_wrong_before_the_command_and_not_repeatable(
+    two_hosts: FakeTool,
+) -> None:
+    assert run("--yes", "merge", PR7).returncode == 2
+    assert run("merge", PR7, "--actor", "a", "--actor", "b").returncode == 2
+    assert run("merge", PR7, "--yes", "--yes").returncode == 2
+    assert run("whoami", "--yes").returncode == 2  # a write flag of another command
+
+
+# --- order of checks: PR grammar before the config ------------------------------------------
+
+
+def test_an_invalid_pr_is_reported_before_a_missing_config(
+    two_hosts: FakeTool, tmp_path: Path
+) -> None:
+    result = run("--json", "--config", str(tmp_path / "none.toml"), "show", "nonsense")
+    assert result.returncode == 2
+    assert doc(result)["error"]["code"] == "invalid_pr"
+
+
+def test_config_invalid_names_the_absolute_path_of_the_config_file(
+    two_hosts: FakeTool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = run("--json", "--config", "rel/none.toml", "show", PR7)
+    error = doc(result)["error"]
+    assert error["code"] == "config_invalid"
+    assert error["details"] == {"key": str(tmp_path / "rel" / "none.toml")}
+    assert_valid(doc(result), "forgectl", "cli/error")
+
+
+# --- prs logins follow the declared host's grammar -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("args", "bad"),
+    [
+        (("--host", GH, "--author", "a.b"), "github"),
+        (("--host", GH, "--review-requested-from", "a.b"), "github"),
+        (("--repo", "github.com/acme/widgets", "--author", "a.b"), "github"),
+        (("--host", GL, "--author", "a[bot]"), "gitlab"),
+        (("--host", GL, "--review-requested-from", "a[bot]"), "gitlab"),
+    ],
+)
+def test_a_login_invalid_for_the_hosts_backend_is_a_usage_error(
+    two_hosts: FakeTool, args: tuple[str, ...], bad: str
+) -> None:
+    result = run("--json", "prs", *args)
+    assert result.returncode == 2
+    assert doc(result)["error"]["code"] == "usage"
+    assert f"not a valid {bad} login" in doc(result)["error"]["message"]
+
+
+def test_a_login_valid_for_the_hosts_backend_or_me_is_accepted(two_hosts: FakeTool) -> None:
+    assert run("--json", "prs", "--host", GL, "--author", "a.b").returncode == 0
+    assert run("--json", "prs", "--host", GH, "--author", "a[bot]").returncode == 0
+    assert run("--json", "prs", "--host", GH, "--author", "me").returncode == 0
+
+
+def test_without_a_repo_or_host_the_union_grammar_stands(two_hosts: FakeTool) -> None:
+    assert run("--json", "prs", "--author", "a.b").returncode == 0
+
+
+def test_an_unknown_host_is_refused_before_the_login_is_checked(two_hosts: FakeTool) -> None:
+    result = run("--json", "prs", "--host", "evil.example", "--author", "a.b")
+    assert result.returncode == 20

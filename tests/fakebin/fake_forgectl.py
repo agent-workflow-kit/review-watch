@@ -6,16 +6,22 @@ only; never reads the network, a real forge or anything outside ``<state_dir>``.
 
 Modeled: ``--version``, ``prs``, ``show``, ``snapshot``, ``files``, ``whoami``, the global
 flags, the PR grammar, the error envelope, exit codes and signal behavior. Any other command
-exits 99 with a line on stderr (a test bug, never a forgectl exit code). The scenario format is
-documented in ``tests/fakes_forgectl.py``.
+exits 99 with a line on stderr (a test bug, never a forgectl exit code); the other commands
+accept their real flags (so a call with ``--yes``, ``--expected-head`` and so on is still 99, not
+a usage error). ``--help`` and ``-h`` are unmodeled too: real forgectl prints help and exits 0, the
+fake exits 99. A harness error (a bad scenario, a bug in the fake) prints
+``fake forgectl: harness error: ...`` and exits 99, never a forgectl exit code. The scenario
+format is documented in ``tests/fakes_forgectl.py``.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta
 from typing import Any, NoReturn
 
@@ -48,17 +54,44 @@ OTHER_COMMANDS = (
     "merge", "review", "comment", "reply", "resolve", "unresolve", "approve", "browse", "export",
 )  # fmt: skip
 MODELED = ("prs", "show", "snapshot", "files", "whoami")
+MAX_DURATION_SECONDS = 100 * 365 * 86400.0  # surface.py: now - duration can never overflow
 
 GLOBAL_FLAGS = ("--json", "--verbose", "--quiet")
 GLOBAL_VALUES = ("--config", "--timeout")
+# Per command, from forgectl v0.56.2 surface.py. The unmodeled commands accept their real flags
+# so that they exit 99 (not modeled) rather than 2 (usage). The write flags are not global: before
+# the command they are a usage error, as in forgectl.
+_WRITE_FLAGS = ("--yes", "--dry-run", "--override-escalation")
+_WRITE_VALUES = ("--actor", "--decision-id")
+REPEATABLE_VALUES = ("--decision-id",)
 COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "prs": ("--draft", "--no-draft", "--default-query"),
     "snapshot": ("--no-bodies",),
+    "snapshots": ("--bulk-only", "--lookup"),
+    "compare": ("--no-diff",),
+    "merge": ("--auto", "--override-blocks", *_WRITE_FLAGS),
+    "review": ("--allow-self", *_WRITE_FLAGS),
+    "comment": _WRITE_FLAGS,
+    "reply": _WRITE_FLAGS,
+    "resolve": _WRITE_FLAGS,
+    "unresolve": _WRITE_FLAGS,
+    "approve": ("--allow-self", *_WRITE_FLAGS),
 }
 COMMAND_VALUES: dict[str, tuple[str, ...]] = {
     "prs": ("--repo", "--host", "--author", "--review-requested-from", "--state",
             "--updated-since", "--limit", "--query"),
     "whoami": ("--host",),
+    "compare": ("--from", "--to"),
+    "merge": ("--expected-head", "--expected-base", "--method", *_WRITE_VALUES),
+    "review": ("--file", "--expected-head", "--expected-base", "--dedupe-key", *_WRITE_VALUES),
+    "comment": ("--body-file", "--dedupe-key", *_WRITE_VALUES),
+    "reply": ("--to", "--body-file", "--dedupe-key", *_WRITE_VALUES),
+    "resolve": ("--thread", *_WRITE_VALUES),
+    "unresolve": ("--thread", *_WRITE_VALUES),
+    "approve": ("--expected-head", "--expected-base", "--body-file", "--dedupe-key",
+                *_WRITE_VALUES),
+    "browse": ("--focus", "--interval", "--result-file"),
+    "export": ("--since",),
 }  # fmt: skip
 PR_COMMANDS = ("show", "snapshot", "files")
 
@@ -163,6 +196,7 @@ class Args:
         self.values: dict[str, str] = {}
         self.positional: list[str] = []
         self.version = False
+        self.help = False
 
 
 def parse(argv: list[str]) -> Args:
@@ -177,6 +211,9 @@ def parse(argv: list[str]) -> Args:
         if tok == "--":
             args.positional.extend(argv[i:])
             break
+        if tok in ("--help", "-h"):
+            args.help = True  # forgectl prints help and exits 0; the fake never models that
+            return args
         if tok.startswith("--"):
             name, eq, inline = tok.partition("=")
             flags = GLOBAL_FLAGS + COMMAND_FLAGS.get(args.command or "", ())
@@ -194,7 +231,7 @@ def parse(argv: list[str]) -> Args:
                 seen.add(name)
                 args.flags.add(name)
             elif name in values:
-                if name in seen:
+                if name in seen and name not in REPEATABLE_VALUES:
                     raise usage(f"argument {name}: not allowed twice")
                 seen.add(name)
                 if eq:
@@ -226,14 +263,30 @@ def parse(argv: list[str]) -> Args:
 
 
 def duration(value: str) -> float:
+    """A positive number of seconds, at most 100 years (surface.py ``duration``)."""
     m = _DURATION.fullmatch(value)
-    if not m:
-        raise usage(f"not a duration: {value!r}")
-    return float(m.group(1)) * _UNIT[m.group(2)]
+    seconds = float(m.group(1)) * _UNIT[m.group(2)] if m else math.nan
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise usage(
+            f"not a positive duration (seconds, or a number with ms, s, m, h or d): {value!r}"
+        )
+    if seconds > MAX_DURATION_SECONDS:
+        raise usage(f"longer than 100 years: {value!r}")
+    return seconds
 
 
 def instant(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.upper())
+
+
+def time_or_duration(value: str) -> datetime | float:
+    """RFC 3339 with an offset (a real time), or a duration (surface.py ``time_or_duration``)."""
+    if _RFC3339.fullmatch(value):
+        try:
+            return instant(value)
+        except ValueError:
+            raise usage(f"not a real RFC 3339 time: {value!r}") from None
+    return duration(value)
 
 
 def parse_host(value: str) -> str:
@@ -247,6 +300,14 @@ def parse_login(value: str) -> str:
         raise usage("`me` is reserved; write it as `me`")
     if value != "me" and not (_LOGIN_GH.fullmatch(value) or _LOGIN_GL.fullmatch(value)):
         raise usage(f"not a login: {value!r}")
+    return value
+
+
+def bind_login(value: str, backend: str) -> str:
+    """The login under one backend's grammar (identifiers.py ``bind_login``); ``me`` passes."""
+    pattern = _LOGIN_GH if backend == "github" else _LOGIN_GL
+    if value != "me" and not pattern.fullmatch(value):
+        raise usage(f"not a valid {backend} login: {value!r}")
     return value
 
 
@@ -383,12 +444,8 @@ def cmd_prs(world: World, args: Args) -> dict[str, Any]:
         limit = int(v["--limit"])
     since = None
     if "--updated-since" in v:
-        text = v["--updated-since"]
-        since = (
-            instant(text)
-            if _RFC3339.fullmatch(text)
-            else world.now - timedelta(seconds=duration(text))
-        )
+        parsed = time_or_duration(v["--updated-since"])
+        since = parsed if isinstance(parsed, datetime) else world.now - timedelta(seconds=parsed)
     if "--timeout" in v:
         duration(v["--timeout"])
 
@@ -400,6 +457,10 @@ def cmd_prs(world: World, args: Args) -> dict[str, Any]:
         hosts = sorted(h for h, e in world.hosts.items() if e.get("in_scope", True))
     for host in hosts:
         world.check_host(host)
+    if repo is not None or host_flag is not None:  # no repo or host: the union grammar stands
+        for login in (author, requested):
+            if login is not None:
+                bind_login(login, world.hosts[hosts[0]]["backend"])
 
     queried = list(hosts)
     failures: list[tuple[str, dict[str, Any]]] = []
@@ -510,9 +571,16 @@ def cmd_whoami(world: World, args: Args) -> dict[str, Any]:
 
 
 def pr_arg(args: Args) -> PrRef:
-    if len(args.positional) != 1:
+    if not args.positional:
         raise usage("the following arguments are required: pr")
-    return parse_pr(args.positional[0])
+    ref = parse_pr(args.positional[0])  # an invalid PR is reported before surplus arguments
+    check_no_extra(args.positional[1:])
+    return ref
+
+
+def check_no_extra(extra: list[str]) -> None:
+    if extra:
+        raise usage(f"unrecognized arguments: {' '.join(extra)}")
 
 
 def fail_from(spec: dict[str, Any]) -> Fail:
@@ -561,10 +629,68 @@ def wants_json(argv: list[str]) -> bool:
     return any(a == "--json" or a.startswith("--json=") for a in head)
 
 
-def main(argv: list[str]) -> int:
+def validate_scenario(scenario: dict[str, Any]) -> None:
+    """Reject a scenario the fake cannot honor, as a harness error (never a forgectl exit)."""
+
+    def number(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    def whole(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    hosts = scenario.get("hosts", {})
+    if not isinstance(hosts, dict):
+        raise ValueError("scenario hosts must be an object")
+    for name, entry in hosts.items():
+        if not isinstance(entry, dict) or entry.get("backend") not in ("github", "gitlab"):
+            raise ValueError(f"scenario host {name!r} needs backend github or gitlab")
+    faults = scenario.get("faults", [])
+    if not isinstance(faults, list):
+        raise ValueError("scenario faults must be a list")
+    for n, fault in enumerate(faults):
+        if not isinstance(fault, dict) or not isinstance(fault.get("when", {}), dict):
+            raise ValueError(f"scenario fault {n} must be an object with an object `when`")
+        when = fault.get("when", {})
+        if unknown := set(when) - {"command", "host", "pr", "nth"}:
+            raise ValueError(f"scenario fault {n}: unknown `when` keys {sorted(unknown)}")
+        nth = when.get("nth")
+        if nth is not None and not (
+            whole(nth) or (isinstance(nth, list) and nth and all(whole(x) for x in nth))
+        ):
+            raise ValueError(f"scenario fault {n}: nth must be an integer or a list of integers")
+        if "sleep" in fault and not number(fault["sleep"]):
+            raise ValueError(f"scenario fault {n}: sleep must be a number of seconds")
+        if "raw" in fault and not isinstance(fault["raw"], dict):
+            raise ValueError(f"scenario fault {n}: raw must be an object")
+        if "error" in fault:
+            spec = fault["error"]
+            if not isinstance(spec, dict) or spec.get("code") not in EXIT_BY_CODE:
+                raise ValueError(f"scenario fault {n}: error needs a known code")
+            if spec["code"] == "refused" and not spec.get("reason"):
+                raise ValueError(f"scenario fault {n}: a refused error needs a reason")
+    for key in ("max_hang_seconds",):
+        if key in scenario and not number(scenario[key]):
+            raise ValueError(f"scenario {key} must be a number")
+
+
+def apply_fault(run: fakecommon.FakeRun, fault: dict[str, Any]) -> int | None:
+    """Do what a matching fault says: sleep, then hang, answer raw (its exit code) or raise."""
+    if "sleep" in fault:
+        time.sleep(min(float(fault["sleep"]), 60.0))
+    if fault.get("hang"):
+        run.hang()
+    if "raw" in fault:
+        return fakecommon.run_raw(fault["raw"])
+    if "error" in fault:
+        raise fail_from(fault["error"])
+    return None
+
+
+def run_main(argv: list[str]) -> int:
     state_dir, rest = argv[0], argv[1:]
     run = fakecommon.FakeRun(PROG, state_dir, rest)
     scenario = run.scenario
+    validate_scenario(scenario)
     json_mode = wants_json(rest)
     args: Args | None = None
     pr_text = host_text = None
@@ -574,34 +700,36 @@ def main(argv: list[str]) -> int:
         json_mode = args.json
         if args.version:
             run.record(command="--version")
+            fault = run.matching_fault(command="--version")
+            if fault is not None and (code := apply_fault(run, fault)) is not None:
+                return code
             fakecommon.write_text(
                 sys.stdout, f"{PROG} {scenario.get('version', DEFAULT_VERSION)}\n"
             )
             return 0
-        if "--config" in args.values and not os.path.exists(args.values["--config"]):
-            raise Fail("config_invalid", "the config file does not exist",
-                       details={"key": "--config"})  # fmt: skip
-        world = World(scenario)
-        if args.command in PR_COMMANDS:
+        if args.help:
+            run.record(command=args.command)
+            return not_modeled("--help (real forgectl prints help and exits 0)")
+        if args.command in PR_COMMANDS:  # the PR grammar comes before the config is read
             ref = pr_arg(args)
             host_text, pr_text = ref.host, ref.text()
         else:
+            if args.command in ("prs", "whoami"):
+                check_no_extra(args.positional)
             host_text = args.values.get("--host")
+        if "--config" in args.values and not os.path.exists(args.values["--config"]):
+            raise Fail(
+                "config_invalid",
+                "the config file does not exist",
+                details={"key": os.path.abspath(args.values["--config"])},
+            )
+        world = World(scenario)
         run.record(command=args.command, pr=pr_text, host=host_text)
         if args.command not in MODELED:
             return not_modeled(f"command {args.command}")
         fault = run.matching_fault(command=args.command, pr=pr_text, host=host_text)
-        if fault is not None:
-            if "sleep" in fault:
-                import time
-
-                time.sleep(min(float(fault["sleep"]), 60.0))
-            if fault.get("hang"):
-                run.hang()
-            if "raw" in fault:
-                return fakecommon.run_raw(fault["raw"])
-            if "error" in fault:
-                raise fail_from(fault["error"])
+        if fault is not None and (code := apply_fault(run, fault)) is not None:
+            return code
         if args.command == "prs":
             result = cmd_prs(world, args)
         elif args.command == "whoami":
@@ -624,6 +752,18 @@ def main(argv: list[str]) -> int:
         if args is None or run.seq == 0:
             run.record(command=None if args is None else args.command, pr=pr_text, host=host_text)
         return report(err, json_mode)
+
+
+def main(argv: list[str]) -> int:
+    """``run_main``, with any failure of the fake itself reported as exit 99 (never as a
+    forgectl error: exit 1 is ``internal``)."""
+    try:
+        return run_main(argv)
+    except Exception as exc:  # noqa: BLE001 - everything that is not a forgectl error
+        fakecommon.write_text(
+            sys.stderr, f"fake forgectl: harness error: {type(exc).__name__}: {exc}\n"
+        )
+        return NOT_MODELED
 
 
 def entry() -> NoReturn:

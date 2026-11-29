@@ -116,7 +116,7 @@ def fake_tools_with_system_path(
 
 def _program_basename(arg: object) -> str | None:
     if isinstance(arg, (str, bytes, os.PathLike)):
-        return Path(os.fsdecode(arg)).name
+        return Path(os.fsdecode(arg)).name.lower()
     return None
 
 
@@ -136,7 +136,7 @@ def _scan_text(text: str) -> str | None:
         words = text.split()
     for word in words:
         for piece in _COMMAND_SEPARATORS.split(word):
-            name = Path(piece).name if piece else None
+            name = Path(piece).name.lower() if piece else None
             if name in STATE_CHANGING_TOOLS:
                 return name
     return None

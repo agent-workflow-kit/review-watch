@@ -7,7 +7,7 @@ run time.
 
 - `defs.json`, `cli/{prs,show,snapshot,files,whoami,error}.json`: the schemas of the commands
   review-watch calls (`prs`, `show`, `snapshot`, `files`, `whoami`) and the error envelope.
-- `golden/`: real forgectl outputs (`tests/golden/<command>/<name>.json` at the tag) that the
+- `golden/`: real forgectl outputs (`tests/golden/...` at the tag, GitHub and GitLab) that the
   fake must reproduce from an equivalent scenario.
 - `PIN.json`: the tag, the commit, and for each file its source path and SHA-256.
 
