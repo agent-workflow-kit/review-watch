@@ -17,8 +17,9 @@ Failing closed: a clock that steps back (or forward and back) can only *raise* t
 event stamps never move back (the writer takes the later of the clock and the item's newest
 stamp); an unusable zone or day computation holds the round rather than admitting it.
 
-The count reads the event log: todo(#35): refuse or clamp ``retention.log`` and ``prune
---older-than`` below 2 days, the daily limit counts from events.
+The count reads the event log: ``prune`` never deletes an item, event or log record younger than
+2 days (``prune.MIN_EVENT_AGE``), clamping ``retention.log``, ``retention.closed`` and
+``--older-than`` with a warning, so pruning cannot lower the count.
 
 Seams: :meth:`DailyLimit.admit` is the ``admit`` callable of
 :class:`~review_watch.launch.Launcher` (called under the ``launch-slot`` lease, so two launches

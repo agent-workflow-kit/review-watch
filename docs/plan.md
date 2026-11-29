@@ -36,6 +36,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `rounds` | 3 | round creation, the state machine and its compare-and-set transitions, the round cap, the `pre-round` seam (on `items` and `leases`); the daily limit, retries and staleness are added by their own issues |
 | `launch` | 3 | jobsctl submission, inline `review-run run --no-wait` starts, capacity |
 | `start` | 3 | the start step of the cycle: which items get a round, the creation facts and tier, `Rounds.create` with the hook and the attentions |
+| `prune`, `export` | 6 | `prune` (items, blobs, events, `ob:*` and `veto:*` meta, log records, `tmp/`; clamps below 2 days) and `export` (validated, rebuilt audit and log records) |
 | `logsync` | 3 | copies the per-item `events` mirror into `log.jsonl` with a cursor |
 | `staleness` | 3 | staleness from a PR read (stale, restored, queued head refresh) and the settlement of the jobs and runs of rounds closed with their PR |
 | `dailylimit` | 3 | the daily limit: the count of first launches per local day, the `admit` hold, the `queue_reason` recompute and the day's `post-attention` (on `rounds`, `hooks`) |
