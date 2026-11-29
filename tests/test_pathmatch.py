@@ -511,13 +511,24 @@ def test_non_str_paths_raise_invalid_path(value: object) -> None:
 
 def test_hand_built_glob_with_inconsistent_segments_is_refused() -> None:
     with pytest.raises(ValueError):
-        pm.Glob("a/b", ("a", "c"), False)
+        pm.Glob("a/b", ("a", "c"), False, False)
     with pytest.raises(ValueError):
-        pm.Glob("a[b]", ("a[b]",), False)
+        pm.Glob("a[b]", ("a[b]",), False, False)
     with pytest.raises(ValueError):
-        pm.Glob("A/b", ("A", "b"), True)  # fold=True needs folded segments
-    assert pm.Glob("A/b", ("a", "b"), True).matches("a/b")  # a consistent one is accepted
-    assert pm.Glob("a", ("**", "a"), False).matches("x/a")
+        pm.Glob("A/b", ("A", "b"), True, False)  # fold=True needs folded segments
+    assert pm.Glob("A/b", ("a", "b"), True, False).matches("a/b")  # a consistent one is accepted
+    assert pm.Glob("a", ("**", "a"), False, True).matches("x/a")
+
+
+def test_hand_built_glob_must_agree_with_its_any_depth_flag() -> None:
+    with pytest.raises(ValueError):
+        pm.Glob("a", ("**", "a"), False, False)  # a prefix needs any_depth=True
+    with pytest.raises(ValueError):
+        pm.Glob("a", ("a",), False, True)  # any_depth=True needs the prefix
+    with pytest.raises(ValueError):
+        pm.Glob("a/b", ("**", "a", "b"), False, True)  # no prefix for a pattern with "/"
+    assert not pm.compile_repo_id("a").matches("x/a")
+    assert pm.compile_veto("a").matches("x/a")
 
 
 def test_triple_star_message_is_precise() -> None:

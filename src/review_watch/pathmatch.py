@@ -163,15 +163,15 @@ class Glob:
     pattern: str
     segments: tuple[str, ...]
     fold: bool
+    any_depth: bool
 
     def __post_init__(self) -> None:
         validate_glob(self.pattern)
         text = self.pattern.translate(_FOLD) if self.fold else self.pattern
-        base = tuple(text.split("/"))
-        allowed = [base]
-        if "/" not in self.pattern:
-            allowed.append((_DOUBLE, *base))
-        if self.segments not in allowed:
+        expected = tuple(text.split("/"))
+        if self.any_depth and "/" not in self.pattern:
+            expected = (_DOUBLE, *expected)
+        if self.segments != expected:
             raise ValueError("segments do not match the pattern and fold flag")
 
     def matches(self, path: str) -> bool:
@@ -226,7 +226,7 @@ def compile_glob(
     segments = tuple(text.split("/"))
     if any_depth and "/" not in pattern:
         segments = (_DOUBLE, *segments)
-    return Glob(pattern, segments, fold)
+    return Glob(pattern, segments, fold, any_depth)
 
 
 def compile_veto(pattern: str) -> Glob:
