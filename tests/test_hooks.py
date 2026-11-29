@@ -217,7 +217,8 @@ def test_config_blank_command_is_refused() -> None:
 def test_payload_keys_equal_the_schemas() -> None:
     for name in hooks.HOOK_NAMES:
         schema = schema_helpers.load_schema(f"hooks/{name}")
-        assert set(schema["properties"]) == hooks.PAYLOAD_KEYS[name]
+        optional = {"text"} if name in hooks.POST_HOOKS else set()  # #47, added at delivery
+        assert set(schema["properties"]) == hooks.PAYLOAD_KEYS[name] | optional
         assert set(schema["required"]) == hooks.PAYLOAD_KEYS[name]
     assert set(hooks.ATTENTION_DETAIL_KEYS) == set(
         schema_helpers.load_schema("hooks/post-attention")["properties"]["details"]["properties"]
@@ -1537,3 +1538,261 @@ def test_reconcile_skips_a_bad_candidate_with_a_warning_and_continues(
 
 def tmp_path_log(root: Path) -> LogWriter:
     return LogWriter(root)
+
+
+# --- notification templates (#47, D-25) ----------------------------------------------------------
+
+DRAFT_TEMPLATE = "draft {{pr}} r{{n}} t{{tier}}"
+
+
+def tap(tmp_path: Path, name: str = "tap") -> tuple[str, Path]:
+    """A hook that appends its raw stdin, its argv and its environment (JSON lines) to a file."""
+    out = tmp_path / f"{name}.out"
+    cmd = script(
+        tmp_path,
+        f"""
+raw = sys.stdin.read()
+rec = {{"raw": raw, "argv": sys.argv, "env": dict(os.environ)}}
+open({str(out)!r}, "a").write(json.dumps(rec) + "\\n")
+""",
+        f"{name}.py",
+    )
+    return cmd, out
+
+
+def taps(out: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in recorder_lines(out)]
+
+
+def enqueue_mutated_draft(db: Store, **changes: Any) -> str:
+    """A post-draft row whose stored body holds ``changes`` (the delivery pass does not re-check
+    field grammars, so this is how a value outside the renderer's character set gets there)."""
+    item_id = mk_item(db)
+    rid = mk_round(db, item_id)
+    row = it.Items(db).get(item_id)
+    rnd = rz.Rounds(db, lz.Leases(db), it.Items(db)).get(rid)
+    body = hooks.post_draft_body(
+        row, rnd, draft_id=DRAFT, verdict="comment", severity_counts=None, coverage_status=None
+    )
+    body.update(changes)
+    return db.enqueue_outbox(item_id, "post-draft", body, round_id=rid)
+
+
+def warnings_of(root: Path) -> list[dict[str, Any]]:
+    return [r for r in read_log(root).records if r["event"] == "warning"]
+
+
+def test_without_a_template_the_payload_is_the_0x_bytes(
+    db: Store, leases: lz.Leases, tmp_path: Path
+) -> None:
+    ids = seed_drafts(db)
+    cmd, out = tap(tmp_path)
+    stored = dict(db.pending_outbox(10)[0].payload, event_id=ids[0])
+    deliverer(db, leases, hook_set(spec(cmd)), templates={}).run()
+    expected = json.dumps(stored, ensure_ascii=True, separators=(",", ":")) + "\n"
+    (seen,) = taps(out)
+    assert seen["raw"] == expected
+    assert "text" not in json.loads(seen["raw"])
+
+
+def test_a_template_adds_text_to_every_entry_of_its_hook_only(
+    db: Store, leases: lz.Leases, tmp_path: Path
+) -> None:
+    ids = seed_drafts(db)
+    attention = hooks.enqueue_attention(db, rz.Attention("round_limit", "item", mk_item(db, 5)))
+    c1, o1 = tap(tmp_path, "one")
+    c2, o2 = tap(tmp_path, "two")
+    c3, o3 = tap(tmp_path, "three")
+    hs = hook_set(spec(c1), spec(c2, is_async=True), spec(c3, name="post-attention"))
+    deliverer(db, leases, hs, templates={"post-draft": DRAFT_TEMPLATE}).run()
+    for out in (o1, o2):
+        (seen,) = taps(out)
+        doc = json.loads(seen["raw"])
+        assert doc["text"] == f"draft {REPO}#1 r1 t1" and doc["event_id"] == ids[0]
+        assert schema_helpers.errors(doc, "hooks/post-draft") == []
+    (other,) = taps(o3)
+    assert json.loads(other["raw"])["event_id"] == attention
+    assert "text" not in json.loads(other["raw"])
+
+
+def test_the_text_is_in_no_argv_env_outbox_row_or_log(
+    db: Store, leases: lz.Leases, root: Path, tmp_path: Path
+) -> None:
+    seed_drafts(db)
+    cmd, out = tap(tmp_path)
+    failing = script(tmp_path, "sys.stdin.read(); sys.exit(3)", "fail.py")
+    recorder = hooks.HookRecorder(db, LogWriter(root))
+    d = deliverer(
+        db,
+        leases,
+        hook_set(spec(cmd), spec(failing)),
+        recorder=recorder,
+        templates={"post-draft": "UNIQUE-{{head_sha}}-TEXT"},
+    )
+    assert d.run().failed == 1  # the row stays queued: inspect it
+    needle = "UNIQUE-" + SHA + "-TEXT"
+    (seen,) = taps(out)
+    assert needle in seen["raw"]
+    assert needle not in json.dumps(seen["argv"]) and needle not in json.dumps(seen["env"])
+    assert all("text" not in e.payload for e in db.pending_outbox(10))
+    tables = [r[0] for r in db.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    dump = "".join(
+        json.dumps(
+            [tuple(r) for r in db.conn.execute(f"SELECT * FROM {t}").fetchall()], default=str
+        )
+        for t in tables
+    )
+    assert needle not in dump
+    for name in ("log.jsonl", "audit.jsonl"):
+        path = root / name
+        assert not path.exists() or needle not in path.read_text()
+
+
+def test_a_charset_failure_sends_the_default_text_and_warns_once(
+    db: Store, leases: lz.Leases, root: Path, tmp_path: Path
+) -> None:
+    ev = enqueue_mutated_draft(db, repo="a b")
+    cmd, out = tap(tmp_path)
+    recorder = hooks.HookRecorder(writer=LogWriter(root))
+    d = deliverer(
+        db, leases, hook_set(spec(cmd), spec(cmd)), recorder=recorder,
+        templates={"post-draft": "{{repo}}"},
+    )  # fmt: skip
+    report = d.run()
+    assert report.delivered == 1 and report.failed == 0 and db.pending_outbox(10) == []
+    docs = [json.loads(s["raw"]) for s in taps(out)]
+    assert len(docs) == 2 and {d_["event_id"] for d_ in docs} == {ev}
+    assert (
+        docs[0]["text"]
+        == f"review-watch: draft ready on {REPO}#1 (round 1, tier 1, verdict comment)"
+    )
+    (warn,) = warnings_of(root)  # once per event and attempt, not per entry
+    assert warn["code"] == "template_fallback" and warn["key"] == "post-draft:charset"
+
+
+def test_a_result_over_the_cap_falls_back_with_too_long(
+    db: Store, leases: lz.Leases, root: Path, tmp_path: Path
+) -> None:
+    enqueue_mutated_draft(db, repo="h.example/" + "a" * 200)
+    cmd, out = tap(tmp_path)
+    d = deliverer(
+        db, leases, hook_set(spec(cmd)), recorder=hooks.HookRecorder(writer=LogWriter(root)),
+        templates={"post-draft": "{{repo}}" * 32},
+    )  # fmt: skip
+    assert d.run().delivered == 1
+    assert json.loads(taps(out)[0]["raw"])["text"].startswith("review-watch: draft ready")
+    assert [w["key"] for w in warnings_of(root)] == ["post-draft:too_long"]
+
+
+def test_a_failing_default_sends_null_text_and_still_delivers(
+    db: Store, leases: lz.Leases, root: Path, tmp_path: Path
+) -> None:
+    enqueue_mutated_draft(db, pr="a b")
+    cmd, out = tap(tmp_path)
+    d = deliverer(
+        db, leases, hook_set(spec(cmd)), recorder=hooks.HookRecorder(writer=LogWriter(root)),
+        templates={"post-draft": "{{pr}}"},
+    )  # fmt: skip
+    assert d.run().delivered == 1
+    doc = json.loads(taps(out)[0]["raw"])
+    assert doc["text"] is None
+    good = {**doc, "pr": f"{REPO}#1", "repo": REPO}  # only the stored values were hostile
+    assert schema_helpers.errors(good, "hooks/post-draft") == []
+    assert [w["key"] for w in warnings_of(root)] == ["post-draft:default_failed"]
+
+
+def test_an_unexpected_render_error_is_an_internal_fallback(
+    db: Store, leases: lz.Leases, root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_drafts(db)
+    cmd, out = tap(tmp_path)
+    real = hooks.noticetext.render
+    calls: list[str] = []
+
+    def flaky(compiled: Any, payload: Any) -> str:
+        calls.append("x")
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return real(compiled, payload)
+
+    monkeypatch.setattr(hooks.noticetext, "render", flaky)
+    d = deliverer(
+        db, leases, hook_set(spec(cmd)), recorder=hooks.HookRecorder(writer=LogWriter(root)),
+        templates={"post-draft": DRAFT_TEMPLATE},
+    )  # fmt: skip
+    assert d.run().delivered == 1
+    assert json.loads(taps(out)[0]["raw"])["text"].startswith("review-watch: draft ready")
+    assert [w["key"] for w in warnings_of(root)] == ["post-draft:internal"]
+
+
+def test_a_retry_renders_again_with_the_same_event_id_and_each_attempt_warns(
+    db: Store, leases: lz.Leases, clock: Clock, root: Path, tmp_path: Path
+) -> None:
+    enqueue_mutated_draft(db, repo="a b")
+    flag = tmp_path / "ok"
+    out = tmp_path / "attempts"
+    cmd = script(
+        tmp_path,
+        f"""
+doc = json.load(sys.stdin)
+open({str(out)!r}, "a").write(json.dumps([doc["event_id"], doc["text"]]) + "\\n")
+sys.exit(0 if os.path.exists({str(flag)!r}) else 1)
+""",
+    )
+    rec = hooks.HookRecorder(writer=LogWriter(root))
+    first = deliverer(
+        db, leases, hook_set(spec(cmd)), recorder=rec, templates={"post-draft": "{{repo}}"}
+    )
+    assert first.run().failed == 1
+    flag.write_text("x")
+    clock.tick(61)
+    # a config change between the attempts: a new template that renders
+    later = deliverer(
+        db, leases, hook_set(spec(cmd)), recorder=rec, templates={"post-draft": "{{event_id}}"}
+    )
+    assert later.run().delivered == 1
+    (a, b) = [json.loads(line) for line in recorder_lines(out)]
+    assert a[0] == b[0] and a[1].startswith("review-watch: ") and b[1] == b[0]
+    assert [w["key"] for w in warnings_of(root)] == ["post-draft:charset"]
+
+
+@pytest.mark.parametrize(
+    "templates",
+    [{"pre-round": "x"}, {"post-draft": "{{reason}}"}, {"post-draft": ""}, {"nope": "x"}],
+)
+def test_the_deliverer_refuses_a_bad_template_map(
+    db: Store, leases: lz.Leases, templates: dict[str, str]
+) -> None:
+    with pytest.raises(hooks.HookConfigError):
+        deliverer(db, leases, hook_set(), templates=templates)
+
+
+def test_text_is_added_for_attention_and_post_post_payloads_too(
+    db: Store, leases: lz.Leases, tmp_path: Path
+) -> None:
+    item_id = mk_item(db)
+    rid = mk_round(db, item_id)
+    hooks.enqueue_attention(db, rz.Attention("escalated", "round", rid, {"kind": "session"}))
+    row = it.Items(db).get(item_id)
+    rnd = rz.Rounds(db, lz.Leases(db), it.Items(db)).get(rid)
+    hooks.enqueue_post_post(
+        db, row, rnd, actor="human:al", decision_ids=[], review_id=None,
+        automatic=False, reanchored=False, edited=False,
+    )  # fmt: skip
+    ca, oa = tap(tmp_path, "att")
+    cp, op = tap(tmp_path, "pp")
+    deliverer(
+        db,
+        leases,
+        hook_set(spec(ca, name="post-attention"), spec(cp, name="post-post")),
+        templates={
+            "post-attention": "{{reason}} {{details.kind}} {{details.waiting}}|",
+            "post-post": "{{actor}} [{{review_id}}] {{edited}}",
+        },
+    ).run()
+    att = json.loads(taps(oa)[0]["raw"])
+    assert att["text"] == "escalated session |"
+    assert schema_helpers.errors(att, "hooks/post-attention") == []
+    post = json.loads(taps(op)[0]["raw"])
+    assert post["text"] == "human:al [] false"
+    assert schema_helpers.errors(post, "hooks/post-post") == []

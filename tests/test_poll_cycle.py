@@ -155,6 +155,19 @@ def test_a_review_request_becomes_a_draft_and_a_hook_fires(world: World) -> None
     assert len(world.hook_events()) == 1  # delivered once
 
 
+def test_the_poll_passes_the_configured_templates_to_the_hook(
+    tmp_path: Path, fake_tools: Toolbox, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "hook-out.jsonl"
+    extra = hook_config(out) + 'templates:\n  post-draft: "draft {{pr}}"\n'
+    world = World(tmp_path, fake_tools, capsys, extra=extra)
+    world.poll()
+    world.finish_run()
+    world.poll()
+    (event,) = world.hook_events()
+    assert event["text"] == f"draft {event['pr']}"
+
+
 def test_a_round_finalized_by_show_is_picked_up_by_the_next_poll(world: World) -> None:
     world.poll()
     world.finish_run()

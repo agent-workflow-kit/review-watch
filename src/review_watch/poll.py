@@ -34,7 +34,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
@@ -939,6 +939,7 @@ def _hooks_step(
     store: Store,
     leases: Leases,
     hook_set: hooks.HookSet,
+    templates: Mapping[str, str],
     recorder: hooks.HookRecorder,
     rec: Recorded,
     guard: Callable[[], None],
@@ -949,7 +950,9 @@ def _hooks_step(
     guard()
     hooks.reconcile_attention(store, recorder)
     guard()
-    deliverer = hooks.OutboxDeliverer(store, leases, hook_set, recorder=recorder)
+    deliverer = hooks.OutboxDeliverer(
+        store, leases, hook_set, recorder=recorder, templates=templates
+    )
     done = threading.Event()
 
     def relay() -> None:
@@ -1052,8 +1055,11 @@ def _cycle(
     persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction
     _step(rec, "alert", lambda: _alert_failing_hosts(store, settings, guard, rec))
     if not no_start:
+        templates = settings.templates.by_hook()
         _step(
-            rec, "hooks", lambda: _hooks_step(store, leases, hook_set, recorder, rec, guard, cancel)
+            rec,
+            "hooks",
+            lambda: _hooks_step(store, leases, hook_set, templates, recorder, rec, guard, cancel),
         )
     report["errors"] = rec.errors  # the steps after the report was built may have added some
     _step(rec, "log", lambda: _log_step(store, writer, rec, guard))
