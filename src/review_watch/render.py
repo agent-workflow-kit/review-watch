@@ -76,10 +76,14 @@ class Output:
                 buffer.write(encode_utf8(text))
                 buffer.flush()
             else:
-                stream.write(text)
+                encoding = getattr(stream, "encoding", None) or "utf-8"
+                stream.write(text.encode(encoding, "replace").decode(encoding))
                 stream.flush()
-        except (OSError, ValueError):  # EPIPE, ENOSPC, EIO, a closed file: all the same to us
+        except OSError:  # EPIPE, ENOSPC, EIO: all the same to us
             self._break(stream)
+        except ValueError as exc:
+            if "closed file" in str(exc):
+                self._break(stream)
 
     def _break(self, stream: TextIO) -> None:
         self._broken.add(id(stream))

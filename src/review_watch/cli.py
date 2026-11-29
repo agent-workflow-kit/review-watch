@@ -53,6 +53,7 @@ _STATE = re.compile(r"[a-z_]{1,32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MAX_INT = 999_999_999
 _MAX_TEXT = 4096
+_JOINERS: Final = frozenset({"\u200c", "\u200d"})  # ZWNJ and ZWJ: needed by real scripts
 _REJECTED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp"})  # as sanitize.py marks them
 
 
@@ -166,7 +167,7 @@ def _text(text: str) -> str:
     if (
         not text.strip()
         or len(text) > _MAX_TEXT
-        or any(unicodedata.category(c) in _REJECTED_CATEGORIES for c in text)
+        or any(unicodedata.category(c) in _REJECTED_CATEGORIES and c not in _JOINERS for c in text)
     ):
         _fail("must be 1 to 4096 non-blank characters without control or format characters")
     return text
@@ -472,10 +473,9 @@ def _signals_unwind() -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = {
-        signal.SIGTERM: signal.signal(signal.SIGTERM, _sigterm),
-        signal.SIGHUP: signal.signal(signal.SIGHUP, _sighup),
-    }
+    previous = {signal.SIGTERM: signal.signal(signal.SIGTERM, _sigterm)}
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # nohup: leave it ignored
+        previous[signal.SIGHUP] = signal.signal(signal.SIGHUP, _sighup)
     try:
         yield
     finally:

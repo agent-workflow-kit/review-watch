@@ -765,6 +765,13 @@ def test_text_values_reject_unicode_controls_and_blank_text(run: Run, text: str)
         assert code == 2 and "not_implemented" not in out, argv
 
 
+def test_text_values_allow_zero_width_joiners(run: Run) -> None:
+    for text in ("a\u200db", "a\u200cb"):
+        for argv in (["show", text], ["list", "--repo", text]):
+            code, out, _ = run("--json", *argv)
+            assert envelope(out)["details"]["not_implemented"] is True, argv
+
+
 def test_handler_system_exit_is_an_internal_envelope(
     run: Run, handler: Callable[..., None]
 ) -> None:
@@ -949,3 +956,76 @@ def test_process_sighup_runs_finally_cleanup_and_exits_129(tmp_path: Path) -> No
             proc.communicate()
     assert proc.returncode == 129 and marker.read_text() == "cleaned"
     assert b"Traceback" not in err and out == b""
+
+
+def test_process_ignored_sighup_stays_ignored(tmp_path: Path) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("hosts: [git.example.com]\n", encoding="utf-8")
+    ready, marker = tmp_path / "ready", tmp_path / "marker"
+    cmd = [sys.executable, "-I", "-c", _SLOW, str(ready), str(marker)]
+    cmd += ["status", "--config", str(cfg)]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_env(tmp_path),
+        cwd=tmp_path,
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        proc.send_signal(signal.SIGHUP)
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            pass
+        assert proc.poll() is None, "an ignored SIGHUP must not end the process"
+        assert not marker.exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+
+
+def test_unicode_encode_error_on_the_text_fallback_does_not_break_the_stream() -> None:
+    class Ascii:
+        encoding = "ascii"
+
+        def __init__(self) -> None:
+            self.got: list[str] = []
+
+        def write(self, text: str) -> int:
+            text.encode("ascii")
+            self.got.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    stream = Ascii()
+    out = Output(stream, stream, env={})  # type: ignore[arg-type]
+    out.write(stream, "caf\u00e9\n")  # type: ignore[arg-type]
+    out.write(stream, "ok\n")  # type: ignore[arg-type]
+    assert stream.got == ["caf?\n", "ok\n"]
+
+
+def test_closed_file_value_error_still_breaks_the_stream() -> None:
+    class Closed:
+        writes = 0
+
+        def write(self, text: str) -> int:
+            self.writes += 1
+            raise ValueError("I/O operation on closed file.")
+
+        def flush(self) -> None:
+            pass
+
+    stream = Closed()
+    out = Output(stream, stream, env={})  # type: ignore[arg-type]
+    out.write(stream, "a")  # type: ignore[arg-type]
+    out.write(stream, "b")  # type: ignore[arg-type]
+    assert stream.writes == 1
