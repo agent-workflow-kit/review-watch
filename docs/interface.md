@@ -473,7 +473,7 @@ A permanent skip is final in both columns: `reject` would otherwise turn it into
 
 `review-watch poll [--repo <id>] [--no-start] [--json]`
 
-Runs the cycle in Detection and the poll cycle. Exit 0 or 12. `--json` prints the poll report: `{started_at, finished_at, hosts:[{host, listed, complete, snapshots, snapshots_deferred, error}], discovered, new_items, skipped, out_of_scope, finalized, stale, closed, started, queued, errors:[{host, pr, code, message, details?}], already_running, deadline_hit}`. Every counter is for this cycle: `discovered` (listed candidates in scope), `new_items`, `skipped` (items that became skipped), `out_of_scope`, `finalized`, `stale`, `closed`, `started`, `queued` (rounds left queued). `deadline_hit` is true when `poll.deadline` ended the cycle. With `already_running: true` the counts are zero and `started_at` equals `finished_at`.
+Runs the cycle in Detection and the poll cycle. Exit 0 or 12. `--json` prints the poll report: `{started_at, finished_at, hosts:[{host, listed, complete, snapshots, snapshots_deferred, error}], discovered, new_items, skipped, out_of_scope, finalized, stale, closed, started, queued, errors:[{host, pr, code, message, details?}], already_running, deadline_hit}`. Every counter is for this cycle: `discovered` (listed candidates in scope), `new_items`, `skipped` (items that became skipped), `out_of_scope`, `finalized`, `stale`, `closed`, `started`, `queued` (rounds left queued). `deadline_hit` is true when `poll.deadline` ended the cycle. With `already_running: true` the counts are zero and `started_at` equals `finished_at`. The undecided results per cause (Skip rules) are printed in the human output of `poll` and `status`; they are not in the `--json` documents.
 
 ### `list`
 
