@@ -16,7 +16,8 @@ Seams for the poll cycle (#28): :func:`discover_and_record` returns a :class:`Re
 :class:`~review_watch.items.SnapshotOutcome` (its ``InstanceResult`` hints ``skip_cleared``,
 ``re_request`` and ``reopened`` are what round creation acts on, TODO(#21)) and every item
 :class:`~review_watch.items.Change` (``closed_rounds`` are the jobs and runs to cancel,
-TODO(#24)). Finalize (TODO(#23)), staleness (TODO(#24)), gates (TODO(#33)), round creation
+TODO(#24)). Finalize (written in ``finalize``; the call is TODO(#28)), staleness (TODO(#24)),
+gates (TODO(#33)), round creation
 (TODO(#21)), launch (:class:`~review_watch.launch.Launcher` is written, the cycle that calls
 ``launch_queued`` is TODO(#28)) and hooks (TODO(#26)) are not part of this half; their report
 counters are 0 here. ``poll`` without ``--no-start`` is the stub until #28.
@@ -333,7 +334,7 @@ def build_report(
         "new_items": rec.new_items,
         "skipped": rec.skipped,
         "out_of_scope": sum(x.out_of_scope for x in listings),
-        "finalized": 0,  # TODO(#23): finalize belongs to the full cycle
+        "finalized": 0,  # TODO(#28): FinalizeReport.finalized of ``Finalizer.finalize_active``
         "stale": 0,  # TODO(#24): staleness
         "closed": rec.closed,
         "started": 0,  # TODO(#28): Launcher.launch_queued().started (launch.py)

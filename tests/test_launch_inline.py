@@ -371,7 +371,8 @@ def test_admit_seam_can_hold_a_round(tmp_path: Path, fake_tools: Toolbox) -> Non
 
 def test_launch_never_touches_an_escalated_round(tmp_path: Path, fake_tools: Toolbox) -> None:
     """Launch only reads ``queued`` rounds: an escalated one is skipped by ``launch_queued``.
-    That the poll keeps it escalated, and does not relaunch it, is the finalize's (TODO(#23))."""
+    That the poll keeps it escalated, and does not relaunch it, is the finalize's
+    (``tests/test_finalize_jobs.py``)."""
     e = make_env(tmp_path, fake_tools, rr=fr.scenario("pre_run_escalated"))
     _, rid = e.new_round()
     e.launcher.launch_queued()

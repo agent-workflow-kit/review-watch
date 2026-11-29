@@ -119,8 +119,9 @@ def show_command(ctx: Context) -> CommandResult:
         hooks = [] if rnd is None else views.hook_records(store, item_id, rnd["n"])
         max_rounds = ctx.config.for_repo(item["repo"]).max_rounds
         actions = views.next_actions(conn, item, rnd, max_rounds)
-    # TODO(#23): finalize a running or escalated round first (needs a writable store and the
-    # round's lease); until then nothing is finalized and the stored row is printed.
+    # TODO(#28): finalize a running or escalated round first with
+    # ``finalize.Finalizer.finalize`` (#23; needs a writable store and the round's lease); until
+    # then nothing is finalized and the stored row is printed.
     finalize = None if rnd is None else "skipped"
     data = {
         "item": item,
