@@ -40,7 +40,9 @@ COMMANDS = [
 ]
 
 # Commands whose handler is still the stub (an implemented command is tested in its own file).
-STUBBED = [name for name in COMMANDS if name not in ("cron", "poll", "list", "show", "status")]
+STUBBED = [
+    name for name in COMMANDS if name not in ("cron", "poll", "list", "show", "status", "logs")
+]
 
 # One valid invocation per command (a flag from every row of the interface table).
 VALID = {
@@ -244,8 +246,8 @@ def test_dashdash_lets_an_id_start_with_a_dash(run: Run, config_file: Path) -> N
     code, out, _ = run(
         "logs", "--json", "--config", str(config_file), "--", "--weird", config=False
     )
-    assert code == 2
-    assert envelope(out)["details"]["not_implemented"] is True
+    assert code == 10  # "--weird" is read as the reference (no such item), not as a flag
+    assert "not_implemented" not in out
 
 
 def test_decision_id_may_start_with_a_dash_after_an_equals_sign(
@@ -782,7 +784,10 @@ def test_text_values_allow_zero_width_joiners(run: Run) -> None:
     for text in ("a\u200db", "a\u200cb"):
         for argv in (["logs", text], ["export", "--since", text]):
             code, out, _ = run("--json", *argv)
-            assert envelope(out)["details"]["not_implemented"] is True, argv
+            if argv[0] == "logs":  # implemented: the text is only a bad reference
+                assert "not_implemented" not in out, argv
+            else:
+                assert envelope(out)["details"]["not_implemented"] is True, argv
 
 
 def test_handler_system_exit_is_an_internal_envelope(

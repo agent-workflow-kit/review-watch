@@ -52,7 +52,7 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -187,8 +187,7 @@ class LaunchSettings:
 
 def ensure_jobs_dir(path: Path) -> None:
     """Create ``<state dir>/jobs`` (mode 0700) when missing and check it is ours and private.
-
-    TODO(#28): the poll cycle calls this at its start."""
+    The full poll cycle calls this at its start."""
     try:
         os.mkdir(path, 0o700)
     except FileExistsError:
@@ -232,14 +231,12 @@ class LaunchReport:
 
     @property
     def started(self) -> int:
-        """Rounds that moved to ``running`` (the poll report's ``started``).
-
-        TODO(#28): the poll cycle reads this for its report."""
+        """Rounds that moved to ``running`` (the poll report's ``started``)."""
         return sum(1 for r in self.results if r.status in ("started", "adopted"))
 
     @property
     def attention(self) -> tuple[Attention, ...]:
-        # TODO(#26): the poll cycle enqueues these as ``post-attention`` records.
+        # The poll cycle enqueues these as ``post-attention`` records.
         return tuple(a for r in self.results for a in r.attention)
 
 
@@ -506,15 +503,25 @@ class Launcher:
 
     # -- public ----------------------------------------------------------------------------
 
-    def launch_queued(self, *, deadline: float | None = None) -> LaunchReport:
+    def launch_queued(
+        self,
+        *,
+        deadline: float | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        only: Collection[str] | None = None,
+    ) -> LaunchReport:
         """Launch every due queued round, oldest first, until capacity, a block, a tool-level
-        deferral or ``deadline`` (``time.monotonic`` seconds) stops it. Never raises for one
-        round's trouble: a damaged round is deferred and the next one is tried.
-
-        TODO(#28): the cycle's deadline and its report counters are #28's."""
+        deferral, ``deadline`` (``time.monotonic`` seconds) or ``should_stop`` (checked before
+        each round: the poll cycle's lost lease or cancel) stops it. ``only`` limits the rounds
+        (``poll --repo``). Never raises for one round's trouble: a damaged round is deferred and
+        the next one is tried."""
         results: list[LaunchResult] = []
         for (round_id,) in self.store.conn.execute(_QUEUED_SQL).fetchall():
+            if only is not None and round_id not in only:
+                continue
             if deadline is not None and time.monotonic() >= deadline:
+                break
+            if should_stop is not None and should_stop():
                 break
             try:
                 result = self.launch(round_id)
@@ -621,8 +628,8 @@ class Launcher:
         return datetime.strptime(self.store.now(), _TS_FORMAT).replace(tzinfo=UTC)
 
     def _ineligible(self, row: _Row) -> str | None:
-        # TODO(#28): ``queue_reason`` is recomputed each cycle there; here only the stored one
-        # and ``not_before`` decide.
+        # ``queue_reason`` is recomputed each cycle by the poll cycle (Rounds.release_wait and
+        # DailyLimit.settle); here only the stored one and ``not_before`` decide.
         if row.state != "queued":
             return "not_queued"
         if row.queue_reason == "held":
@@ -1053,13 +1060,13 @@ class Launcher:
                 "hook_decision_ids": json.dumps(merged),
             }
             change = self._transition(held, row, "escalated", "pre_run_escalated", updates)
-            note = Attention("escalated", "round", row.id, {"kind": "pre_run"})  # TODO(#26)
+            note = Attention("escalated", "round", row.id, {"kind": "pre_run"})
             return LaunchResult(row.id, "escalated", change=change, attention=(note,))
         if v.kind == "retry":  # the launches are used up: the failure is final
             v = replace(v, kind="failed")
         updates = {**base, "failure": _failure_json(v)}
         change = self._transition(held, row, "failed", "launch_failed", updates)
-        # TODO(#26): the poll cycle enqueues this as ``post-attention``.
+        # The poll cycle enqueues this as ``post-attention`` (poll._enqueue_attention).
         note = Attention(
             "failed", "round", row.id, {"failure_reason": str(v.reason), "retryable": False}
         )
@@ -1097,7 +1104,7 @@ class Launcher:
             if code not in fired:
                 fired[code] = self.store.now()
                 put_json(self.store.conn, _BLOCKED_META, fired, self.store.now())
-                # TODO(#26): the poll cycle enqueues this as ``post-attention``.
+                # The poll cycle enqueues this as ``post-attention`` (poll._enqueue_attention).
                 attention = (Attention("submit_failed", "round", row.id, {"code": code}),)
         return LaunchResult(row.id, "blocked", code, attention=attention)
 

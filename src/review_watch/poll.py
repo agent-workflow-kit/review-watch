@@ -1,27 +1,32 @@
-"""``poll --no-start``: the discovery, snapshot and item-recording half of a poll cycle (issue #16).
+"""The poll cycle: ``poll`` and its preview ``poll --no-start`` (issues #16 and #28).
 
-One cycle (interface: Detection and the poll cycle), without rounds:
+One cycle (interface: Detection and the poll cycle), in this order:
 
 1. take the ``poll`` lease (a second poll is ``already_running``, exit 0) and keep it alive with a
    heartbeat; a lease that is lost cancels the calls in flight and the cycle writes nothing more;
+   the full cycle creates the private ``jobs`` directory first (``launch.ensure_jobs_dir``);
 2. preflight ``forgectl``; sync the skip rules' trust fingerprint;
 3. discover (identity and listing per host), honoring the cross-cycle pause a ``rate_limited``
    ``retry_after`` earned (``pollstate``), and record the listings;
 4. select (``snapshots.plan_host``), take (``snapshots.take``) and apply every snapshot
    (``Items.apply_snapshot``); a failed host or PR is reported and changes nothing;
-5. one ``forgectl show`` per due item the listing did not return (``Items.unlisted_checks``);
-6. persist what ``status`` and the next cycle read, and write ``log.jsonl``.
+5. finalize every ``running`` or ``escalated`` round (``Finalizer.finalize_active``), before any
+   head is compared, so a draft whose anchor is behind is ``stale`` in the same cycle;
+6. one ``forgectl show`` per due item the listing did not return (``Items.unlisted_checks``) and
+   per pull request with a round in progress (``staleness.apply_pr_read``);
+7. the full cycle only (``--no-start`` is the preview and cancels, creates and submits nothing):
+   settle the jobs and runs of closed rounds (``staleness.Closer``), retry automatic posts
+   (TODO(#31): the post module), gate the drafts (TODO(#33): the gate step), then start: create
+   a round per wanted item (``start``), recompute ``queue_reason`` (``Rounds.release_wait``,
+   ``DailyLimit.settle``) and submit the queued rounds (``Launcher.launch_queued``);
+8. persist what ``status`` and the next cycle read, alert on a host that keeps failing;
+9. the full cycle only: ``reconcile_attention`` and one ``OutboxDeliverer`` pass (the hooks);
+10. copy the item events into ``log.jsonl`` (``logsync``) and write the cycle record.
 
-Seams for the poll cycle (#28): :func:`discover_and_record` returns a :class:`Recorded` with every
-:class:`~review_watch.items.SnapshotOutcome` (its ``InstanceResult`` hints ``skip_cleared``,
-``re_request`` and ``reopened`` are what round creation acts on, TODO(#21)) and every item
-:class:`~review_watch.items.Change` (``closed_rounds`` are closed with their PR; their jobs and runs
-are settled by :class:`~review_watch.staleness.Closer`, #24). Staleness (#24) runs in this half: one
-``show`` per PR with a round in progress. Finalize (written in ``finalize``; the call is TODO(#28)),
-gates (TODO(#33)), round creation
-(TODO(#21)), launch (:class:`~review_watch.launch.Launcher` is written, the cycle that calls
-``launch_queued`` is TODO(#28)) and hooks (TODO(#26)) are not part of this half; their report
-counters are 0 here. ``poll`` without ``--no-start`` is the stub until #28.
+A failure in one step never skips a later one (it is an ``errors[]`` entry); only a lost lease, a
+cancellation and a missing ``forgectl`` stop the cycle. Every step takes its own leases and
+releases them before it returns. The whole cycle is bounded by ``poll.deadline``: once it passes
+no new snapshot, finalize, read or launch starts, hooks still fire and the cycle record is written.
 """
 
 from __future__ import annotations
@@ -33,9 +38,10 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from . import discover, pollstate, snapshots, staleness
+from . import discover, hooks, logsync, pollstate, snapshots, staleness
 from .command import CommandResult, Context
-from .config import Settings, parse_duration
+from .config import LoadedConfig, Settings, parse_duration
+from .dailylimit import DailyLimit
 from .discover import (
     Discovery,
     HostFailure,
@@ -45,20 +51,23 @@ from .discover import (
     Scope,
 )
 from .errors import CliError, safe_line
+from .finalize import Finalizer, FinalizeSettings
 from .items import Change, Items, Rename, SnapshotOutcome
-from .launch import LaunchSettings
-from .leases import Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
+from .launch import Launcher, LaunchSettings, ensure_jobs_dir
+from .leases import CasLost, Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
 from .log import LogWriter
-from .rounds import Rounds
+from .rounds import Attention, Rounds
 from .sanitize import LowerContractMismatch, sanitize_text
 from .skiprules import SkipConfig
-from .store import Store, StoreCorrupt, StoreInputError, utc_now
+from .start import Starter, collect_wants
+from .store import Store, StoreCorrupt, StoreError, StoreInputError, utc_now
 
 LEASE_NAME: Final = "poll"
 ERROR_MESSAGE_MAX: Final = 256
 MAX_EVENT_LINES: Final = 40
 _QUEUED: Final = "SELECT count(*) FROM rounds WHERE state = 'queued'"
 _ROUND_PR: Final = "SELECT i.id, i.pr FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
+_ROUND_PR_ID: Final = "SELECT i.pr_id FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
 _ACTIVE_PRS: Final = (
     "SELECT DISTINCT i.pr_id, i.pr FROM items i JOIN rounds r ON r.item_id = i.id"
     " WHERE r.state IN ('queued', 'running', 'escalated', 'drafted', 'stale', 'posting')"
@@ -101,6 +110,10 @@ class Recorded:
     new_pauses: dict[str, float] = field(default_factory=dict)
     health_expired: bool = False
     health: discover.CycleHealth | None = None
+    finalized: int = 0
+    started: int = 0
+    created: int = 0
+    hook_runs: hooks.DeliveryReport | None = None
 
 
 def _entry(
@@ -132,9 +145,12 @@ def discover_and_record(
     clocks: Clocks,
     cancel: threading.Event,
     guard: Callable[[], None],
+    between: Callable[[Recorded, discover.CycleHealth], None] | None = None,
 ) -> Recorded:
-    """Steps 2 to 5 of the cycle. ``guard`` raises when the lease is no longer held; it runs
-    before every group of writes, so a holder that lost its lease writes nothing more."""
+    """Steps 2 to 6 of the cycle. ``guard`` raises when the lease is no longer held; it runs
+    before every group of writes, so a holder that lost its lease writes nothing more.
+    ``between`` is the finalize step: it runs after the snapshots are applied and before any
+    pull request is read for staleness or closure."""
     version = discover.check_forgectl(cmd, cancel=cancel)
     items = Items(store, clock=clocks.now, epoch=clocks.epoch)
     started = clocks.now()
@@ -212,6 +228,8 @@ def discover_and_record(
                 continue
             _count(rec, who, outcome)
 
+    if between is not None:
+        between(rec, health)
     _check_unlisted(store, items, settings, found.listings, repo, cmd, health, cancel, guard, rec)
     _check_active(store, items, settings, repo, cmd, health, cancel, guard, rec)
     # A host that blocked itself (a rate limit or timeouts) in the snapshots or in the closure
@@ -421,10 +439,10 @@ def build_report(
         "new_items": rec.new_items,
         "skipped": rec.skipped,
         "out_of_scope": sum(x.out_of_scope for x in listings),
-        "finalized": 0,  # TODO(#28): FinalizeReport.finalized of ``Finalizer.finalize_active``
+        "finalized": rec.finalized,
         "stale": rec.stale,
         "closed": rec.closed,
-        "started": 0,  # TODO(#28): Launcher.launch_queued().started (launch.py)
+        "started": rec.started,
         "queued": queued,
         "errors": rec.errors,
         "already_running": False,
@@ -514,25 +532,8 @@ def persist(
 def write_log(
     writer: LogWriter, rec: Recorded, report: dict[str, Any], counters: dict[str, int]
 ) -> None:
-    """The public ``log.jsonl`` records of the cycle: item changes, renames, host failures and
-    the cycle record (item events are already in the store's ``events`` table)."""
-    for change in rec.changes:
-        fields: dict[str, Any] = {
-            "item": change.item_id,
-            "pr": change.pr,
-            "from": change.from_state,
-            "to": change.to_state,
-            "reason": change.reason or change.cause,
-        }
-        writer.write("item_state", **fields)
-    for rename in rec.renames:
-        writer.write(
-            "item_renamed",
-            item=rename.item_id,
-            pr=rename.pr,
-            repo=rename.repo,
-            previous_repo=rename.previous_repo,
-        )
+    """The cycle's own ``log.jsonl`` records: host failures and the cycle record. Item and round
+    records are the store's ``events``, copied by :mod:`logsync` before this runs."""
     for h in report["hosts"]:
         if h["error"] is not None:
             writer.write(
@@ -589,12 +590,18 @@ def run_poll(
     cancel: threading.Event | None = None,
     heartbeat_interval: float = 60.0,
     no_start: bool = True,
+    loaded: LoadedConfig | None = None,
+    hook_flags: Sequence[tuple[str, str]] = (),
 ) -> tuple[dict[str, Any], Recorded | None]:
-    """One ``poll --no-start`` cycle on an open writable store (``no_start=False``: the settling
-    step of the full cycle, which only #28 wires to the command). Returns the report (and what was
-    recorded; None for ``already_running``). Raises ``CliError`` for the exit 12 cases."""
+    """One cycle on an open writable store: ``no_start=True`` is the preview (it records and
+    finalizes, and cancels, creates, submits and fires nothing), ``no_start=False`` the full
+    cycle. ``loaded`` is the configuration with its flags (per-repo settings, the config hash);
+    without it the settings alone are used. Returns the report (and what was recorded; None for
+    ``already_running``). Raises ``CliError`` for the exit 12 cases."""
     clocks = clocks or Clocks()
     cancel = cancel or threading.Event()
+    if loaded is None:
+        loaded = LoadedConfig(settings=settings, sources=(), sha256="0" * 64, flags={})
     writer = LogWriter(store.root, clock=clocks.now)
     leases = Leases(store)
     try:
@@ -613,7 +620,9 @@ def run_poll(
     )
     beat.start()
     try:
-        return _cycle(settings, store, leases, lease, repo, clocks, cancel, writer, no_start)
+        return _cycle(
+            loaded, store, leases, lease, repo, clocks, cancel, writer, no_start, hook_flags
+        )
     finally:
         beat.stop()
         leases.release(lease)
@@ -686,8 +695,231 @@ def _warn_closure(store: Store, result: staleness.Settlement) -> None:
     store.append_event(found[0], "warning", data, round_id=result.round_id, level="warn")
 
 
+def _wall_deadline(health: discover.CycleHealth | None, clocks: Clocks) -> float | None:
+    """The cycle deadline as a ``time.monotonic`` value (the finalizer and the launcher read that
+    clock; the cycle's own clock may be injected)."""
+    if health is None or health.deadline is None:
+        return None
+    return time.monotonic() + (health.deadline - clocks.monotonic())
+
+
+def _rounds_of_repo(store: Store, repo: str | None) -> set[str] | None:
+    """The ids of the rounds of ``--repo`` (None: no filter)."""
+    if repo is None:
+        return None
+    wanted = discover.ascii_lower(repo)
+    found = store.conn.execute("SELECT r.id, i.repo FROM rounds r JOIN items i ON i.id = r.item_id")
+    return {rid for rid, name in found if discover.ascii_lower(name) == wanted}
+
+
+def _step(rec: Recorded, name: str, op: Callable[[], object]) -> None:
+    """Run one step of the cycle so that its failure never skips the next one. A lost lease, a
+    cancellation and a missing tool (``CliError``) end the cycle; anything else is an
+    ``errors[]`` entry."""
+    try:
+        op()
+    except (LeaseLost, CliError):
+        raise
+    except StoreError as error:
+        rec.errors.append(_entry(None, None, "store_error", f"{name}: {type(error).__name__}"))
+    except Exception as error:
+        rec.errors.append(_entry(None, None, "internal_error", f"{name}: {type(error).__name__}"))
+
+
+def _enqueue_attention(store: Store, rec: Recorded, attention: Attention) -> None:
+    """Queue one ``post-attention`` that a launch returned; one that cannot be built is an error
+    entry, never an abort."""
+    try:
+        hooks.enqueue_attention(store, attention)
+    except (StoreError, hooks.HookConfigError):
+        rec.errors.append(_entry(None, None, "store_error", "an attention could not be queued"))
+
+
+def _finalize_step(
+    loaded: LoadedConfig,
+    store: Store,
+    leases: Leases,
+    rounds: Rounds,
+    repo: str | None,
+    clocks: Clocks,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+) -> Callable[[Recorded, discover.CycleHealth], None]:
+    def run(rec: Recorded, health: discover.CycleHealth) -> None:
+        if health.expired():
+            rec.checks_deadline_hit = True
+            return
+        guard()
+
+        def op() -> None:
+            finalizer = Finalizer(
+                store, leases, rounds, FinalizeSettings.from_config(loaded, store.root), loaded
+            )
+            report = finalizer.finalize_active(
+                deadline=_wall_deadline(health, clocks),
+                should_stop=cancel.is_set,
+                only=_rounds_of_repo(store, repo),
+            )
+            rec.finalized = report.finalized
+
+        _step(rec, "finalize", op)
+        guard()
+
+    return run
+
+
+def _release_waits(store: Store, rounds: Rounds, guard: Callable[[], None]) -> None:
+    """``queue_reason`` precedence, the part that is not the daily limit's: a ``retry_wait`` or
+    ``submit_failed`` round whose ``not_before`` has passed waits for a slot again. A round that
+    moved meanwhile is left to the next cycle."""
+    due = store.conn.execute(
+        "SELECT id, rev FROM rounds WHERE state = 'queued'"
+        " AND queue_reason IN ('retry_wait', 'submit_failed') ORDER BY created_at, id"
+    ).fetchall()
+    for round_id, rev in due:
+        guard()
+        try:
+            rounds.release_wait(round_id, expect_rev=rev)
+        except CasLost:
+            continue
+
+
+def _start_step(
+    loaded: LoadedConfig,
+    store: Store,
+    leases: Leases,
+    items: Items,
+    rounds: Rounds,
+    rec: Recorded,
+    hook_set: hooks.HookSet,
+    recorder: hooks.HookRecorder,
+    repo: str | None,
+    clocks: Clocks,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+) -> None:
+    """Step 11: create the rounds, recompute ``queue_reason``, submit what can start."""
+    health = rec.health
+    assert health is not None
+    settings = loaded.settings
+    if health.expired() or cancel.is_set():
+        rec.checks_deadline_hit = rec.checks_deadline_hit or health.expired()
+        guard()
+        return
+    closure_prs: set[str] = set()
+
+    def create() -> None:
+        listings = rec.discovery.listings
+        taken = {
+            t.pick.candidate.pr_id: t
+            for hs in (rec.cycle.hosts if rec.cycle else ())
+            for t in hs.taken
+        }
+        cands = {c.pr_id: (c, x.identity) for x in listings for c in x.candidates}
+
+        def on_error(host: str | None, pr: str | None, code: str, message: str) -> None:
+            rec.errors.append(_entry(host, pr, code, message))
+
+        starter = Starter(
+            store=store, leases=leases, rounds=rounds, items=items, loaded=loaded,
+            skipcfg=SkipConfig.from_settings(settings), scope=Scope.from_settings(settings),
+            cmd=settings.forgectl_cmd, health=health, cancel=cancel, guard=guard,
+            on_error=on_error, hook_set=hook_set, recorder=recorder, taken=taken,
+            candidates=cands,
+        )  # fmt: skip
+        report = starter.run(collect_wants(items, listings, rec.outcomes))
+        rec.created = report.created
+        rec.checks_deadline_hit = rec.checks_deadline_hit or report.deadline_hit
+
+    def recompute() -> None:
+        guard()
+        _release_waits(store, rounds, guard)
+        guard()
+        DailyLimit.from_config(store, rounds, loaded).settle()
+
+    def launch() -> None:
+        guard()
+        launcher = Launcher(
+            store, leases, rounds, LaunchSettings.from_config(loaded, store.root), loaded
+        )
+        report = launcher.launch_queued(
+            deadline=_wall_deadline(health, clocks),
+            should_stop=cancel.is_set,
+            only=_rounds_of_repo(store, repo),
+        )
+        rec.started = report.started
+        for attention in report.attention:
+            guard()
+            _enqueue_attention(store, rec, attention)
+        for result in report.results:
+            if result.check_closure:
+                found = store.conn.execute(_ROUND_PR_ID, (result.round_id,)).fetchone()
+                if found is not None:
+                    closure_prs.add(found[0])
+
+    def recheck() -> None:
+        if closure_prs:
+            # review-run said ``not_open``: read those pull requests now (item closure).
+            _check_active(
+                store, items, settings, repo, settings.forgectl_cmd, health, cancel, guard, rec,
+                only=closure_prs,
+            )  # fmt: skip
+
+    _step(rec, "start", create)
+    _step(rec, "queue", recompute)
+    _step(rec, "launch", launch)
+    _step(rec, "closure_check", recheck)
+    rec.health_expired = health.expired()
+
+
+def _alert_failing_hosts(
+    store: Store, settings: Settings, guard: Callable[[], None], rec: Recorded
+) -> None:
+    """``post-attention`` ``poll_failed`` once when a host reaches ``poll.failure_alert_after``
+    consecutive failed cycles; again only after a successful cycle (which clears the marker).
+    The row and the marker are one transaction."""
+    after = settings.poll.failure_alert_after
+    for host in settings.hosts:
+        guard()
+        with store.transaction():
+            found = store.conn.execute(
+                "SELECT consecutive_failures, last_alert_at FROM hosts WHERE host = ?", (host,)
+            ).fetchone()
+            if found is None:
+                continue
+            count, alerted = found
+            if count == 0 and alerted is not None:
+                store.conn.execute("UPDATE hosts SET last_alert_at = NULL WHERE host = ?", (host,))
+            elif count >= after and alerted is None:
+                hooks.enqueue_attention(
+                    store,
+                    Attention(
+                        "poll_failed", "host", host, {"host": host, "consecutive_failures": count}
+                    ),
+                )
+                store.conn.execute(
+                    "UPDATE hosts SET last_alert_at = ? WHERE host = ?", (store.now(), host)
+                )
+
+
+def _hooks_step(
+    store: Store,
+    leases: Leases,
+    hook_set: hooks.HookSet,
+    recorder: hooks.HookRecorder,
+    rec: Recorded,
+    guard: Callable[[], None],
+) -> None:
+    """Step 12: close the crash window of the creation attentions, then one delivery pass. The
+    deadline does not stop it: a cycle that ran out of time still tells you what it found."""
+    guard()
+    hooks.reconcile_attention(store, recorder)
+    guard()
+    rec.hook_runs = hooks.OutboxDeliverer(store, leases, hook_set, recorder=recorder).run()
+
+
 def _cycle(
-    settings: Settings,
+    loaded: LoadedConfig,
     store: Store,
     leases: Leases,
     lease: Lease,
@@ -696,9 +928,24 @@ def _cycle(
     cancel: threading.Event,
     writer: LogWriter,
     no_start: bool,
+    hook_flags: Sequence[tuple[str, str]],
 ) -> tuple[dict[str, Any], Recorded | None]:
+    settings = loaded.settings
+
     def guard() -> None:
         leases.ensure_held(lease)
+
+    hook_set = hooks.HookSet()
+    if not no_start:
+        try:
+            hook_set = hooks.build_hook_set(settings.hooks, hook_flags)
+        except hooks.HookConfigError as error:
+            raise CliError("config_invalid", f"hooks: {error}", reason="config_invalid") from error
+        ensure_jobs_dir(store.root / "jobs")  # the launch cwd and the Closer's cwd
+    logsync.start_cursor(store)  # records written from here on are this cycle's to copy
+    items = Items(store, clock=clocks.now, epoch=clocks.epoch)
+    rounds = Rounds(store, leases, items)
+    recorder = hooks.HookRecorder(store, writer)
 
     rec = discover_and_record(
         store,
@@ -708,14 +955,39 @@ def _cycle(
         clocks=clocks,
         cancel=cancel,
         guard=guard,
+        between=_finalize_step(loaded, store, leases, rounds, repo, clocks, cancel, guard),
     )
     if not no_start:
-        # ``--no-start`` is the preview: it records closures but cancels nothing. The full cycle
-        # (TODO(#28)) is what settles them.
-        _settle_closures(store, leases, settings, cancel, guard, rec, repo)
+        # ``--no-start`` is the preview: it records closures but cancels nothing.
+        _step(
+            rec,
+            "closure",
+            lambda: _settle_closures(store, leases, settings, cancel, guard, rec, repo),
+        )
+        # TODO(#31): retry automatic ``posting`` rounds here (Post intent and recovery).
+        # TODO(#33): the gate step for every ``drafted`` round without a gate result here.
+        _start_step(
+            loaded,
+            store,
+            leases,
+            items,
+            rounds,
+            rec,
+            hook_set,
+            recorder,
+            repo,
+            clocks,
+            cancel,
+            guard,
+        )
     queued = int(store.conn.execute(_QUEUED).fetchone()[0])
     report = build_report(rec, clocks.now(), queued, deadline_hit=_deadline_hit(rec))
     persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction
+    _step(rec, "alert", lambda: _alert_failing_hosts(store, settings, guard, rec))
+    if not no_start:
+        _step(rec, "hooks", lambda: _hooks_step(store, leases, hook_set, recorder, rec, guard))
+    report["errors"] = rec.errors  # the steps after the report was built may have added some
+    _step(rec, "log", lambda: logsync.copy_events(store, writer))
     write_log(writer, rec, report, pollstate.consecutive_failures(store.conn))
     if rec.discovery.all_failed:
         raise CliError(
@@ -756,8 +1028,9 @@ def human_lines(report: dict[str, Any], rec: Recorded | None) -> list[str]:
     lines.append(
         f"polled {len(report['hosts'])} host(s): {report['discovered']} discovered, "
         f"{report['new_items']} new, {report['skipped']} skipped, "
-        f"{report['out_of_scope']} out of scope, {report['closed']} closed, "
-        f"{len(report['errors'])} error(s)"
+        f"{report['out_of_scope']} out of scope, {report['finalized']} finalized, "
+        f"{report['stale']} stale, {report['closed']} closed, {report['started']} started, "
+        f"{report['queued']} queued, {len(report['errors'])} error(s)"
     )
     return lines
 
@@ -766,17 +1039,17 @@ def poll_command(ctx: Context) -> CommandResult:
     repo = ctx.args.repo
     if repo is not None:
         discover.check_repo_filter(repo)
-    if not ctx.args.no_start:
-        # TODO(#28): the full cycle (finalize, start, launch, hooks); only --no-start exists here.
-        raise CliError(
-            "usage",
-            "poll without --no-start is not implemented yet",
-            reason="usage",
-            details={"command": "poll", "not_implemented": True},
-        )
     clocks = Clocks()
     with Store.open(clock=clocks.now) as store:
-        report, rec = run_poll(ctx.config.settings, store, repo=repo, clocks=clocks)
+        report, rec = run_poll(
+            ctx.config.settings,
+            store,
+            repo=repo,
+            clocks=clocks,
+            no_start=bool(ctx.args.no_start),
+            loaded=ctx.config,
+            hook_flags=ctx.hooks,
+        )
     return CommandResult(report, human_lines(report, rec))
 
 

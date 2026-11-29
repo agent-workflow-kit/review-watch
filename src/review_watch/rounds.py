@@ -139,6 +139,7 @@ QUEUE_REASONS: Final = frozenset(
     {"waiting_slot", "daily_limit", "held", "submit_failed", "retry_wait"}
 )
 _SWITCHABLE: Final = frozenset({"waiting_slot", "daily_limit"})
+_WAITS: Final = frozenset({"retry_wait", "submit_failed"})
 TRIGGERS: Final = frozenset({"first_sight", "new_request", "re_request", "skip_cleared", "rerun"})
 STALE_REASONS: Final = frozenset({"stale_head", "retargeted"})
 CLOSED_REASONS: Final = frozenset({"pr_closed", "pr_merged", "superseded"})
@@ -475,6 +476,7 @@ _META_PUT: Final = (
     " updated_at = max(meta.updated_at, excluded.updated_at)"
 )
 _META_DEL: Final = "DELETE FROM meta WHERE key = ?"
+_NOT_BEFORE: Final = "SELECT not_before FROM rounds WHERE id = ?"
 _ITEM_STAMP: Final = "SELECT max(updated_at) FROM rounds WHERE item_id = ?"
 _V_STATE: Final = (
     "SELECT id FROM rounds WHERE state NOT IN ('queued', 'running', 'escalated', 'drafted',"
@@ -840,6 +842,30 @@ class Rounds:
             self.leases.commit_round(
                 round_id, expected_rev=expect_rev, expected_state="queued",
                 updates={"queue_reason": reason}, lease=lease,
+            )  # fmt: skip
+            self._settle(round_id, row.updated_at)
+            return self.get(round_id)
+
+    def release_wait(self, round_id: str, *, expect_rev: int) -> RoundRow | None:
+        """End a ``retry_wait`` or ``submit_failed`` wait whose ``not_before`` has passed: the
+        round stays ``queued`` and its reason becomes ``waiting_slot`` (the poll cycle's queue
+        recompute, #28; the daily limit then switches it to ``daily_limit`` when it applies).
+        ``held`` is never released. None when the round is not queued with one of those
+        reasons, or ``not_before`` is still in the future (a damaged stamp counts as due, as
+        in the launch). :class:`CasLost` when ``expect_rev`` is stale. No state event."""
+        with self.store.transaction():
+            row = self.get(round_id)
+            if row.state != "queued" or row.queue_reason not in _WAITS:
+                return None
+            found = self.conn.execute(_NOT_BEFORE, (round_id,)).fetchone()
+            due = _instant(found[0]) if found and found[0] is not None else None
+            if due is not None and due > datetime.strptime(self.store.now(), _TS_FORMAT).replace(
+                tzinfo=UTC
+            ):
+                return None
+            self.leases.commit_round(
+                round_id, expected_rev=expect_rev, expected_state="queued",
+                updates={"queue_reason": "waiting_slot"},
             )  # fmt: skip
             self._settle(round_id, row.updated_at)
             return self.get(round_id)

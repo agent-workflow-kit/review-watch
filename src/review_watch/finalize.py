@@ -55,7 +55,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -479,12 +479,24 @@ class Finalizer:
 
     # -- public ----------------------------------------------------------------------------
 
-    def finalize_active(self, *, deadline: float | None = None) -> FinalizeReport:
+    def finalize_active(
+        self,
+        *,
+        deadline: float | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        only: Collection[str] | None = None,
+    ) -> FinalizeReport:
         """One step for every ``running`` or ``escalated`` round, oldest first, until
-        ``deadline`` (``time.monotonic`` seconds). One round's trouble never stops the others."""
+        ``deadline`` (``time.monotonic`` seconds) or ``should_stop`` (checked before each round:
+        the poll cycle's lost lease or cancel). ``only`` limits the rounds (``poll --repo``).
+        One round's trouble never stops the others."""
         results: list[FinalizeResult] = []
         for (round_id,) in self.store.conn.execute(_ACTIVE_SQL).fetchall():
+            if only is not None and round_id not in only:
+                continue
             if deadline is not None and time.monotonic() >= deadline:
+                break
+            if should_stop is not None and should_stop():
                 break
             try:
                 result = self.finalize(round_id)

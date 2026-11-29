@@ -40,7 +40,7 @@ from .config import load_config
 from .cron import cron_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .poll import poll_command
-from .readcmds import list_command, show_command, status_command
+from .readcmds import list_command, logs_command, show_command, status_command
 from .render import PROG, Output
 from .sanitize import is_valid_id
 
@@ -426,8 +426,8 @@ HANDLERS["poll"] = poll_command
 HANDLERS["list"] = list_command
 HANDLERS["show"] = show_command
 HANDLERS["status"] = status_command
+HANDLERS["logs"] = logs_command
 # Registration: one line per command, added by the issue that owns it (import above, line here).
-#   HANDLERS["logs"] = logs_command        # TODO(#28)
 #   HANDLERS["edit"] = edit_command        # TODO(#30)
 #   HANDLERS["accept"] = accept_command    # TODO(#31)
 #   HANDLERS["reject"] = reject_command    # TODO(#32)
@@ -437,7 +437,7 @@ HANDLERS["status"] = status_command
 #   HANDLERS["prune"] = prune_command      # TODO(#35)
 #   HANDLERS["browse"] = browse_command    # TODO(#36)
 # The store's errors are already mapped (errors.py). Handlers open the store themselves.
-# poll: --no-start only; the full cycle is TODO(#28).
+# poll: the full cycle and its --no-start preview (poll.py).
 
 
 # --- the run ---------------------------------------------------------------------------
