@@ -23,10 +23,12 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
+import select
 import signal
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -37,18 +39,66 @@ RECORDED_ENV = (
     "LANG", "LC_ALL", "PATH", "TZ",
 )  # fmt: skip
 RECORDED_ENV_PREFIXES: tuple[str, ...] = ()
-_SECRET_MARKS = ("TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL")
+# A name holding any of these (case-insensitive) is a credential: never recorded, and shown as
+# ``<redacted>`` where a fake prints its environment. The one tuple the fakes share.
+SECRET_MARKS = (
+    "TOKEN", "SECRET", "PASSWORD", "PASS", "KEY", "CREDENTIAL", "AUTH", "COOKIE", "SESSION",
+    "PRIVATE", "CERT", "DSN", "URL", "SOCK",
+)  # fmt: skip
+
+
+def is_secret_name(name: str) -> bool:
+    upper = name.upper()
+    return any(mark in upper for mark in SECRET_MARKS)
+
 
 MAX_HANG_SECONDS = 120.0  # a hung fake always ends, even if its test forgets to kill it
 
 
+# A fake may take over what a signal does (a command that records the cancellation first, a tool
+# that dies by the default disposition): the hook runs first and may end the process itself;
+# otherwise the process ends with ``128 + N``.
+_SIGNAL_HOOK: Callable[[int], None] | None = None
+
+
+def set_signal_hook(hook: Callable[[int], None] | None) -> None:
+    global _SIGNAL_HOOK
+    _SIGNAL_HOOK = hook
+
+
 def _die_on_signal(signum: int, _frame: object) -> None:
+    if _SIGNAL_HOOK is not None:
+        _SIGNAL_HOOK(signum)
+    os._exit(128 + signum)
+
+
+def die_by_default_disposition(signum: int) -> None:
+    """End the process as if the signal had no handler (the shell sees ``-N`` from a pipe
+    reader: ``returncode == -N``)."""
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    time.sleep(5)  # the signal is delivered at once; never fall through
     os._exit(128 + signum)
 
 
 def install_signal_handlers() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _die_on_signal)
+
+
+_NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+def option_like(token: str) -> bool:
+    """argparse's test (``_parse_optional``) for a token that starts with ``-``: it is taken for an
+    option, never for a value or a positional, unless it is a bare ``-``, looks like a negative
+    number (the parser has no option that does) or contains a space."""
+    return (
+        len(token) > 1
+        and token.startswith("-")
+        and not _NEGATIVE_NUMBER.match(token)
+        and " " not in token
+    )
 
 
 def write_bytes(stream: Any, data: bytes) -> None:
@@ -66,9 +116,7 @@ def write_text(stream: Any, text: str) -> None:
 def recorded_env(env: dict[str, str], extra: tuple[str, ...] = ()) -> dict[str, str]:
     names = (*RECORDED_ENV, *extra)
     found = {n: v for n, v in env.items() if n in names or n.startswith(RECORDED_ENV_PREFIXES)}
-    return {
-        n: v for n, v in sorted(found.items()) if not any(m in n.upper() for m in _SECRET_MARKS)
-    }
+    return {n: v for n, v in sorted(found.items()) if not is_secret_name(n)}
 
 
 class FakeRun:
@@ -81,6 +129,7 @@ class FakeRun:
         self.argv = [tool, *argv]
         self.scenario: dict[str, Any] = self._load()
         self.seq = 0
+        self.stdin_seen: str | None = None  # what ``read_stdin`` read, for the call record
 
     def _load(self) -> dict[str, Any]:
         try:
@@ -123,7 +172,7 @@ class FakeRun:
                 "cwd": os.getcwd(),
                 "pid": os.getpid(),
                 "env": recorded_env(dict(os.environ), tuple(self.scenario.get("record_env", ()))),
-                "stdin": stdin,
+                "stdin": stdin if stdin is not None else self.stdin_seen,
                 **extra,
             }
             data = (json.dumps(line, ensure_ascii=True) + "\n").encode("ascii")
@@ -132,6 +181,33 @@ class FakeRun:
                 os.write(fd, data)
             finally:
                 os.close(fd)
+
+    @contextmanager
+    def state(self) -> Iterator[dict[str, Any]]:
+        """The fake's own mutable state (``<state_dir>/state.json``), for fakes that must remember
+        what an earlier call did (a created run or job). A read-modify-write under its own
+        ``flock``: the dict is loaded on entry and saved on a normal exit, so a call that fails
+        with an exception changes nothing. The scenario file stays the test's, never written."""
+        fd = os.open(os.path.join(self.state_dir, "state.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            path = os.path.join(self.state_dir, "state.json")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data: dict[str, Any] = json.load(f)
+            except FileNotFoundError:
+                data = {}
+            before = json.dumps(data, sort_keys=True)
+            yield data
+            if json.dumps(data, sort_keys=True) == before and os.path.exists(path):
+                return  # a read changes nothing on disk
+            tmp = path + ".tmp"
+            out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(out, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        finally:
+            os.close(fd)  # closing releases the lock
 
     def matching_fault(self, **facts: Any) -> dict[str, Any] | None:
         """The first scenario fault whose ``when`` matches ``facts`` and this call's number.
@@ -155,11 +231,39 @@ class FakeRun:
             return fault
         return None
 
+    def read_stdin(self, limit: int) -> bytes:
+        """At most ``limit`` bytes of stdin (fewer at end of input), like ``stdin.buffer.read``,
+        but bounded by the scenario's ``max_hang_seconds``: an open pipe nobody writes to or
+        closes is a harness error (exit 99), never a hang. The text is kept for the call record
+        (``record`` writes it) even when the caller then refuses it."""
+        deadline = time.monotonic() + float(self.scenario.get("max_hang_seconds", MAX_HANG_SECONDS))
+        try:
+            fd = sys.stdin.fileno()
+        except (AttributeError, ValueError, OSError):
+            return b""
+        data = b""
+        while len(data) < limit:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise RuntimeError("stdin was not closed within max_hang_seconds")
+            ready, _, _ = select.select([fd], [], [], min(left, 0.2))
+            if not ready:
+                continue
+            chunk = os.read(fd, min(65536, limit - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        self.stdin_seen = data.decode("utf-8", "surrogateescape")
+        return data
+
     def hang(self) -> None:
         """Block until a signal ends the process (bounded, so a leaked fake still ends: after
         ``MAX_HANG_SECONDS``, or the scenario's ``max_hang_seconds``)."""
         limit = float(self.scenario.get("max_hang_seconds", MAX_HANG_SECONDS))
         deadline = time.monotonic() + limit
+        # Readiness marker: signal handlers are installed (FakeRun.__init__) and we are parked.
+        with open(os.path.join(self.state_dir, "hang.ready"), "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
         while time.monotonic() < deadline:
             time.sleep(0.05)
         os._exit(124)

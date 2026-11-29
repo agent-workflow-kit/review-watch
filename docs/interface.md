@@ -551,7 +551,32 @@ Prints the item's events from the `events` table in `state.db` (the per-item mir
 
 `review-watch cron install|uninstall [--schedule "<cron fields>"] [--dry-run] [--json]`
 
-Writes or removes one managed block, following pr-watch's convention. The block starts at `# review-watch managed` and ends at `# review-watch managed end`: line 1 `# review-watch managed v1`, line 2 `PATH=<dirs>`, then `XDG_CONFIG_HOME=<dir>` and `XDG_STATE_HOME=<dir>` lines when those variables are set at install (the same refusal rules as `PATH`), then `<schedule> . '<env_file>' && '<absolute review-watch>' poll --quiet` (the `. '<env_file>' &&` part only with `cron.env_file`), last line `# review-watch managed end`. A block without its end line is never replaced or removed (exit 2 `usage`, with a hint to remove it by hand). The default schedule is `*/5 * * * *` (`cron.schedule` or `--schedule` overrides it); a schedule is five fields of `[0-9*/,-]` or month and day names. `PATH` is the de-duplicated directories of the resolved absolute `*_cmd[0]` values plus `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`. `cron.env_file`, every path and every `PATH` and `XDG_*` entry is refused (exit 2 `config_invalid`) when it holds a control character, `'`, `%` or a newline; the generated block is parsed back and compared before it is written. No `crontab` binary exits 12 `tool_missing`. Install is idempotent. Output `{action, dry_run, changed, replaced, block, warnings}` (install) with `block` a list of lines, and `{action, dry_run, changed, block}` (uninstall); `warnings` holds `stray_poll_line` when a `review-watch poll` line exists outside the block.
+Writes or removes one managed block, following pr-watch's convention. The block is these lines: `# review-watch managed v1`; `PATH=<dirs>`; `XDG_CONFIG_HOME=<dir>` and `XDG_STATE_HOME=<dir>` when those variables are set at install; `<schedule> . '<env_file>' && '<absolute review-watch>' poll --quiet` (the `. '<env_file>' &&` part only with `cron.env_file`); `# review-watch managed end`.
+
+Output `{action, dry_run, changed, replaced, block, warnings}` (install) with `block` a list of lines, and `{action, dry_run, changed, block}` (uninstall). Install is idempotent. `warnings` holds `stray_poll_line` when a poll line exists outside the block (see Stray poll lines). No `crontab` binary exits 12 `tool_missing`.
+
+**Values.**
+
+- The default schedule is `*/5 * * * *`; `cron.schedule` or `--schedule` overrides it. A schedule is five space-separated fields of numbers, `*`, ranges, lists and steps, at most 128 characters; letters are allowed only as three-letter month names (`jan` to `dec`) in the month field and day names (`sun` to `sat`) in the weekday field, in either case. `--schedule` violations exit 2 `usage`; `cron.schedule` violations exit 2 `config_invalid`. (Validation of `cron.schedule` in the config loader itself is looser and is tightened under #6; `cron install` enforces the full grammar.)
+- `PATH` is the de-duplicated directories of the resolved absolute `*_cmd[0]` values (a bare name is looked up in the absolute entries of the install-time `PATH`), then `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`. `XDG_*` values are copied from the install-time environment when set and non-empty.
+- The `review-watch` executable is looked up in the directory of the running interpreter, then in the absolute, non-empty entries of `PATH`; relative and empty entries (`.`, ``, `bin2`) are ignored, so the current directory is never trusted. These directories are trusted: `~/.local/bin` is always added to the cron `PATH` ahead of `/usr/local/bin`, and anything writable in any of these directories runs with the job's privileges.
+- The executable path, `cron.env_file` and every `PATH` and `XDG_*` entry must be absolute paths (`cron.env_file` may also start with `~/`, expanded to the home directory). Each is refused (exit 2 `config_invalid`) when it holds a control, format or line-separator character (Unicode categories Cc, Cf, Zl, Zp, so also U+2028, U+0085 and U+202E), is not valid UTF-8, or holds `'`, `%`, `$`, a backtick or a backslash. `PATH` and `XDG_*` values also refuse `"` and leading or trailing whitespace, and a `PATH` directory also refuses `:`. A generated block line over 1000 characters is refused (`config_invalid`). The generated block is parsed back and compared before it is written.
+
+**Reading the crontab.**
+
+- Only exit 1 with `no crontab for <user>` on stderr and empty stdout counts as an empty crontab; any other read failure exits 12 `failed`.
+- A reader matches the start line only as the whole line `# review-watch managed v1` and the end line only as the whole line `# review-watch managed end` (each after removing trailing spaces, tabs and carriage returns). Anything else is refused for both commands with exit 2 `usage`, a hint to remove it by hand with `crontab -e` and nothing written: a block without an end line, an end line without a start, a nested start, two blocks, and any other line beginning `# review-watch managed v`. For a version suffix of digits only (for example `v2`) the message says the block is of a different or newer version; for anything else (for example the comment `# review-watch managed vacation`) it says the line starts with the reserved prefix and the comment must be reworded or removed by hand. This refusal of a lookalike comment is deliberate.
+- A block whose lines are not the lines this tool writes (for example edited by hand, or holding a job of your own) is refused like a block without an end line (`details.cause` `edited_block`), because install would replace and uninstall delete it.
+- An existing block over 16 lines or with a line over 4096 characters is refused as a block problem (`block_too_large`).
+- A crontab over 1 MiB, or holding a NUL byte, is refused with exit 12 `failed` and `details.cause` `too_large` or `nul` (the fault is the table, not the arguments). Install also refuses, before writing, a result over 1 MiB (`too_large`), so it never creates a table that later commands would refuse.
+
+**Writing the crontab.**
+
+- Everything outside the block is preserved byte for byte, except two normalizations: a final newline is added when missing, and the header that old Vixie and Debian crontabs print on `crontab -l` is dropped when a write happens. That header is exactly the first three lines `# DO NOT EDIT THIS FILE - edit the master and reinstall.`, `# (<file> installed on <date>)` and `# (Cron version <...>)`, all three or none and only at the top, because `crontab -` adds its own and the table would otherwise grow by three lines per write. When nothing is written (idempotent install, uninstall without a block), nothing changes.
+- Install appends the block at the end of the table; a replaced block stays where it is. The `PATH=` and `XDG_*=` lines of the block apply to every later line of the table, so a foreign job below the block sees them, and a foreign `SHELL=` above the block can break the `. '<env_file>' &&` form.
+- The table is re-read right before the write and the command exits 12 `failed` (`details.cause` `changed_during_edit`) when it changed. The re-read and the `crontab -` write are two calls: a change made by another process in the window between them is overwritten, because crontab has no compare-and-swap. Run `cron install` and `cron uninstall` one at a time.
+
+**Stray poll lines.** A line outside the block counts as a stray poll line when, after replacing quotes with spaces, some word has the basename `review-watch` (or the words `-m review_watch`) and the first following word that is not an option (the values of `--config`, `--actor`, `--decision-id` and `--hook` are skipped) is `poll`. A commented line is not stray. Known limit: any command word named `review-watch` followed by `poll`, such as `echo review-watch poll`, is flagged. The scan is linear, so a very long foreign line is preserved and checked quickly.
 
 ### `export`
 
@@ -738,6 +763,31 @@ Cross-field checks the config loader makes beyond the schema (ranges are the sch
 - Every path glob follows the validation rules of Path matching, and every `auto_approve.paths` entry contains a `/`. `gate.timeout` above 600 s is invalid. `poll.deadline` outside 5 m to 2 h is invalid. `async` on a `pre-round` hook is invalid.
 - Safety keys (`max_*_tier`, `tiers.*`, `off_limits`, `auto_*`, `gate.*`, `limits.*`, `start.*`) cannot be set from the environment. `max_rounds`, `max_attempts` and `max_concurrent` per repo are free (cost, not safety).
 - `repos.<id>` keys that match no seen repo in the last 30 days are listed by `status` (`unmatched_repo_keys`), not refused.
+
+## Per-author rules (1.x, not in effect)
+
+This section is the contract for a 1.x release (#46, design D-23). Nothing in it applies to 0.x: a 0.x config with an `authors` key is refused as an unknown key (`config_invalid`), and the schemas, the Config table and the rule-code lists above do not contain it yet. When it is implemented, these rules move into those sections and this section is removed.
+
+A per-author rule makes review-watch stricter for one author's requests. It can only restrict; it never grants trust and never loosens a global or per-repo value.
+
+- **Key.** `authors` is a global map whose keys are `<host>:<account id>` (the grammar of `auto_approve.trusted_author_ids`): the configured host of the PR and the author's account id as forgectl reports it, both compared exactly. A login is never used. The host part must be one of `hosts`; at most 1000 entries.
+- **Entry.** Each entry sets one or more of the keys below and nothing else; an empty entry is invalid.
+
+| Entry key | Allowed values | Effect |
+|---|---|---|
+| `start` | `skip` | the author's requests are stored `skipped` with reason `author_rule`; no round starts automatically |
+| `auto_post` | `false` | no automatic post (and so no automatic approve) for the author's rounds |
+| `auto_approve` | `false` | no automatic approve for the author's rounds |
+| `max_post_tier` | 0 to 3, at most the global `max_post_tier` | the post limit for the author's rounds is the lower of this and the repo's |
+| `max_approve_tier` | 0 to 3, at most the global `max_approve_tier` | the approve limit is the lower of this, the entry's `max_post_tier` and the repo's limits |
+
+- **Precedence.** An entry is applied last, after `repos.<id>` and flags: each value is the strictest of the global, repo, flag and author values. A flag on `authors`, a `repos.<id>.authors` key and any `REVIEW_WATCH_AUTHORS` variable are `config_invalid`. Drop-ins merge per entry like `repos.<id>`. `config_sha256` covers the map.
+- **Validation** (`config_invalid` with `details.key` such as `authors.<id>.start`): `start` other than `skip`, `auto_post` or `auto_approve` other than `false`, a tier above the global value, a host part not in `hosts`, an empty entry, more than 1000 entries. A refused loosening value names `auto_approve.trusted_author_ids` as the way to trust an author. A tier above the repo's own value is valid and has no effect there.
+- **Skip rule.** `author_rule` is evaluated after `own_pr` and before `author_external`. It is not a permanent skip: `reject` and `rerun` work as for `author_external` (a human `rerun` creates the round; the entry still governs its automatic actions). It is not in the recheck class; when the entry no longer has `start: skip`, `poll` matches the listing's author id and takes one snapshot of the item at the next poll. A re-request of a `posted` item, or a cleared skip, whose author has `start: skip` creates no round: the item keeps its state and `round_not_created` is logged with reason `author_rule`.
+- **Hard rule.** `author_rule` fails for post and approve when the entry has `auto_post: false` or the bound tier is above the entry's `max_post_tier`, and for approve when the entry has `auto_approve: false` or the tier is above the lower of the entry's two limits. It is checked independently of `tier_too_high`, so both can be listed in `auto_blocked_by`. It runs at every hard-rule check (both checks of Automatic actions), so a new entry also blocks a round that is already `drafted`; a round it blocks gets no gate call.
+- **Fail closed.** When `authors` is not empty: an author account id that is not bound to the draft's head, fails the token checks of Fact binding, or contains `:` is `facts_unbound` for post and approve, and a request whose author id is unknown is skipped `author_rule`. An empty or missing `authors` changes nothing.
+- **Unchanged.** The tier, its reasons, the gate input and the stored `tier`; `tiers.trusted_authors` and `auto_approve.trusted_author_ids` (an id can be in both a trust list and `authors`; the restriction wins where they meet); the store (no new column or migration).
+- **Visible in.** `show` and `list --all` (`skip_reason: author_rule`), `show` (`auto_blocked_by` lists `author_rule`), `status` (the skip count per reason) and `log.jsonl` (`item_state`, `round_not_created`).
 
 ## Environment variables
 

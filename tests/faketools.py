@@ -17,6 +17,9 @@ Convention every fake (forgectl, review-run, jobsctl, pr-comment, gatectl) follo
   (crontab, tmux, ssh-add, launchctl); those are never run, even as fakes. Tool names are
   lower-case (``[a-z0-9][a-z0-9_-]*``, so ``Tmux`` and ``tmux.exe`` are refused too) and never
   ``sh``, ``bash``, ``zsh``, ``dash``, ``env`` or ``python*``.
+- A fake that must remember what an earlier call did (a created run or job) keeps it with
+  ``FakeRun.state()`` (``<state_dir>/state.json``, saved only when the call succeeds); the scenario
+  file stays the test's and is never written by the fake.
 - A fake that reads stdin records it (``FakeRun.record(stdin=...)``, ``Invocation.stdin``).
 - Everything lives in per-test temp dirs; nothing is written elsewhere. Decoding is UTF-8 with
   surrogateescape.
@@ -38,7 +41,9 @@ FAKEBIN = Path(__file__).resolve().parent / "fakebin"
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 # Never shadowed by a fake: a shim named like a shell, env or an interpreter would be run by the
 # shims themselves, the gateway or the exec guard's wrapper handling.
-_DENIED_NAMES = frozenset({"sh", "bash", "zsh", "dash", "env"})
+_DENIED_NAMES = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "busybox", "env"}
+)
 
 
 @dataclass(frozen=True)
