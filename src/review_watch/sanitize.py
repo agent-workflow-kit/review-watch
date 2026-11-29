@@ -151,7 +151,7 @@ GRAMMARS: Final[Mapping[str, re.Pattern[str]]] = {
     "round_id": re.compile(r"rw-[a-z2-7]{8}#[0-9]+"),
     "run_id": re.compile(r"rr-[a-z2-7]{8}"),
     "job_id": re.compile(r"jb-[a-z2-7]{8}"),
-    # todo(#3): gateway must build decision_id/instance argv as --flag=value. Both grammars
+    # todo(#90): gateway must build decision_id/instance argv as --flag=value. Both grammars
     # allow a leading dash (they copy defs.json and the siblings), so they are never a separate
     # argv token or a positional, and neither is ever a path component.
     "decision_id": re.compile(r"[A-Za-z0-9._:@/-]{1,128}"),

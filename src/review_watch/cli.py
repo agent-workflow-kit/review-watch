@@ -572,7 +572,7 @@ def _fail_with(out: Output, exc: BaseException) -> int:
         except Exception:
             return err.exit_code  # even that failed: the intended exit code, silently
     if err.code == "internal" and not isinstance(exc, CliError):
-        # todo(#9): write the log record here (an unexpected exception exits 1 with a log record;
+        # todo(#90): write the log record here (an unexpected exception exits 1 with a log record;
         # the log writer is #9, so for now only --verbose names the location).
         with contextlib.suppress(Exception):
             out.debug(f"internal error at {safe_line(_where(exc.__traceback__), 256)}")
