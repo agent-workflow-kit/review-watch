@@ -233,7 +233,9 @@ class RevisionTooLarge(StoreError):
 
 def format_utc(moment: datetime) -> str:
     """UTC ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, the one stored timestamp format."""
-    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    moment = moment.astimezone(UTC)
+    # strftime("%Y") does not zero-pad years below 1000 on glibc; a short year would sort wrong
+    return f"{moment.year:04d}" + moment.strftime("-%m-%dT%H:%M:%S.%fZ")
 
 
 def utc_now() -> str:
