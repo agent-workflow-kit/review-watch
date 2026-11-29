@@ -39,6 +39,11 @@ REASON_TIER: Final[dict[str, int]] = {
     "files_medium": 1,
 }
 
+# Compute-time bounds: matching costs up to ~65 ms per 2000-segment path, so past either cap no
+# path is matched and the round fails closed (size_unknown and files_incomplete, tier 3).
+MAX_FILES_CHECKED: Final = 2000
+MAX_PATH_CHARS: Final = 100_000
+
 _TRUSTED_ASSOCIATIONS: Final = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _STATUSES: Final = frozenset({"added", "modified", "deleted", "renamed"})
 _ASCII_FOLD: Final = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
@@ -72,7 +77,9 @@ class TierFacts:
     ``files=None`` is a failed ``files`` read. ``author_association`` is null on GitLab and
     ``MISSING`` when the snapshot was not read. ``model_risk`` is ``None`` when there is no
     model output yet (round creation); any value but low, medium or high then fails closed.
-    ``ci_blocked_by`` is the list of blocker codes (strings) from the snapshot.
+    ``ci_blocked_by`` is the list of blocker codes (strings) from the snapshot. After round
+    creation callers must pass the round's stored risk as ``model_risk``: ``None`` means "no
+    model output yet" and cannot be told from a lost stored value.
     """
 
     additions: int | None = None
@@ -127,7 +134,19 @@ class TierConfig:
         trusted_authors: Sequence[str],
         allow_forks: bool,
     ) -> TierConfig:
-        """Validate and compile; ``ValueError`` on a bad threshold pair or glob."""
+        """Validate and compile; ``ValueError`` on a bad threshold pair, glob or parameter type."""
+        for name, v in (
+            ("off_limits", off_limits),
+            ("sensitive_globs", sensitive_globs),
+            ("trusted_authors", trusted_authors),
+        ):
+            if not isinstance(v, (list, tuple, set, frozenset)):
+                raise ValueError(f"tiers.{name} must be a list of strings: {v!r}")
+        if type(allow_forks) is not bool:
+            raise ValueError(f"tiers.allow_forks must be a boolean: {allow_forks!r}")
+        for a in trusted_authors:
+            if not isinstance(a, str) or not a:
+                raise ValueError(f"tiers.trusted_authors entries must be non-empty strings: {a!r}")
         return cls(
             lines=_pair("lines", lines),
             files=_pair("files", files),
@@ -165,6 +184,21 @@ def _count(v: object) -> int | None:
     return None
 
 
+def _over_caps(files: Sequence[object], changed: object) -> bool:
+    """True when the list is too big to match paths in bounded time."""
+    if len(files) > MAX_FILES_CHECKED:
+        return True
+    if isinstance(changed, int) and not isinstance(changed, bool) and changed > MAX_FILES_CHECKED:
+        return True
+    chars = 0
+    for f in files:
+        if isinstance(f, FileFact):
+            for p in (f.path, f.previous_path):
+                if isinstance(p, str):
+                    chars += len(p)
+    return chars > MAX_PATH_CHARS
+
+
 def compute_tier(facts: TierFacts, config: TierConfig) -> TierResult:
     """The tier of a round. Total: any facts give a result, and ambiguity gives tier 3."""
     r: set[str] = set()
@@ -178,9 +212,18 @@ def compute_tier(facts: TierFacts, config: TierConfig) -> TierResult:
     if not isinstance(files, (list, tuple)):
         r.add("input_missing")
         sums_ok = False
+    elif _over_caps(files, facts.changed_files):
+        n_files = len(files)
+        r.update(("size_unknown", "files_incomplete"))
+        sums_ok = False
     else:
         n_files = len(files)
+        seen: set[str] = set()
         for f in files:
+            if isinstance(f, FileFact) and isinstance(f.path, str):
+                if f.path in seen:
+                    r.add("input_missing")  # a duplicate means real files were never listed
+                seen.add(f.path)
             if not isinstance(f, FileFact):
                 r.add("input_missing")
                 sums_ok = False
@@ -194,7 +237,11 @@ def compute_tier(facts: TierFacts, config: TierConfig) -> TierResult:
                     r.add("input_missing")
             else:
                 file_lines += a + d
-            if f.status not in _STATUSES or (f.status == "renamed" and f.previous_path is None):
+            if (
+                not isinstance(f.status, str)
+                or f.status not in _STATUSES
+                or (f.status == "renamed" and f.previous_path is None)
+            ):
                 r.add("input_missing")  # a rename without its old path is a malformed answer
             try:
                 if off_hit and sens_hit:

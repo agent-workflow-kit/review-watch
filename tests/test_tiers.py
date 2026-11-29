@@ -269,9 +269,25 @@ def test_renamed_from_off_limits_path() -> None:
 
 
 def test_unknown_status_is_input_missing() -> None:
-    for s in ("copied", "removed", "", None, "MODIFIED"):
+    for s in ("copied", "removed", "", None, "MODIFIED", ["x"], {}, 5):
         r = run(facts(files=[ff(status=s)]))  # type: ignore[arg-type]
         assert r.tier == 3 and "input_missing" in r.reasons, s
+
+
+def test_duplicate_listed_paths_are_input_missing() -> None:
+    r = run(facts(files=[ff("a.py"), ff("a.py")], changed_files=2))
+    assert r.tier == 3 and "input_missing" in r.reasons
+
+
+def test_judgment_9_shortcut_still_validates_later_paths() -> None:
+    """Veto and sensitive both hit, then a later invalid path still fails closed."""
+    c = cfg(sensitive_globs=["src/**"])
+    hits = [ff(".github/ci.yml"), ff("src/a.py")]
+    for bad in (ff("/bad"), ff("ok.py", "renamed", previous_path="/bad")):
+        r = run(facts(files=[*hits, bad], changed_files=3), c)
+        assert r.tier == 3 and "input_missing" in r.reasons, bad
+    r = run(facts(files=[ff(".github/ci.yml", "renamed", previous_path="a//b")]))
+    assert r.tier == 3 and "input_missing" in r.reasons
 
 
 def test_input_missing_unknown_snapshot_facts() -> None:
@@ -460,7 +476,7 @@ def test_nul_in_login_does_not_crash() -> None:
 
 
 def test_huge_file_list_is_linear() -> None:
-    n = 10_000
+    n = t.MAX_FILES_CHECKED
     fs = [ff(f"src/pkg{i % 97}/mod{i}.py", additions=0, deletions=0) for i in range(n)]
     f = facts(files=fs, changed_files=n, additions=0, deletions=0)
     c = cfg(sensitive_globs=["**/billing/**", "*.lock", "a/**/b/**/c"])
@@ -476,6 +492,69 @@ def test_huge_path_and_pathological_glob_do_not_blow_up() -> None:
     start = time.monotonic()
     run(facts(files=[ff(p)]), c)
     assert time.monotonic() - start < 10
+
+
+def _caps_ok(r: t.TierResult) -> None:
+    assert r.tier == 3
+    assert "size_unknown" in r.reasons and "files_incomplete" in r.reasons
+
+
+def test_too_many_files_is_tier_3_without_matching() -> None:
+    n = t.MAX_FILES_CHECKED + 1
+    fs = [ff(f"src/f{i}.py", additions=0, deletions=0) for i in range(n)]
+    start = time.monotonic()
+    r = run(facts(files=fs, changed_files=n, additions=0, deletions=0))
+    assert time.monotonic() - start < 5
+    _caps_ok(r)
+
+
+def test_changed_files_above_cap_is_tier_3() -> None:
+    r = run(facts(changed_files=t.MAX_FILES_CHECKED + 1, files_complete=False))
+    _caps_ok(r)
+
+
+def test_huge_total_path_chars_is_tier_3_quickly() -> None:
+    p = "/".join(["a"] * 2000)  # 3999 chars
+    k = t.MAX_PATH_CHARS // len(p) + 1
+    fs = [ff(f"{i}/{p}") for i in range(k)]
+    start = time.monotonic()
+    r = run(facts(files=fs, changed_files=k))
+    assert time.monotonic() - start < 5
+    _caps_ok(r)
+
+
+def test_previous_path_counts_toward_char_cap() -> None:
+    r = run(facts(files=[ff("b" * 10, "renamed", previous_path="c" * t.MAX_PATH_CHARS)]))
+    _caps_ok(r)
+
+
+def test_cap_boundaries_are_processed_normally() -> None:
+    n = t.MAX_FILES_CHECKED
+    fs = [ff(f"s/f{i}.py", additions=0, deletions=0) for i in range(n)]
+    r = run(facts(files=fs, changed_files=n, additions=0, deletions=0))
+    assert r.reasons == ("files_high",)
+    path_len = 4000
+    k = t.MAX_PATH_CHARS // path_len
+    fs2 = [ff(f"{i:04d}" + "x" * (path_len - 4)) for i in range(k)]
+    assert sum(len(f.path) for f in fs2) == t.MAX_PATH_CHARS
+    r2 = run(facts(files=fs2, changed_files=k, additions=2 * k, deletions=0), cfg(files=(100, 200)))
+    assert "size_unknown" not in r2.reasons and "files_incomplete" not in r2.reasons
+
+
+def test_config_rejects_bad_list_params_and_flags() -> None:
+    for kw in (
+        {"off_limits": ".github/**"},
+        {"sensitive_globs": "src/**"},
+        {"trusted_authors": "alice"},
+        {"trusted_authors": [""]},
+        {"trusted_authors": [5]},
+        {"trusted_authors": None},
+        {"allow_forks": "false"},
+        {"allow_forks": 0},
+        {"allow_forks": None},
+    ):
+        with pytest.raises(ValueError):
+            cfg(**kw)
 
 
 def test_config_rejects_bad_thresholds() -> None:
@@ -631,7 +710,12 @@ def test_monotone_stricter_thresholds_and_forks_never_lower() -> None:
 
 
 def test_monotone_removing_a_fact_never_lowers() -> None:
-    """Consistent facts only: where the totals and the file sums agree."""
+    """Consistent facts only: the totals equal the file sums, and a null association only occurs
+    on a platform that has none. Inconsistent facts are an accepted hole (docs/interface.md).
+
+    ``model_risk`` is excluded by design: a stored ``high`` becoming ``None`` legitimately
+    lowers the tier.
+    """
     rng = random.Random(17)
     removable: dict[str, Any] = {
         "additions": None,
@@ -643,6 +727,8 @@ def test_monotone_removing_a_fact_never_lowers() -> None:
         "ci_state": None,
         "ci_blocked_by": None,
         "base_is_default": None,
+        "head_is_fork": None,
+        "author_login": None,
     }
     for _ in range(600):
         n = rng.randint(0, 5)

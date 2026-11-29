@@ -152,7 +152,10 @@ The tier of a round is the maximum over independent rules, computed from the for
 | 1 | `lines_medium`, `files_medium` |
 | 0 | otherwise |
 
-- Lines come from the PR's `additions` and `deletions`; when null (GitLab) they are the sum over `files` when `files_complete` is true and every file has counts, else unknown.
+- Lines are the larger of the PR's `additions` plus `deletions` and the sum over `files` when both are available; when the totals are null (GitLab) they are the file sum, which needs `files_complete` true and counts on every file, else unknown. The file count is the larger of `changed_files` and the listed length.
+- A complete list whose length differs from `changed_files`, a duplicate `path` among the listed files, and a file `status` other than `added`, `modified`, `deleted` or `renamed` (forgectl maps copied and removed) are `input_missing`.
+- Compute-time caps: more than 2000 listed files or `changed_files` above 2000, or more than 100000 characters in total over the listed `path` and `previous_path` values, match no path and give tier 3 with `size_unknown` and `files_incomplete`. Exactly 2000 files or 100000 characters is processed normally.
+- The tier is monotone only for consistent facts: the PR totals equal the file sums, and `author_association` is null only on a platform that has none. Facts that contradict each other (for example removed totals that disagree with the file sum) can lower the tier; this is accepted.
 - **Model output can only raise the tier:** `meta.review_run.risk` `high` makes tier 3, `medium` at least 2; `low` changes nothing. `author_association` can only make a tier stricter.
 - The tier is computed at round creation, for the `pre-round` payload and display, and stored as the round's `tier` (the creation tier also stays in the `pre-round` payload and the `round_state` log record). When an automatic action is enabled for the repo it is computed again at `drafted` from facts bound to the draft's head (Fact binding); that bound tier replaces the stored one and is the only tier the gate and `max_*_tier` see. Each tier is stored with its reasons (`tier_reasons`).
 - The tier decides only two things: the declared `risk_tier` input of a gate policy, and the built-in limits `max_post_tier` (default 1) and `max_approve_tier` (default 0) beyond which an automatic action is not even considered.
@@ -186,13 +189,13 @@ One vocabulary serves `tier_reasons`, `auto_blocked_by` and `skip_reason`. The p
 | Code | Appears in | Trigger |
 |---|---|---|
 | `off_limits` | tier 3, `auto_blocked_by` | a changed path matches `off_limits` |
-| `size_unknown` | tier 3 | `additions` or `deletions` null with the file list incomplete or without counts, or `changed_files` null |
-| `files_incomplete` | tier 3 | the file list is incomplete (`files_complete: false`); size is unknown |
+| `size_unknown` | tier 3 | `additions` or `deletions` null with the file list incomplete or without counts, or `changed_files` null, or the compute-time caps exceeded (Risk tiers) |
+| `files_incomplete` | tier 3 | the file list is incomplete (`files_complete: false`) or too large to match (compute-time caps); size is unknown |
 | `author_untrusted` | tier 3 | `author_association` is neither a member nor a collaborator (GitHub: not `OWNER`, `MEMBER` or `COLLABORATOR`); null (GitLab) unless `tiers.trusted_authors` names the author |
 | `ci_not_passing` | tier 3, `auto_blocked_by` | `ci.state` is not `passing`, or `blocked_by` holds a `checks_*` or `other` code |
 | `base_not_default` | tier 3 | `base.is_default` is false or null |
 | `fork_not_allowed` | tier 3 | the head repo is a fork and `tiers.allow_forks` is false |
-| `input_missing` | tier 3 | any rule input is missing (also a failed `files` read at creation, or a path that fails the raw-path check) |
+| `input_missing` | tier 3 | any rule input is missing (also a failed `files` read at creation, a path that fails the raw-path check, a duplicate path, an unknown `status`, a malformed count, or a complete list whose length differs from `changed_files`) |
 | `model_risk_high` | tier 3 | `meta.review_run.risk` is `high` |
 | `lines_high` | tier 2 | more than `tiers.lines[1]` changed lines (default 300) |
 | `files_high` | tier 2 | more than `tiers.files[1]` files (default 15) |
