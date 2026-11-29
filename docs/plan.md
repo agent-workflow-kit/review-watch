@@ -22,7 +22,8 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `sanitize`, `log`, `audit` | 0 | the one sanitizer, `log.jsonl`, `audit.jsonl` |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
 | `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
-| `tiers` | 2 | deterministic tiers, the path matcher, fact binding and the hard rules |
+| `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
+| `tiers` | 2 | deterministic tiers, fact binding and the hard rules (paths via `pathmatch`) |
 | `rounds` | 3 | the state machine, caps, the daily limit, retries, staleness |
 | `launch` | 3 | jobsctl submission, inline `review-run run --no-wait` starts, capacity |
 | `finalize` | 3 | reading review-run, the run-outcomes table, copying drafts, resolving held jobs, cancel |
