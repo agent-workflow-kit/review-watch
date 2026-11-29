@@ -12,9 +12,11 @@ what a host legitimately reports (an error code, ``complete: false``) is returne
 :class:`HostFailure` or a flag. The scope is the configuration's alone: forgectl is asked about
 one configured host at a time and anything it says about another host is ignored or refused.
 
-Seams (not built here): snapshot selection, the budget and the deadline's effect on snapshots
-(todo(#13)); the skip rules (todo(#14)); item matching and transitions (todo(#15)); the poll
-command and its report (todo(#16)).
+Snapshot selection, the budget and the deadline live in :mod:`review_watch.snapshots`; this
+module owns the typed ``forgectl snapshot`` read (:func:`fetch_snapshot`).
+
+Seams (not built here): the skip rules (todo(#14)); item matching and transitions (todo(#15));
+the poll command and its report (todo(#16)).
 """
 
 from __future__ import annotations
@@ -264,8 +266,7 @@ class HostListing:
 
 class CycleHealth:
     """One cycle's host health and clock: two timeouts or a ``rate_limited`` skip a host for the
-    rest of the cycle; ``deadline`` is an absolute value of ``clock`` (todo(#13): the poll cycle
-    uses it to stop new snapshots)."""
+    rest of the cycle; ``deadline`` is an absolute value of ``clock`` (the snapshots stop at it)."""
 
     def __init__(
         self,
@@ -727,6 +728,112 @@ def _list_requests(
         repo_filter=repo,
         seen_repos=frozenset(seen_repos),
     )
+
+
+# --- snapshots --------------------------------------------------------------------------------
+
+_SNAPSHOT_STATES: Final = frozenset({"open", "closed", "merged"})
+_INCOMPLETE_PARTS: Final = frozenset({"review_requests", "reviews", "threads", "ci"})
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """One ``forgectl snapshot`` of a candidate, bound to it: same ``pr_id``, repo and number.
+
+    Only the fields the binding needs are read here; ``doc`` is the whole document (untrusted,
+    top-level shape checked, no duplicate keys) for the skip rules (todo(#14)) and item matching
+    (todo(#15)). ``head_sha`` is the head the snapshot saw, which may differ from the listing's.
+    """
+
+    pr: str
+    pr_id: str
+    repo: str
+    number: int
+    state: str  # open, closed or merged
+    draft: bool
+    updated_at: str
+    head_sha: str
+    complete: bool
+    incomplete: tuple[str, ...]  # parts forgectl could not read completely
+    doc: Mapping[str, Any]
+
+
+def fetch_snapshot(
+    cmd: Sequence[str],
+    candidate: Candidate,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> Snapshot | HostFailure:
+    """``forgectl snapshot <pr> --json`` for one listed candidate.
+
+    A failure (an error, a timeout, a reply that breaks the contract or is about another pull
+    request) is a :class:`HostFailure` for this one read; the caller decides whether it also ends
+    the host's snapshots. ``tool_missing`` raises.
+    """
+    host = candidate.repo.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        return _fetch_snapshot(cmd, candidate, host, health, cancel)
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+def _fetch_snapshot(
+    cmd: Sequence[str],
+    cand: Candidate,
+    host: str,
+    health: CycleHealth,
+    cancel: threading.Event | None,
+) -> Snapshot | HostFailure:
+    if _PR_RE.fullmatch(cand.pr) is None:
+        raise ValueError(f"not a valid pull request reference: {cand.pr!r}")
+    reply = _call(cmd, ["--json", "snapshot", cand.pr], host, health, cancel)
+    if reply.failure is not None:
+        return reply.failure
+    assert reply.doc is not None
+    if reply.partial:
+        return _failure(host, "partial_results", "forgectl reported partial results", health)
+    doc = reply.doc
+    pr = _need(doc, "pr", "snapshot")
+    if not isinstance(pr, str) or _ascii_lower(pr) != _ascii_lower(cand.pr):
+        raise _mismatch("pr", "pr", pr)
+    pr_id = validate_id("pr_id", _need(doc, "pr_id", "snapshot"), lower_tool=TOOL, field="pr_id")
+    if pr_id != cand.pr_id:
+        raise _mismatch("pr_id", "binding", pr_id)  # a snapshot of another pull request
+    repo = _need(doc, "repo", "snapshot")
+    if not isinstance(repo, str) or _ascii_lower(repo) != _ascii_lower(cand.repo):
+        raise _mismatch("repo", "binding", repo)
+    number = _need(doc, "number", "snapshot")
+    if isinstance(number, bool) or number != cand.number:
+        raise _mismatch("number", "binding", number)
+    state = _need(doc, "state", "snapshot")
+    if not isinstance(state, str) or state not in _SNAPSHOT_STATES:
+        raise _mismatch("state", "state", state)
+    draft = _bool(_need(doc, "draft", "snapshot"), "draft")
+    updated_at = _need(doc, "updated_at", "snapshot")
+    if not _timestamp(updated_at):
+        raise _mismatch("updated_at", "timestamp", updated_at)
+    head = _obj(_need(doc, "head", "snapshot"), "head")
+    sha = _need(head, "sha", "head")
+    if not isinstance(sha, str) or _SHA_RE.fullmatch(sha) is None:
+        raise _mismatch("head.sha", "sha", sha)
+    complete = _bool(_need(doc, "complete", "snapshot"), "complete")
+    raw_incomplete = _list(_need(doc, "incomplete", "snapshot"), "incomplete")
+    incomplete = tuple(str(x) for x in raw_incomplete if isinstance(x, str))
+    if (
+        len(incomplete) != len(raw_incomplete)
+        or len(set(incomplete)) != len(incomplete)
+        or not set(incomplete) <= _INCOMPLETE_PARTS
+        or complete == bool(incomplete)
+    ):
+        raise _mismatch("incomplete", "parts", raw_incomplete[:4])
+    for entry in _list(_need(doc, "review_requests", "snapshot"), "review_requests"):
+        _obj(entry, "review_requests[]")
+    return Snapshot(
+        pr=pr, pr_id=pr_id, repo=repo, number=cand.number, state=state, draft=draft,
+        updated_at=updated_at, head_sha=sha, complete=complete, incomplete=incomplete, doc=doc,
+    )  # fmt: skip
 
 
 # --- the cycle's discovery --------------------------------------------------------------------
