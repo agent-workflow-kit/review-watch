@@ -51,9 +51,14 @@ Decisions (the interface leaves them open; each has a test):
 * A hook's ``decision_id`` output is a JSON object with exactly that key (a string or a list);
   anything else is ignored with a warning, each id must match its grammar (a bad one is dropped)
   and more than 16 per hook drop them all.
+* **Text** (#47, D-25). With a template for a post hook, delivery adds one optional top-level
+  ``text`` field to that hook's stdin payload (every entry, ``--hook`` entries included), rendered
+  at each attempt from the checked payload; the outbox row, argv, the environment and the logs
+  never hold it. A render failure sends the hook's default text and logs ``template_fallback``;
+  a hook without a template gets exactly the 0.x payload.
 
 The poll cycle calls :func:`reconcile_attention` and ``OutboxDeliverer.run`` at step 12
-(``poll._hooks_step``).
+(``poll._hooks_step``), passing ``templates=settings.templates.by_hook()``.
 TODO(#32): ``resume`` builds ``PreRoundRunner(..., escalation_is_allow=True)``.
 """
 
@@ -71,7 +76,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
-from . import gateway
+from . import gateway, noticetext
 from .items import ItemRow, Items
 from .leases import HEARTBEAT_SECONDS, Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
 from .log import LogWriter
@@ -930,6 +935,7 @@ class OutboxDeliverer:
         deadline: float | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         scan: int = 500,
+        templates: Mapping[str, str] | None = None,
     ) -> None:
         if not (_is_int(batch, 1, 1000) and _is_int(max_attempts, 1, 100) and _is_int(scan, 1)):
             raise StoreInputError("batch, max_attempts and scan must be positive integers")
@@ -947,6 +953,13 @@ class OutboxDeliverer:
         self.monotonic = monotonic
         self.scan = scan
         self.cancel = threading.Event()
+        try:
+            self.templates = {
+                hook: noticetext.compile_template(hook, text)
+                for hook, text in (templates or {}).items()
+            }
+        except noticetext.TemplateError as error:
+            raise HookConfigError(f"a notification template is not valid: {error}") from None
 
     # -- the claim (overridden by the mutation test) ---------------------------------------
 
@@ -1078,6 +1091,7 @@ class OutboxDeliverer:
                 except HookConfigError:
                     self._give_up(row, report, lease, "bad_payload")
                     continue
+                payload = self._with_text(row, payload)
                 if executor is None and any(s.is_async for s in specs):
                     executor = ThreadPoolExecutor(
                         max_workers=ASYNC_WORKERS, thread_name_prefix="hook-async"
@@ -1112,6 +1126,32 @@ class OutboxDeliverer:
         if body.get("hook") != row.hook or set(body) != PAYLOAD_KEYS.get(row.hook, frozenset()):
             raise HookConfigError("the stored hook document does not match its hook")
         return body
+
+    def _with_text(self, row: OutboxEvent, payload: dict[str, Any]) -> dict[str, Any]:
+        """Add the optional ``text`` of the hook's template; never fails, never blocks.
+
+        Rendered at each delivery attempt from the checked payload, so the text is never stored.
+        A render failure sends the hook's default text and logs ``template_fallback``; when that
+        fails too the text is null.
+        """
+        compiled = self.templates.get(row.hook)
+        if compiled is None:
+            return payload
+        round_id = payload["object_id"] if payload["object_type"] == "round" else None
+        try:
+            payload["text"] = noticetext.render(compiled, payload)
+            return payload
+        except noticetext.RenderFailure as failure:
+            cause = failure.cause
+        except Exception:  # a template must never lose or delay a notification
+            cause = "internal"
+        try:
+            payload["text"] = noticetext.render(noticetext.DEFAULTS[row.hook], payload)
+        except Exception:
+            payload["text"] = None
+            cause = "default_failed"
+        self.recorder.warning("template_fallback", f"{row.hook}:{cause}", round_id)
+        return payload
 
     def _one(self, spec: HookSpec, payload: Mapping[str, Any]) -> HookRun:
         try:
