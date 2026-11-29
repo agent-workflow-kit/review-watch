@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import random
-import unicodedata
 
 import pytest
 
@@ -124,7 +123,7 @@ def test_idempotent_on_output_without_marks() -> None:
     assert s.sanitize_text(once, limit=None) == once
 
 
-def test_output_has_no_dangerous_characters_property() -> None:
+def test_output_has_no_raw_control_characters_property() -> None:
     rng = random.Random(1234)
     pools = [
         range(0x0000, 0x0100),
@@ -138,11 +137,65 @@ def test_output_has_no_dangerous_characters_property() -> None:
     ]
     for _ in range(500):
         chars = [chr(rng.choice(rng.choice(pools))) for _ in range(rng.randint(0, 40))]
-        out = s.sanitize_text("".join(chars), limit=None, multiline=rng.random() < 0.5)
+        multiline = rng.random() < 0.5
+        out = s.sanitize_text("".join(chars), limit=None, multiline=multiline)
         for ch in out:
-            assert ch == "\n" or ch == " " or s.is_safe_char(ch), hex(ord(ch))
-            if unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}:
-                assert ch == "\n"
+            assert ch == " " or ch.isprintable() or (multiline and ch == "\n"), hex(ord(ch))
+
+
+# Fixed points, independent of the module's own category set.
+FIXED_MARKED = [
+    0x0000, 0x001F, 0x007F, 0x0080, 0x009F,  # Cc
+    0x00AD, 0x200B, 0x200E, 0x202E, 0x2066, 0xFEFF, 0xE0041,  # Cf
+    0x2028, 0x2029,  # Zl, Zp
+    0xD800, 0xDC80, 0xE000, 0xFFFE, 0x0378,  # Cs, Co, Cn
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180E, 0x180F,
+    0x2800, 0x3164, 0xFE00, 0xFE01, 0xFE0D, 0xFFA0, 0xFFFC, 0xE0100, 0xE01EF,
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("code", FIXED_MARKED)
+def test_fixed_points_are_marked(code: int) -> None:
+    assert s.sanitize_text(f"a{chr(code)}b") == f"a<U+{code:04X}>b"
+    assert not s.is_safe_char(chr(code))
+
+
+@pytest.mark.parametrize("raw", ["a\ufe0fb", "\u2764\ufe0f", "\u2764\ufe0e", "\U0001f44d\U0001f3fd",
+                                 "e\u0301", "\u00e9", "\U0001f468\u200d"[:1]])  # fmt: skip
+def test_emoji_selectors_and_ordinary_marks_print_raw(raw: str) -> None:
+    assert s.sanitize_text(raw) == raw
+
+
+def test_cap_counts_input_characters_so_output_may_be_longer() -> None:
+    assert len(s.sanitize_text("\x00" * 300)) == 256 * len("<U+0000>") + len(s.ELLIPSIS)
+
+
+@pytest.mark.parametrize("bad", [True, False, 2.5, "3", b"3"])
+def test_limit_must_be_none_or_a_plain_int(bad: object) -> None:
+    with pytest.raises(TypeError):
+        s.sanitize_text("x", limit=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("text", ["\ud800x", "x\udfffy", "\ud800", "a\udc7fb"])
+def test_lone_surrogates_outside_the_escape_range_never_raise(text: str) -> None:
+    out = s.encode_utf8(text)
+    assert isinstance(out, bytes)
+    assert b"?" in out
+    assert s.byte_count(text) == len(out)
+
+
+def test_surrogate_escapes_still_round_trip() -> None:
+    assert s.encode_utf8("\ud800x") == b"?x"
+    assert s.encode_utf8("\udc80\udcff") == b"\x80\xff"
+
+
+def test_dumps_ascii_options_are_explicit_and_ensure_ascii_is_not_one() -> None:
+    assert s.dumps_ascii({"b": 1, "a": [1]}, sort_keys=True, separators=(",", ":")) == (
+        '{"a":[1],"b":1}'
+    )
+    assert s.dumps_ascii({"a": 1}, indent=2) == '{\n  "a": 1\n}'
+    with pytest.raises(TypeError):
+        s.dumps_ascii({"a": "é"}, ensure_ascii=False)  # type: ignore[call-arg]
 
 
 def test_is_safe_char_rules() -> None:

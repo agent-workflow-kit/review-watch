@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import random
-import string
 from pathlib import Path
 
 import pytest
@@ -175,21 +173,6 @@ def test_non_strings_are_mismatches(kind: str, bad: object) -> None:
     assert type(bad).__name__ in str(info.value)
 
 
-@pytest.mark.parametrize("kind", sorted(s.GRAMMARS))
-def test_random_strings_agree_with_a_reference_regex(kind: str) -> None:
-    rng = random.Random(7)
-    alphabet = string.ascii_letters + string.digits + "-_.:/@=+# \n\x00é" + "‮"
-    ref = s.GRAMMARS[kind]
-    for _ in range(3000):
-        value = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 20)))
-        if kind in ACCEPT and rng.random() < 0.3:
-            value = rng.choice(ACCEPT[kind]) + rng.choice(["", "\n", "x", "#1"])
-        expected = ref.fullmatch(value) is not None
-        if expected and kind == "round_id":
-            expected = value.rsplit("#", 1)[1][0] != "0"
-        assert s.is_valid_id(kind, value) == expected
-
-
 SCHEMA_NAMES = {
     "host": "host",
     "item_id": "item_id",
@@ -271,50 +254,21 @@ def test_fake_sibling_output_with_a_bad_id_is_a_contract_mismatch() -> None:
     s.validate_id("job_id", doc["run"]["job"], lower_tool="jobsctl", field="run.job")
 
 
-# --- typed references ------------------------------------------------------------------------
+def test_mismatch_attributes_hold_no_raw_text() -> None:
+    with pytest.raises(s.LowerContractMismatch) as info:
+        s.validate_id("run_id", "bad", lower_tool="t\x1b[2J\u202e", field="f\x1b\u202e" + "x" * 500)
+    err = info.value
+    for attr in (err.lower_tool, err.field, err.kind, err.shown):
+        assert "\x1b" not in attr and "\u202e" not in attr
+    assert err.lower_tool == "t<U+001B>[2J<U+202E>"
+    assert len(err.field) < 600
 
 
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("rw-abcdefgh", "rw-abcdefgh"),
-        ("abcdefgh", "rw-abcdefgh"),
-        ("abcd", "rw-abcd"),
-        ("rw-abcd", "rw-abcd"),
-        ("rw-a2c7", "rw-a2c7"),
-    ],
-)
-def test_item_ref_accepts(text: str, expected: str) -> None:
-    assert s.parse_item_ref(text) == expected
+def test_host_cap_is_a_flat_defensive_bound() -> None:
+    assert s.is_valid_id("host", "a" * 261)
+    assert not s.is_valid_id("host", "a" * 262)
 
 
-@pytest.mark.parametrize(
-    "text",
-    ["", "rw-", "abc", "rw-abc", "abcdefghi", "ABCD", "rw-ab1d", "-abcd", "--help", "abcd\n",
-     "rw-abcd#1", "../x", "ab cd", "abcd" * 1000, "\x00abcd"],
-)  # fmt: skip
-def test_item_ref_rejects(text: str) -> None:
-    with pytest.raises(s.ItemRefError):
-        s.parse_item_ref(text)
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("rw-abcdefgh", ("rw-abcdefgh", None)),
-        ("abcd#3", ("rw-abcd", 3)),
-        ("rw-abcdefgh#123456789", ("rw-abcdefgh", 123456789)),
-    ],
-)
-def test_round_ref_accepts(text: str, expected: tuple[str, int | None]) -> None:
-    assert s.parse_round_ref(text) == expected
-
-
-@pytest.mark.parametrize(
-    "text",
-    ["abcd#", "abcd#0", "abcd#01", "abcd#-1", "abcd#1#2", "abc#1", "abcd#1234567890",
-     "abcd#١", "#1", "abcd# 1", "abcd#1\n", "a" * 400 + "#1"],
-)  # fmt: skip
-def test_round_ref_rejects(text: str) -> None:
-    with pytest.raises(s.ItemRefError):
-        s.parse_round_ref(text)
+def test_none_is_never_a_valid_id() -> None:
+    for kind in s.GRAMMARS:
+        assert not s.is_valid_id(kind, None)

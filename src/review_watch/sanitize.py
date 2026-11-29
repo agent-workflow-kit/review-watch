@@ -11,6 +11,7 @@ the caller's locale; undecodable bytes become lone surrogates that the sanitizer
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 import unicodedata
@@ -25,11 +26,25 @@ ELLIPSIS: Final = "…"
 # the line and paragraph separators.
 _MARKED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
+# Invisible or blank-looking characters outside those categories (combining and filler marks,
+# variation selectors, the braille blank, the object replacement character). U+FE0E and U+FE0F
+# (text and emoji presentation selectors) are deliberately absent: emoji print as they are.
+# Other combining marks and symbols print as is. The Cn check follows the running interpreter's
+# Unicode version: a newer Python marks fewer unassigned points, never more raw ones than before.
+_MARKED_EXTRA: Final = frozenset(
+    {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0xFFFC}
+    | set(range(0x180B, 0x1810))
+    | set(range(0xFE00, 0xFE0E))
+    | set(range(0xE0100, 0xE01F0))
+)
+
 
 def is_safe_char(ch: str) -> bool:
     """True when ``ch`` may be printed as is: one visible character or a plain ASCII space."""
     if ch == " ":
         return True
+    if ord(ch) in _MARKED_EXTRA:
+        return False
     category = unicodedata.category(ch)
     if category in _MARKED_CATEGORIES:
         return False
@@ -45,13 +60,17 @@ def sanitize_text(text: str, *, limit: int | None = DEFAULT_LIMIT, multiline: bo
     """Return ``text`` as plain, visible text.
 
     Control and bidirectional characters (and every other character in
-    ``_MARKED_CATEGORIES``, plus non-ASCII spaces) become ``<U+XXXX>`` marks. ``limit`` caps the
-    input at that many characters (cut before marking, so a mark is never split) and appends an
-    ellipsis when it cut; ``None`` means no cap. ``multiline`` keeps ``\\n`` as is.
+    ``_MARKED_CATEGORIES``, ``_MARKED_EXTRA`` and non-ASCII spaces) become ``<U+XXXX>`` marks.
+    ``limit`` caps the number of INPUT characters (cut before marking, so a mark is never split);
+    the marks and the ellipsis are added after, so the output can be up to about nine times
+    ``limit`` characters long (``<U+XXXXXX>`` per character, plus the ellipsis). ``None`` means
+    no cap. ``multiline`` keeps ``\\n`` as is. ``limit`` must be ``None`` or a plain int >= 0.
     """
     if not isinstance(text, str):
         raise TypeError(f"sanitize_text needs str, got {type(text).__name__}")
     if limit is not None:
+        if type(limit) is not int:
+            raise TypeError(f"limit must be None or int, got {type(limit).__name__}")
         if limit < 0:
             raise ValueError("limit must not be negative")
         cut = len(text) > limit
@@ -71,11 +90,29 @@ def decode_utf8(data: bytes) -> str:
     return bytes(data).decode("utf-8", errors="surrogateescape")
 
 
+def _escape_or_replace(exc: UnicodeError) -> tuple[str | bytes, int]:
+    """Encode error handler: U+DC80-U+DCFF restore their byte, other lone surrogates give ``?``."""
+    if not isinstance(exc, UnicodeEncodeError):
+        raise exc
+    out = bytearray()
+    for ch in exc.object[exc.start : exc.end]:
+        code = ord(ch)
+        out.append(code - 0xDC00 if 0xDC80 <= code <= 0xDCFF else ord("?"))
+    return bytes(out), exc.end
+
+
+codecs.register_error("review_watch_escape", _escape_or_replace)
+
+
 def encode_utf8(text: str) -> bytes:
-    """Inverse of :func:`decode_utf8`: restores the original bytes."""
+    """Inverse of :func:`decode_utf8`: restores the original bytes.
+
+    Never raises on content: a lone surrogate outside U+DC80-U+DCFF (for example from
+    ``json.loads('"\\ud800"')``) is not an escaped byte and encodes as one ``?``.
+    """
     if not isinstance(text, str):
         raise TypeError(f"encode_utf8 needs str, got {type(text).__name__}")
-    return text.encode("utf-8", errors="surrogateescape")
+    return text.encode("utf-8", errors="review_watch_escape")
 
 
 def byte_count(text: str) -> int:
@@ -83,9 +120,20 @@ def byte_count(text: str) -> int:
     return len(encode_utf8(text))
 
 
-def dumps_ascii(value: object, **kwargs: object) -> str:
-    """JSON with ASCII escapes only: every non-ASCII character and DEL appear as ``\\uXXXX``."""
-    out = json.dumps(value, ensure_ascii=True, **kwargs)  # type: ignore[arg-type]
+def dumps_ascii(
+    value: object,
+    *,
+    indent: int | str | None = None,
+    sort_keys: bool = False,
+    separators: tuple[str, str] | None = None,
+) -> str:
+    """JSON with ASCII escapes only: every non-ASCII character and DEL appear as ``\\uXXXX``.
+
+    ``ensure_ascii`` is not configurable.
+    """
+    out = json.dumps(
+        value, ensure_ascii=True, indent=indent, sort_keys=sort_keys, separators=separators
+    )
     return out.replace("\x7f", "\\u007f")
 
 
@@ -99,14 +147,22 @@ _HOST_PORT_RE: Final = _HOST_RE + r"(?::[0-9]{1,5})?"
 GRAMMARS: Final[Mapping[str, re.Pattern[str]]] = {
     "host": re.compile(_HOST_PORT_RE),
     "item_id": re.compile(r"rw-[a-z2-7]{8}"),
+    # defs.json allows any digits; is_valid_id also requires 1..999999999 with no leading zero.
     "round_id": re.compile(r"rw-[a-z2-7]{8}#[0-9]+"),
     "run_id": re.compile(r"rr-[a-z2-7]{8}"),
     "job_id": re.compile(r"jb-[a-z2-7]{8}"),
+    # todo(#3): gateway must build decision_id/instance argv as --flag=value. Both grammars
+    # allow a leading dash (they copy defs.json and the siblings), so they are never a separate
+    # argv token or a positional, and neither is ever a path component.
     "decision_id": re.compile(r"[A-Za-z0-9._:@/-]{1,128}"),
+    # Intentionally stricter than forgectl's source grammar: alphanumeric first character, no
+    # "..". A sibling id outside it is a lower_contract_mismatch.
     "pr_id": re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9:/_=.+-]{0,127}"),
     "instance": re.compile(r"[A-Za-z0-9:/_=.+-]{1,128}"),
-    # Not in defs.json (the schema only caps it at 128): the host's review id, restricted here
-    # to a conservative printable ASCII set that cannot start with a dash (never option-like).
+    # Not in defs.json (the schema only caps it at 128): the host's review id. Intentionally
+    # looser than a sibling's id pattern, so it accepts every id the pinned pr-comment and
+    # forgectl schemas can emit; it cannot start with a dash (never option-like). A null review
+    # id is handled by callers (is_valid_id(None) is False).
     "review_id": re.compile(r"[A-Za-z0-9._:@/=+#][A-Za-z0-9._:@/=+#-]{0,127}"),
 }
 
@@ -123,7 +179,9 @@ def is_valid_id(kind: str, value: object) -> bool:
     if grammar.fullmatch(value) is None:
         return False
     if kind == "host":
-        return len(value) <= 261  # 253-character name, ':' and a 5-digit port
+        # A flat defensive bound (253-character name, ':' and a 5-digit port), not a per-label
+        # check: the grammar above already limits what a label may contain.
+        return len(value) <= 261
     if kind == "round_id":
         number = value.rsplit("#", 1)[1]
         # Stricter than defs.json: rounds count from 1, no leading zeros, bounded digits.
@@ -135,8 +193,8 @@ class LowerContractMismatch(Exception):
     """A sibling (or hook) returned a value that breaks its contract.
 
     Maps to the error envelope ``code: failed``, ``reason: lower_contract_mismatch`` with
-    ``lower_tool``, exit 12. The offending value is never stored raw: ``shown`` is sanitized
-    and capped, so the message is safe to print.
+    ``lower_tool``, exit 12. Nothing is stored raw: ``lower_tool``, ``field``, ``kind`` and
+    ``shown`` are sanitized and capped, so the message is safe to print.
     """
 
     exit_code: Final = 12
@@ -144,16 +202,15 @@ class LowerContractMismatch(Exception):
     reason: Final = "lower_contract_mismatch"
 
     def __init__(self, lower_tool: str, field: str, kind: str, value: object) -> None:
-        self.lower_tool = lower_tool
-        self.field = field
-        self.kind = kind
+        self.lower_tool = sanitize_text(str(lower_tool), limit=64)
+        self.field = sanitize_text(str(field), limit=64)
+        self.kind = sanitize_text(str(kind), limit=64)
         if isinstance(value, str):
             self.shown = sanitize_text(value, limit=64)
         else:
             self.shown = f"<{type(value).__name__}>"
         super().__init__(
-            f"{sanitize_text(lower_tool, limit=64)} returned an invalid {kind} "
-            f"in {sanitize_text(field, limit=64)}: {self.shown}"
+            f"{self.lower_tool} returned an invalid {self.kind} in {self.field}: {self.shown}"
         )
 
 
@@ -169,42 +226,3 @@ def check_sibling_ids(lower_tool: str, fields: Mapping[str, tuple[str, object]])
     """Validate ``{field: (kind, value)}`` read from one sibling; first mismatch raises."""
     for field, (kind, value) in fields.items():
         validate_id(kind, value, lower_tool=lower_tool, field=field)
-
-
-# --- identifiers typed by a human ----------------------------------------------------------
-
-_MIN_PREFIX: Final = 4
-_ITEM_PREFIX_RE: Final = re.compile(r"(?:rw-)?([a-z2-7]{1,8})")
-
-
-class ItemRefError(ValueError):
-    """A typed item or round reference is malformed (a usage error, exit 2)."""
-
-
-def parse_item_ref(text: str) -> str:
-    """Normalize a typed item id or prefix to ``rw-<chars>`` (4 to 8 chars after ``rw-``).
-
-    Matching a prefix against stored items (unique, ambiguous, unknown) belongs to the store.
-    """
-    if len(text) > _MAX_ID_LENGTH:
-        raise ItemRefError("item id too long")
-    match = _ITEM_PREFIX_RE.fullmatch(text)
-    if match is None:
-        raise ItemRefError("not an item id")
-    chars = match.group(1)
-    if len(chars) < _MIN_PREFIX:
-        raise ItemRefError(f"item id prefix needs at least {_MIN_PREFIX} characters")
-    return f"rw-{chars}"
-
-
-def parse_round_ref(text: str) -> tuple[str, int | None]:
-    """Split a typed ``<item id or prefix>`` or ``<item id or prefix>#<n>`` reference."""
-    if len(text) > _MAX_ID_LENGTH:
-        raise ItemRefError("reference too long")
-    head, sep, number = text.partition("#")
-    item = parse_item_ref(head)
-    if not sep:
-        return item, None
-    if re.fullmatch(r"[1-9][0-9]{0,8}", number) is None:
-        raise ItemRefError("round number must be a positive integer")
-    return item, int(number)
