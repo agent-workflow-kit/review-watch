@@ -134,6 +134,35 @@ def pre_payload() -> dict[str, Any]:
     )
 
 
+def _reap_exact(pidfile: Path, expected: str, wait: float = 6.0) -> None:
+    """Wait for the exact recorded PID to end; kill it only if it still is the expected program."""
+    if not pidfile.exists():
+        return
+    pid = int(pidfile.read_text().split()[0])
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    out = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=10
+    ).stdout
+    if expected in out:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            return
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+
+
 def recorder_lines(path: Path) -> list[str]:
     return path.read_text().splitlines() if path.exists() else []
 
@@ -350,16 +379,21 @@ import subprocess
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 child = subprocess.Popen([sys.executable, "-c",
     "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
-open({str(pids)!r}, "w").write(f"{{os.getpid()}} {{child.pid}}")
+tmp = {str(pids)!r} + ".tmp"
+open(tmp, "w").write(f"{{os.getpid()}} {{child.pid}}")
+os.rename(tmp, {str(pids)!r})
 time.sleep(60)
 """,
     )
     start = time.monotonic()
     run = hooks.run_hook(
-        spec(cmd, timeout=1.0), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1"
+        spec(cmd, timeout=4.0), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1"
     )
-    assert time.monotonic() - start < 15
+    assert time.monotonic() - start < 20
     assert run.timed_out and run.outcome == "timeout" and run.exit_code is None
+    ready = time.monotonic() + 5
+    while not pids.exists() and time.monotonic() < ready:
+        time.sleep(0.05)
     leader, child = (int(x) for x in pids.read_text().split())
     for pid in (leader, child):
         deadline = time.monotonic() + 5
@@ -375,18 +409,24 @@ time.sleep(60)
 
 def test_survivors_after_a_normal_exit_do_not_hold_the_call(tmp_path: Path) -> None:
     """Decision: the leader's exit ends the hook; survivors are left alone (not killed)."""
-    cmd = "sleep 3 >/dev/null 2>&1 & exit 0"
+    pidfile = tmp_path / "survivor.pid"
+    cmd = f"sleep 3 >/dev/null 2>&1 & echo $! > {shlex.quote(str(pidfile))}; exit 0"
     start = time.monotonic()
-    run = hooks.run_hook(spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1")
-    assert run.exit_code == 0
-    assert time.monotonic() - start < 2.9
+    try:
+        run = hooks.run_hook(
+            spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1"
+        )
+        assert run.exit_code == 0
+        assert time.monotonic() - start < 2.9
+    finally:
+        _reap_exact(pidfile, "sleep")
 
 
 def test_huge_stdout_is_cut_and_the_hook_fails(tmp_path: Path) -> None:
     cmd = script(
         tmp_path,
         "sys.stdout.write('x' * (hooks_cap))\nsys.stdout.flush()\ntime.sleep(30)".replace(
-            "hooks_cap", str(hooks.STDOUT_CAP * 4)
+            "hooks_cap", str(hooks.STDOUT_CAP + 1024 * 1024)
         ),
     )
     start = time.monotonic()
@@ -1072,11 +1112,17 @@ time.sleep(1.5)
                 args, env={**clean_env, "PYTHONPATH": str(ROOT / "src")}, stdin=subprocess.DEVNULL
             )
         )
-    time.sleep(0.5)
-    go.write_text("go")
-    for p in procs:
-        assert p.wait(timeout=60) == 0
-    return [json.loads(o.read_text()) for o in outs]
+    try:
+        time.sleep(0.5)
+        go.write_text("go")
+        for p in procs:
+            assert p.wait(timeout=60) == 0
+        return [json.loads(o.read_text()) for o in outs]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=10)
 
 
 def test_two_processes_deliver_one_row_exactly_once(db: Store, root: Path, tmp_path: Path) -> None:
@@ -1100,10 +1146,12 @@ def test_a_crash_mid_delivery_redelivers_with_the_same_event_id(
 ) -> None:
     ids = seed_drafts(db)
     out = tmp_path / "seen"
+    hook_pid = tmp_path / "hook.pid"
     cmd = script(
         tmp_path,
         f"""
 doc = json.load(sys.stdin)
+open({str(hook_pid)!r}, "w").write(str(os.getpid()))
 open({str(out)!r}, "a").write(doc["event_id"] + "\\n")
 time.sleep(30)
 """,
@@ -1117,22 +1165,28 @@ time.sleep(30)
         stdin=subprocess.DEVNULL,
         start_new_session=True,
     )
-    deadline = time.monotonic() + 20
-    while not out.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert out.exists()
-    proc.kill()  # exact handle we started; the worker dies mid-delivery
-    proc.wait(timeout=10)
-    with Store.open(root) as fresh:
-        pending = fresh.pending_outbox(10)
-        assert [e.event_id for e in pending] == ids
-    # the hook child of the killed worker is its own group; it is bounded by its sleep.
-    with Store.open(root) as fresh:
-        cmd2, out2 = appender(tmp_path, "second")
-        d = hooks.OutboxDeliverer(fresh, lz.Leases(fresh), hook_set(spec(cmd2)))
-        report = d.run()
-        assert report.delivered == 1
-        assert recorder_lines(out2) == ids
+    try:
+        deadline = time.monotonic() + 20
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert out.exists()
+        proc.kill()  # exact handle we started; the worker dies mid-delivery
+        proc.wait(timeout=10)
+        with Store.open(root) as fresh:
+            pending = fresh.pending_outbox(10)
+            assert [e.event_id for e in pending] == ids
+        with Store.open(root) as fresh:
+            cmd2, out2 = appender(tmp_path, "second")
+            d = hooks.OutboxDeliverer(fresh, lz.Leases(fresh), hook_set(spec(cmd2)))
+            report = d.run()
+            assert report.delivered == 1
+            assert recorder_lines(out2) == ids
+    finally:
+        # the orphaned hook of the killed worker: end exactly that PID (verified by its script).
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        _reap_exact(hook_pid, "hook.py", wait=0.1)
 
 
 # --- pins and hostile stored rows -----------------------------------------------------------
@@ -1181,3 +1235,305 @@ def test_a_hook_cannot_change_the_stored_document_it_was_given(
     assert "event_id" not in json.loads(
         db.conn.execute("SELECT data FROM events WHERE hook = 'post-draft'").fetchone()[0]
     )
+
+
+# --- review round 1: hardening ---------------------------------------------------------------
+
+
+def create_round_after(db: Store, item_id: str, n: int) -> str:
+    """A round created after every record written so far (the fake clock stands at 12:00)."""
+    rid = f"{item_id}#{n}"
+    stamp = "2026-10-02T13:00:00.000000Z"
+    db.conn.execute(
+        "INSERT INTO rounds (id, item_id, n, state, created_at, updated_at, head_sha, tier,"
+        " session_launched) VALUES (?, ?, ?, 'posted', ?, ?, ?, 1, 1)",
+        (rid, item_id, n, stamp, stamp, SHA),
+    )
+    return rid
+
+
+def move_round_state(db: Store, item_id: str) -> None:
+    """Any round state record: it resets the once-per-episode memory of refusals."""
+    db.append_event(item_id, "round_state", {"to": "posted"}, round_id=f"{item_id}#1")
+
+
+def test_enqueue_after_reconcile_does_not_duplicate_round_limit(db: Store, book: rz.Rounds) -> None:
+    item_id = make_capped_item(db, book)
+    out = refuse(book, item_id)
+    assert len(hooks.reconcile_attention(db)) == 1
+    assert hooks.enqueue_outcome(db, out) == []
+    assert outbox_reasons(db) == ["round_limit"]
+
+
+def test_enqueue_outcome_twice_enqueues_once(db: Store, book: rz.Rounds) -> None:
+    item_id = make_capped_item(db, book)
+    out = refuse(book, item_id)
+    assert len(hooks.enqueue_outcome(db, out)) == 1
+    assert hooks.enqueue_outcome(db, out) == []
+    assert outbox_reasons(db) == ["round_limit"]
+
+
+def test_round_state_moving_does_not_duplicate_round_limit(db: Store, book: rz.Rounds) -> None:
+    item_id = make_capped_item(db, book)
+    hooks.enqueue_outcome(db, refuse(book, item_id))
+    move_round_state(db, item_id)
+    again = refuse(book, item_id)
+    assert again.logged  # the memory was reset by the round record
+    assert hooks.enqueue_outcome(db, again) == []
+    assert outbox_reasons(db) == ["round_limit"]
+
+
+def test_a_round_created_since_allows_a_second_round_limit(db: Store, book: rz.Rounds) -> None:
+    item_id = make_capped_item(db, book)
+    hooks.enqueue_outcome(db, refuse(book, item_id))
+    create_round_after(db, item_id, 2)
+    move_round_state(db, item_id)
+    db.conn.execute("UPDATE items SET state = 'posted' WHERE id = ?", (item_id,))
+    out = refuse_at(book, item_id, max_rounds=2)
+    assert len(hooks.enqueue_outcome(db, out)) == 1
+    assert outbox_reasons(db) == ["round_limit", "round_limit"]
+
+
+def refuse_at(book: rz.Rounds, item_id: str, max_rounds: int) -> rz.NotCreated:
+    item = book.items.get(item_id)
+    out = book.create(
+        item_id,
+        "re_request",
+        expect_item_state=item.state,
+        expect_item_rev=item.rev,
+        head_sha=SHA,
+        base_ref="main",
+        tier=1,
+        tier_reasons=("lines_medium",),
+        max_rounds=max_rounds,
+    )
+    assert isinstance(out, rz.NotCreated), out
+    return out
+
+
+def failing_run(spec_: hooks.HookSpec, *_a: Any, **_k: Any) -> hooks.HookRun:
+    return hooks.HookRun(spec_.name, "exited", 1, 0, False, spec_.is_async)
+
+
+def test_default_attempts_reach_the_hour_cap_and_die_on_the_twelfth(
+    db: Store, leases: lz.Leases, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = seed_drafts(db)
+    monkeypatch.setattr(hooks, "run_hook", failing_run)
+    d = deliverer(db, leases, hook_set(spec("true")))
+    assert d.max_attempts == 12
+    for attempt in range(1, 12):
+        assert d.run().failed == 1
+        delay = min(3600.0, 60.0 * 2 ** (attempt - 1))
+        stamp = d._state(ids[0])["not_before"]
+        assert hooks._parse_stamp(stamp) == clock.now + timedelta(seconds=delay)
+        clock.tick(3601)
+    assert d.run().dead == 1
+    assert db.pending_outbox(10) == []
+
+
+@pytest.mark.parametrize("bad", ["a\u2028b", "a\u0085b", "a\u202eb", "a\u200bb", "a\u2029b"])
+@pytest.mark.parametrize("flag", [True, False])
+def test_unicode_control_format_and_separator_characters_are_refused(bad: str, flag: bool) -> None:
+    with pytest.raises(hooks.HookConfigError):
+        hooks.check_command(f"echo {bad}", flag=flag)
+
+
+def test_multibyte_text_is_accepted_and_the_limit_counts_utf8_bytes() -> None:
+    assert hooks.check_command("echo café 日本") == "echo café 日本"
+    limit = hooks.MAX_COMMAND_LENGTH
+    hooks.check_command("e" * limit)
+    with pytest.raises(hooks.HookConfigError):
+        hooks.check_command("é" * (limit // 2 + 1))  # 2 bytes each, over the byte limit
+    hooks.check_command("é" * (limit // 2))
+
+
+def test_config_commands_may_hold_a_tab_and_newlines_but_flags_no_newline() -> None:
+    hooks.check_command("a\tb\nc")
+    with pytest.raises(hooks.HookConfigError):
+        hooks.check_command("a\nb", flag=True)
+    hooks.check_command("a\tb", flag=True)
+
+
+def test_the_deliverer_is_reusable_after_a_lost_lease(
+    db: Store, leases: lz.Leases, tmp_path: Path
+) -> None:
+    seed_drafts(db)
+    cmd, out = appender(tmp_path)
+    d = deliverer(db, leases, hook_set(spec(cmd)))
+    d.cancel.set()  # what a lost lease leaves behind
+    assert d.run().delivered == 1
+    assert len(recorder_lines(out)) == 1
+
+
+def test_failure_reason_must_be_in_the_schema_enum(db: Store) -> None:
+    item_id = mk_item(db)
+    rid = mk_round(db, item_id)
+    good = rz.Attention("failed", "round", rid, {"failure_reason": "expired", "retryable": False})
+    assert hooks.attention_body(db, good)["details"]["failure_reason"] == "expired"
+    bad = rz.Attention("failed", "round", rid, {"failure_reason": "banana"})
+    with pytest.raises(hooks.HookConfigError):
+        hooks.attention_body(db, bad)
+
+
+def test_failure_reasons_equal_the_schema() -> None:
+    defs = schema_helpers.load_schema("defs")["$defs"]
+    assert tuple(defs["failure_reason"]["enum"]) == hooks._FAILURE_REASONS
+
+
+def test_deferred_rows_do_not_consume_the_scan_window(
+    db: Store, leases: lz.Leases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = seed_drafts(db, 4)
+    failing = set(ids[:2])
+
+    def run(spec_: hooks.HookSpec, payload: Any, **_k: Any) -> hooks.HookRun:
+        code = 1 if payload["event_id"] in failing else 0
+        return hooks.HookRun(spec_.name, "exited", code, 0, False, spec_.is_async)
+
+    monkeypatch.setattr(hooks, "run_hook", run)
+    d = deliverer(db, leases, hook_set(spec("true")), scan=2, batch=2)
+    first = d.run()
+    assert first.failed == 2
+    second = d.run()  # rows 1 and 2 are in backoff; rows 3 and 4 are past the scan window
+    assert second.delivered == 2 and second.deferred == 2
+    assert [e.event_id for e in db.pending_outbox(10)] == ids[:2]
+
+
+def test_an_exception_in_the_loop_cancels_an_async_hook_and_returns_promptly(
+    db: Store, leases: lz.Leases, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_drafts(db, 2)
+    cmd = script(tmp_path, "sys.stdin.read()\ntime.sleep(25)")
+    d = deliverer(db, leases, hook_set(spec(cmd, timeout=25.0, is_async=True)))
+    real = d._due
+    calls: list[str] = []
+
+    def due(row: Any, now: Any) -> bool:
+        calls.append(row.event_id)
+        if len(calls) == 2:
+            time.sleep(0.5)  # let the first hook start
+            raise RuntimeError("boom")
+        return real(row, now)
+
+    monkeypatch.setattr(d, "_due", due)
+    start = time.monotonic()
+    with pytest.raises(RuntimeError):
+        d.run()
+    assert time.monotonic() - start < 15
+    assert d._claim() is not None  # the lease was released
+
+
+def test_an_unexpected_exception_in_a_sync_hook_is_a_failed_run_and_blocks_nothing(
+    db: Store, leases: lz.Leases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = seed_drafts(db, 3)
+
+    def run(spec_: hooks.HookSpec, payload: Any, **_k: Any) -> hooks.HookRun:
+        if payload["event_id"] == ids[0]:
+            raise ValueError("surprise")
+        return hooks.HookRun(spec_.name, "exited", 0, 0, False, spec_.is_async)
+
+    monkeypatch.setattr(hooks, "run_hook", run)
+    d = deliverer(db, leases, hook_set(spec("true")))
+    report = d.run()
+    assert report.failed == 1 and report.delivered == 2
+    assert [e.event_id for e in db.pending_outbox(10)] == [ids[0]]
+    assert d._state(ids[0])["attempts"] == 1
+
+
+def test_a_failing_recorder_cannot_abort_other_rows(
+    db: Store, leases: lz.Leases, tmp_path: Path
+) -> None:
+    seed_drafts(db, 2)
+
+    class Boom(hooks.HookRecorder):
+        calls = 0
+
+        def record(self, *_a: Any, **_k: Any) -> None:
+            Boom.calls += 1
+            if Boom.calls == 1:
+                raise RuntimeError("sink")
+
+    cmd, out = appender(tmp_path)
+    d = deliverer(db, leases, hook_set(spec(cmd)), recorder=Boom())
+    report = d.run()
+    assert report.delivered == 1 and report.failed == 1 and len(recorder_lines(out)) == 2
+    assert len(db.pending_outbox(10)) == 1  # the guarded row stays pending for the next pass
+
+
+@pytest.mark.parametrize("bad", ["x", "1e999", "null", "[1]", "-3", "true", "2.5", "{}"])
+def test_a_corrupt_attempts_value_is_treated_as_none(
+    db: Store, leases: lz.Leases, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    ids = seed_drafts(db)
+    monkeypatch.setattr(hooks, "run_hook", failing_run)
+    key = hooks._meta_key(ids[0])
+    db.conn.execute(
+        "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
+        (key, '{"attempts": ' + bad + "}", db.now()),
+    )
+    d = deliverer(db, leases, hook_set(spec("true")))
+    assert d.run().failed == 1
+    assert d._state(ids[0])["attempts"] == 1
+
+
+@pytest.mark.parametrize("bad", ['"x"', "1e999", "null", "[1]", "-3", "true", "5", "{}"])
+def test_a_corrupt_not_before_value_does_not_park_or_crash(
+    db: Store, leases: lz.Leases, tmp_path: Path, bad: str
+) -> None:
+    ids = seed_drafts(db)
+    db.conn.execute(
+        "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
+        (hooks._meta_key(ids[0]), '{"attempts": 1, "not_before": ' + bad + "}", db.now()),
+    )
+    cmd, out = appender(tmp_path)
+    assert deliverer(db, leases, hook_set(spec(cmd))).run().delivered == 1
+
+
+def test_a_corrupt_meta_document_is_ignored(db: Store, leases: lz.Leases, tmp_path: Path) -> None:
+    ids = seed_drafts(db)
+    for value in ("[1]", "not json", '"x"'):
+        db.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)",
+            (hooks._meta_key(ids[0]), value, db.now()),
+        )
+        d = deliverer(db, leases, hook_set(spec("exit 1")))
+        assert d.run().failed == 1
+        db.conn.execute("DELETE FROM meta WHERE key = ?", (hooks._meta_key(ids[0]),))
+
+
+def test_exit_zero_output_between_the_old_and_the_new_cap_is_accepted(tmp_path: Path) -> None:
+    assert hooks.STDOUT_CAP == 32 * 1024 * 1024
+    cmd = script(tmp_path, "sys.stdout.write('x' * (300 * 1024))")
+    run = hooks.run_hook(spec(cmd), pre_payload(), object_type="round", object_id="rw-aaaaaaaa#1")
+    assert run.ok and run.outcome == "exited"
+
+
+def test_reconcile_skips_a_bad_candidate_with_a_warning_and_continues(
+    db: Store, root: Path, book: rz.Rounds, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_item = make_capped_item(db, book)
+    refuse(book, bad_item)
+    other = mk_item(db, 2)
+    held = mk_round(db, other, 1, "queued")
+    db.conn.execute(
+        "UPDATE rounds SET queue_reason = 'held', escalations = 1 WHERE id = ?", (held,)
+    )
+    real = hooks.enqueue_attention
+
+    def flaky(store: Store, attention: rz.Attention) -> str:
+        if attention.object_id == bad_item:
+            raise hooks.HookConfigError("corrupt row")
+        return real(store, attention)
+
+    monkeypatch.setattr(hooks, "enqueue_attention", flaky)
+    log = tmp_path_log(root)
+    made = hooks.reconcile_attention(db, recorder=hooks.HookRecorder(writer=log))
+    assert len(made) == 1 and made[0].startswith(held)
+    records = [json.loads(line) for line in (root / "log.jsonl").read_text().splitlines()]
+    assert any(r.get("event") == "warning" and r["code"] == "reconcile_skipped" for r in records)
+
+
+def tmp_path_log(root: Path) -> LogWriter:
+    return LogWriter(root)

@@ -95,8 +95,13 @@ _WRAPPERS = frozenset(
     {"env", "nohup", "sudo", "doas", "command", "xargs", "exec", "time", "timeout", "nice",
      "setsid", "stdbuf", "busybox", "watch", "script", "flock", "ionice", "chroot", "strace",
      "ltrace", "gdb", "ssh", "find", "parallel", "at", "batch", "taskset", "chrt", "nsenter",
-     "unshare", "systemd-run", "su", "uv", "npx", "eval", "builtin", "trap"} | _SHELLS
+     "unshare", "systemd-run", "su", "uv", "npx", "eval", "builtin", "trap", "caffeinate",
+     "arch", "runuser", "fakeroot", "setpriv", "pkexec", "bwrap", "numactl", "unbuffer"}
+    | _SHELLS
 )  # fmt: skip
+_CONTINUATION = re.compile(r"\\\r?\n")  # a backslash-newline pair joins two lines
+# A command word that is a whole variable or parameter expansion (``$c``, ``${C:-crontab}``).
+_WHOLE_EXPANSION = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\}|[0-9@*#?$!-])\Z")
 _SHELL_META = re.compile(r"[\s;&|()`$<>]")  # a token with these is scanned as a shell string
 _SEP_CHARS = frozenset(";&|()")
 _KEYWORDS = frozenset(
@@ -304,7 +309,7 @@ def _check_git(argv: Sequence[str]) -> None:
 
 
 def _shell_words(text: str) -> list[str]:
-    text = text.replace("\n", " ; ").replace("`", " ; ")
+    text = _CONTINUATION.sub("", text).replace("\n", " ; ").replace("`", " ; ")
     try:
         lex = shlex.shlex(text, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -326,6 +331,18 @@ def _substitution_bodies(text: str) -> Iterator[str]:
         yield text[match.end() : end]
     parts = text.split("`")
     yield from parts[1::2]
+
+
+def _refuse_indirect(word: str) -> None:
+    """Refuse a command word the shell would only resolve at run time.
+
+    ``$'crontab'`` and ``$"tmux"`` reach this scan as ``$crontab`` (the quotes are gone), a whole
+    expansion (``$c``, ``${C:-crontab}``) hides the name; ``$HOME/bin/tool`` names a path and
+    passes.
+    """
+    if len(word) > 1 and word[0] == "$" and word[1] != "(":
+        if _WHOLE_EXPANSION.match(word) or "/" not in word:
+            raise GatewayRefusal(f"refused: command word {_echo(word)} is only known at run time")
 
 
 def _scan_command(words: Sequence[str]) -> None:
@@ -350,6 +367,7 @@ def _scan_command(words: Sequence[str]) -> None:
     if not rest:
         return
     rest[0] = rest[0].lstrip("{!")
+    _refuse_indirect(rest[0])
     base = _basename(rest[0])
     if base in STATE_CHANGING_TOOLS:
         raise _refuse_tool(base)
@@ -367,6 +385,7 @@ def _scan_shell_string(text: str) -> None:
     ``VAR=x`` assignments, redirections and keywords are skipped. ``echo tmux is nice`` and
     ``git log -- crontab`` pass. Best effort: expansion tricks are not followed.
     """
+    text = _CONTINUATION.sub("", text)
     for body in _substitution_bodies(text):
         _scan_shell_string(body)
     command: list[str] = []

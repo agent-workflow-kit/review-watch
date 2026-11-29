@@ -831,6 +831,84 @@ def test_tool_names_outside_command_position_are_allowed(argv: list[str]) -> Non
     assert gateway.check_argv(argv) == tuple(argv)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sh", "-c", "crontab\\\n -l"],
+        ["sh", "-c", "cr\\\nontab -l"],
+        ["sh", "-c", "true\\\r\n; tmux ls"],
+        ["sh", "-c", "echo $(cr\\\nontab -l)"],
+    ],
+)
+def test_backslash_newline_continuation_does_not_hide_a_refused_tool(argv: list[str]) -> None:
+    with pytest.raises(GatewayRefusal, match="refused"):
+        gateway.check_argv(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["sh", "-c", "echo a\necho b"], ["sh", "-c", "echo a \\\n  b\nls"]],
+)
+def test_plain_multiline_and_continued_commands_still_pass(argv: list[str]) -> None:
+    assert gateway.check_argv(argv) == tuple(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sh", "-c", "$'crontab' -l"],
+        ["sh", "-c", '$"tmux" ls'],
+        ["sh", "-c", "$c -l"],
+        ["sh", "-c", "${C:-crontab} -l"],
+        ["sh", "-c", "${C:-/usr/bin/crontab} -l"],
+        ["sh", "-c", "x=1; $t ls"],
+        ["sh", "-c", "$'cron\\x74ab' -l"],
+    ],
+)
+def test_indirect_command_words_are_refused(argv: list[str]) -> None:
+    with pytest.raises(GatewayRefusal, match="refused"):
+        gateway.check_argv(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sh", "-c", "$HOME/bin/hook"],
+        ["sh", "-c", "${HOME}/bin/hook --flag"],
+        ["sh", "-c", "echo $c"],
+        ["sh", "-c", "x=$(date) ls"],
+    ],
+)
+def test_path_style_variable_commands_are_allowed(argv: list[str]) -> None:
+    assert gateway.check_argv(argv) == tuple(argv)
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        ["caffeinate", "-i"],
+        ["arch", "-arm64"],
+        ["runuser", "-u", "me", "--"],
+        ["fakeroot"],
+        ["setpriv", "--reuid", "1"],
+        ["pkexec"],
+        ["bwrap", "--ro-bind", "/", "/"],
+        ["numactl", "--cpunodebind=0"],
+        ["unbuffer"],
+        ["doas", "-u", "me"],
+        ["chroot", "/r"],
+        ["stdbuf", "-o0"],
+        ["ionice", "-c", "3"],
+        ["chrt", "-f", "1"],
+        ["taskset", "1"],
+    ],
+)
+def test_more_wrappers_cannot_hide_a_refused_tool(wrapper: list[str]) -> None:
+    for tool in ("crontab", "tmux"):
+        with pytest.raises(GatewayRefusal, match="refused"):
+            gateway.check_argv([*wrapper, tool, "-l"])
+
+
 def test_crontab_typed_calls_still_pass_the_scanner(fake_gateway: FakeGateway) -> None:
     gateway.crontab_write("x")
     assert fake_gateway.calls[0].argv == ("crontab", "-")

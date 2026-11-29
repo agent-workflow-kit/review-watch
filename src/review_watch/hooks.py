@@ -29,12 +29,13 @@ Decisions (the interface leaves them open; each has a test):
   with the three documented variables set over it.
 * **Failure of a post hook** (non-zero exit, timeout, refusal, oversized output) leaves the
   outbox row pending: retried by a later pass with exponential backoff (``backoff_base`` doubling
-  up to ``backoff_cap``), at most ``max_attempts`` attempts, then the row is marked delivered and
-  recorded as dead in ``meta`` (``ob:<hash of event id>``) with a warning. Other rows never wait
-  for it. A stored backoff stamp further than ``backoff_cap`` in the future (the clock stepped
-  back) is rewritten to ``now + backoff_cap``. With several hooks for one event a retry reruns all
-  of them (receivers deduplicate on ``event_id``). An event with no configured hook is marked
-  delivered without running anything.
+  up to ``backoff_cap``), at most ``max_attempts`` attempts (default 12, about seven hours), then
+  the row is marked delivered and recorded as dead in ``meta`` (``ob:<hash of event id>``) with a
+  warning (``hook_delivery_dead``). Other rows never wait for it. A stored backoff stamp further
+  than ``backoff_cap`` in the future (the clock stepped back) is rewritten to
+  ``now + backoff_cap``. With several hooks for one event a retry reruns all of them
+  (receivers deduplicate on ``event_id``). An event with no configured hook is marked delivered
+  without running anything.
 * **Claim.** One pass at a time holds the ``outbox`` lease (kept alive by a heartbeat; a lost
   lease cancels the hooks in flight and the pass writes nothing more). A second process gets
   ``locked`` and does nothing: it cannot deliver a row twice because rows are read after the
@@ -62,7 +63,8 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+import unicodedata
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -88,7 +90,7 @@ POST_HOOKS: Final = HOOK_NAMES[1:]
 DEFAULT_TIMEOUT: Final = 30.0
 MAX_FLAG_HOOKS: Final = 16
 MAX_COMMAND_LENGTH: Final = 4096
-STDOUT_CAP: Final = 256 * 1024
+STDOUT_CAP: Final = 32 * 1024 * 1024  # the interface cap on child stdout
 MAX_PAYLOAD_BYTES: Final = 64 * 1024
 MAX_DECISION_IDS: Final = 16
 _MAX_ID_DOC_BYTES: Final = 64 * 1024
@@ -132,6 +134,14 @@ ATTENTION_REASONS: Final = (
 _ITEM_REASONS: Final = frozenset({"round_limit", "daily_limit"})
 _KINDS: Final = ("session", "pre_run", "pre_round")
 _STALE_REASONS: Final = ("stale_head", "retargeted")
+_FAILURE_REASONS: Final = (
+    "prefetch_failed", "stale_head", "too_large", "launch_failed", "canceled", "session_failed",
+    "unreported", "killed", "timeout", "lost", "runner_lost", "agent_gone", "expired",
+    "implicit_done", "artifact_missing", "artifact_mismatch", "skill_missing",
+    "artifact_invalid", "internal", "no_run", "draft_invalid", "pre_run_vetoed", "launch_usage",
+    "tool_missing", "tool_too_old", "no_tmux", "state_unsafe", "schema_newer", "plugin_changed",
+    "lower_failed", "not_open", "unknown_host", "lower_refused", "lower_contract_mismatch",
+)  # fmt: skip
 _CODES: Final = (
     "tool_missing",
     "tool_too_old",
@@ -155,7 +165,6 @@ _PR_RE: Final = re.compile(_HOST + r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9]
 _SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
 _DRAFT_RE: Final = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
 _ACTOR_RE: Final = re.compile(r"(human|auto):[A-Za-z0-9._@-]{1,64}")
-_REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _TIER_REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
@@ -187,15 +196,20 @@ class HookSet:
 
 
 def check_command(cmd: object, *, flag: bool = False) -> str:
-    """A hook command: non-blank, no control characters (a flag command is also one line)."""
+    """A hook command: non-blank, no control, format or line-separator characters (Unicode
+    categories C* and Zl, Zp; a tab is fine, a newline only outside a flag), at most 4096 UTF-8
+    bytes."""
     if not isinstance(cmd, str) or not cmd.strip():
         raise HookConfigError("a hook command must not be blank")
-    if len(cmd) > MAX_COMMAND_LENGTH:
-        raise HookConfigError(f"a hook command is at most {MAX_COMMAND_LENGTH} characters")
+    if len(cmd.encode("utf-8", "surrogatepass")) > MAX_COMMAND_LENGTH:
+        raise HookConfigError(f"a hook command is at most {MAX_COMMAND_LENGTH} bytes")
     allowed = "\t" if flag else "\t\n"
     for ch in cmd:
-        if (ord(ch) < 32 and ch not in allowed) or ord(ch) == 0x7F:
-            raise HookConfigError("a hook command holds a control character")
+        if ch in allowed:
+            continue
+        category = unicodedata.category(ch)
+        if category[0] == "C" or category in ("Zl", "Zp"):
+            raise HookConfigError("a hook command holds a control or invisible character")
     return cmd
 
 
@@ -313,8 +327,6 @@ def pre_round_payload(*, repo: str, request: PreRoundRequest) -> dict[str, Any]:
     base.update(
         tier=request.tier, tier_reasons=reasons, trigger=request.trigger, forced=request.forced
     )
-    for key in ("event_id",):
-        base.pop(key, None)
     return base
 
 
@@ -395,9 +407,10 @@ def _details(raw: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = dict.fromkeys(ATTENTION_DETAIL_KEYS)
     out.update(raw)
     _need(out["kind"] is None or out["kind"] in _KINDS, "details.kind")
-    for key in ("failure_reason",):
-        v = out[key]
-        _need(v is None or (isinstance(v, str) and _REASON_RE.fullmatch(v) is not None), key)
+    _need(
+        out["failure_reason"] is None or out["failure_reason"] in _FAILURE_REASONS,
+        "failure_reason",
+    )
     _need(out["stale_reason"] is None or out["stale_reason"] in _STALE_REASONS, "stale_reason")
     _need(out["retryable"] is None or type(out["retryable"]) is bool, "retryable")
     _need(out["host"] is None or is_valid_id("host", out["host"]), "details.host")
@@ -513,23 +526,39 @@ def enqueue_outcome(store: Store, outcome: Created | NotCreated) -> list[str]:
     ids: list[str] = []
     with store.transaction():
         for each in attention:
+            if each.reason == "round_limit" and _round_limit_queued(store, each.object_id):
+                continue  # once per item until a round was created after the last one
             ids.append(enqueue_attention(store, each))
     return ids
 
 
 _RECONCILE_LIMIT: Final = 100
-_LIMIT_ITEMS: Final = """
+# A ``round_limit`` outbox row of the item (``{item}`` is the item id expression) that no round
+# created after it has retired: the one predicate of enqueue_outcome and reconcile_attention.
+_LIMIT_QUEUED: Final = """
+EXISTS (SELECT 1 FROM events o WHERE o.hook = 'post-attention' AND o.object_id = {item}
+        AND json_extract(o.data, '$.reason') = 'round_limit'
+        AND NOT EXISTS (SELECT 1 FROM rounds q WHERE q.item_id = {item} AND q.created_at > o.ts))
+"""
+
+
+def _round_limit_queued(store: Store, item_id: str) -> bool:
+    sql = "SELECT " + _LIMIT_QUEUED.format(item=":item")
+    return bool(store.conn.execute(sql, {"item": item_id}).fetchone()[0])
+
+
+_LIMIT_ITEMS: Final = (
+    """
 SELECT e.item_id FROM events e
 WHERE e.hook IS NULL AND e.kind = 'round_not_created' AND e.item_id IS NOT NULL
   AND json_extract(e.data, '$.reason') = 'round_limit'
   AND e.id = (SELECT max(x.id) FROM events x WHERE x.item_id = e.item_id AND x.hook IS NULL
               AND x.kind = 'round_not_created' AND json_extract(x.data, '$.reason') = 'round_limit')
-  AND NOT EXISTS (SELECT 1 FROM events o WHERE o.hook = 'post-attention'
-                  AND o.object_id = e.item_id AND o.id > e.id
-                  AND json_extract(o.data, '$.reason') = 'round_limit')
+  AND NOT {queued}
   AND NOT EXISTS (SELECT 1 FROM rounds r WHERE r.item_id = e.item_id AND r.created_at > e.ts)
 ORDER BY e.id LIMIT ?
 """
+).replace("{queued}", _LIMIT_QUEUED.format(item="e.item_id"))
 _HELD_ROUNDS: Final = """
 SELECT r.id FROM rounds r
 WHERE r.state = 'queued' AND r.queue_reason = 'held'
@@ -540,25 +569,32 @@ ORDER BY r.created_at LIMIT ?
 """
 
 
-def reconcile_attention(store: Store) -> list[str]:
+def reconcile_attention(store: Store, recorder: HookRecorder | None = None) -> list[str]:
     """Enqueue the creation attentions a crash lost; returns the new event ids.
 
-    Covers a ``round_limit`` refusal whose record exists with no later ``round_limit`` outbox
-    row and no round created since, and a ``held`` round with no ``pre_round`` escalation row.
-    Idempotent: a second call finds nothing.
+    Covers a ``round_limit`` refusal whose record exists with no ``round_limit`` outbox row
+    (since the last round created) and no round created since, and a ``held`` round with no
+    ``pre_round`` escalation row. Idempotent: a second call finds nothing. A candidate whose row
+    cannot be built (a corrupt or missing object) is skipped with a ``reconcile_skipped``
+    warning; the others are still enqueued.
     """
     ids: list[str] = []
     with store.transaction():
         items = [r[0] for r in store.conn.execute(_LIMIT_ITEMS, (_RECONCILE_LIMIT,))]
         rounds = [r[0] for r in store.conn.execute(_HELD_ROUNDS, (_RECONCILE_LIMIT,))]
-        for item_id in items:
-            ids.append(enqueue_attention(store, Attention("round_limit", "item", item_id, {})))
-        for round_id in rounds:
-            ids.append(
-                enqueue_attention(
-                    store, Attention("escalated", "round", round_id, {"kind": "pre_round"})
-                )
-            )
+        wanted = [Attention("round_limit", "item", i, {}) for i in items] + [
+            Attention("escalated", "round", r, {"kind": "pre_round"}) for r in rounds
+        ]
+        for each in wanted:
+            store.conn.execute("SAVEPOINT reconcile_one")
+            try:
+                ids.append(enqueue_attention(store, each))
+            except (StoreError, HookConfigError):
+                store.conn.execute("ROLLBACK TO reconcile_one")
+                if recorder is not None:
+                    recorder.warning("reconcile_skipped", each.reason)
+            finally:
+                store.conn.execute("RELEASE reconcile_one")
     return ids
 
 
@@ -744,7 +780,7 @@ class HookRecorder:
                 self.store.append_event(
                     item_id, "hook_result", fields, round_id=round_id, level=level
                 )
-        except (StoreError, OSError, ValueError):
+        except Exception:  # a sink must never abort the caller's pass
             pass
 
     def warning(self, code: str, key: str, round_id: str | None = None) -> None:
@@ -753,7 +789,7 @@ class HookRecorder:
         extra = {} if round_id is None else {"round": round_id}
         try:
             self.writer.write("warning", "warn", code=code, key=key, **extra)
-        except (StoreError, OSError, ValueError):
+        except Exception:  # a sink must never abort the caller's pass
             pass
 
 
@@ -853,6 +889,13 @@ def _meta_key(event_id: str) -> str:
     return "ob:" + hashlib.sha256(event_id.encode("utf-8", "surrogateescape")).hexdigest()[:40]
 
 
+def _count(value: object) -> int:
+    """A stored attempt count; anything but a non-negative int (bool excluded) reads as 0."""
+    if type(value) is int and 0 <= value <= 1_000_000:
+        return value
+    return 0
+
+
 def _parse_stamp(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
 
@@ -875,7 +918,7 @@ class OutboxDeliverer:
         *,
         recorder: HookRecorder | None = None,
         batch: int = 20,
-        max_attempts: int = 5,
+        max_attempts: int = 12,
         backoff_base: float = 60.0,
         backoff_cap: float = 3600.0,
         deadline: float | None = None,
@@ -985,7 +1028,18 @@ class OutboxDeliverer:
 
     # -- the pass --------------------------------------------------------------------------
 
+    def _rows(self) -> Iterator[OutboxEvent]:
+        """Undelivered rows in order, page by page: a row in backoff never uses up the window."""
+        after = 0
+        while True:
+            page = self.store.pending_outbox(self.scan, after=after)
+            if not page:
+                return
+            yield from page
+            after = page[-1].seq
+
     def run(self) -> DeliveryReport:
+        self.cancel.clear()  # a lost lease of an earlier pass must not stop this one
         report = DeliveryReport()
         lease = self._claim()
         if lease is None:
@@ -998,7 +1052,7 @@ class OutboxDeliverer:
             started = self.monotonic()
             now = _parse_stamp(self.store.now())
             taken = 0
-            for row in self.store.pending_outbox(self.scan):
+            for row in self._rows():
                 if taken >= self.batch or self.cancel.is_set():
                     break
                 if self.deadline is not None and self.monotonic() - started >= self.deadline:
@@ -1030,11 +1084,14 @@ class OutboxDeliverer:
                         entry.runs.append(self._one(spec, payload))
                 pending.append(entry)
                 if not entry.futures:
-                    self._finish(entry, report, lease, now)
+                    self._finish_guarded(entry, report, lease, now)
             for entry in pending:
                 if entry.futures:
                     entry.runs.extend(self._join(f, entry.row.hook) for f in entry.futures)
-                    self._finish(entry, report, lease, now)
+                    self._finish_guarded(entry, report, lease, now)
+        except BaseException:
+            self.cancel.set()  # stop the hooks in flight; the shutdown below must not wait them out
+            raise
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)
@@ -1061,6 +1118,8 @@ class OutboxDeliverer:
             )
         except HookConfigError:
             return HookRun(spec.name, "refused", None, 0, False, spec.is_async)
+        except Exception:  # any other surprise is a failed run, never an aborted pass
+            return HookRun(spec.name, "spawn_failed", None, 0, False, spec.is_async)
 
     @staticmethod
     def _join(future: Future[HookRun], hook: str) -> HookRun:
@@ -1068,6 +1127,16 @@ class OutboxDeliverer:
             return future.result()
         except Exception:  # a worker must never lose the row: it counts as a failed run
             return HookRun(hook, "spawn_failed", None, 0, False, True)
+
+    def _finish_guarded(
+        self, entry: _Pending, report: DeliveryReport, lease: Lease, now: datetime
+    ) -> None:
+        """One row's bookkeeping must not abort the other rows: the row stays pending."""
+        try:
+            self._finish(entry, report, lease, now)
+        except Exception:
+            report.failed += 1
+            self.recorder.warning("hook_delivery_error", entry.row.hook)
 
     def _finish(self, entry: _Pending, report: DeliveryReport, lease: Lease, now: datetime) -> None:
         row = entry.row
@@ -1082,7 +1151,7 @@ class OutboxDeliverer:
                 report.delivered += 1
             self._forget(row.event_id)
             return
-        attempts = int(self._state(row.event_id).get("attempts", 0)) + 1
+        attempts = _count(self._state(row.event_id).get("attempts")) + 1
         if attempts >= self.max_attempts:
             self._give_up(row, report, lease, "delivery_dead", attempts)
             return
