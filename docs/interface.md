@@ -103,7 +103,7 @@ Closure is detected for every item that is not `closed`. An item with a non-term
 | `rejected` | a human rejected the round | yes |
 | `closed` | the PR merged or closed before the round ended, or the round was superseded (`closed_reason`: `pr_closed`, `pr_merged`, `superseded`) | yes |
 
-A round's `head_sha` is the PR head at creation, refreshed (with `base_ref`) from the cycle's `forgectl show` while the round is `queued`, set to `anchor.head_sha` when the draft is stored and moved to the new head after a re-anchor. `revision` is null before `drafted`. `run_id` is null while the round is `queued`.
+A round's `head_sha` is the PR head at creation, refreshed (with `base_ref`) from the cycle's `forgectl show` while the round is `queued`, set to `anchor.head_sha` (and `base_ref` to `anchor.base_ref`, when the draft's is a usable ref; otherwise the stored one stays) when the draft is stored and moved to the new head after a re-anchor. `revision` is null before `drafted`. `run_id` is null while the round is `queued`.
 
 `queue_reason` is recomputed each cycle with the precedence `held`, `submit_failed`, `retry_wait` (while `not_before` is in the future), `daily_limit`, `waiting_slot`.
 

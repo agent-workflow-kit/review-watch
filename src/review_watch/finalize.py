@@ -84,7 +84,7 @@ from .leases import (
     round_lease_name,
 )
 from .rounds import Attention, IllegalRoundTransition, RoundChange, Rounds
-from .sanitize import is_valid_id
+from .sanitize import is_safe_char, is_valid_id
 from .store import MAX_REVISION_BYTES, Store, StoreError, format_utc
 
 __all__ = [
@@ -129,6 +129,7 @@ _VERDICTS: Final = frozenset({"approve", "comment", "request_changes"})
 _SEVERITIES: Final = ("blocker", "major", "minor", "nit", "info", "unspecified")
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 
+_MAX_BASE_REF: Final = 256  # the round store's own bound
 _ROW_SQL: Final = (
     "SELECT escalation_kind, run_id, run_ids, job_id, phase, session_launched, hook_decision_ids,"
     " escalated_since FROM rounds WHERE id = ?"
@@ -440,6 +441,16 @@ class _Row:
     session_launched: bool
     hook_decision_ids: tuple[str, ...]
     escalated_since: str | None
+
+
+def _usable_base_ref(value: object) -> bool:
+    """The draft's ``anchor.base_ref`` as the round stores it (see ``rounds``): a short printable
+    string. Anything else is not written, so staleness never compares against a damaged base."""
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= _MAX_BASE_REF
+        and all(is_safe_char(c) for c in value)
+    )
 
 
 def _strings(raw: object) -> tuple[str, ...]:
@@ -926,6 +937,9 @@ class Finalizer:
             "head_sha": str(anchor["head_sha"]),
             "meta": json.dumps(meta, ensure_ascii=True, sort_keys=True),
         }
+        base_ref = anchor.get("base_ref")
+        if _usable_base_ref(base_ref):  # unknown stays as the round has it: never invented
+            updates["base_ref"] = base_ref
         steps.append(("drafted", run_id))
         change = self._commit(
             held, row, "drafted", "draft_stored", updates, steps, run_id=run_id, draft=(data, meta)

@@ -10,6 +10,9 @@ from typing import Any
 
 import pytest
 
+from review_watch import leases as lz
+from review_watch.discover import PrRead
+from review_watch.staleness import apply_pr_read
 from tests import fakes_jobsctl as fj
 from tests import fakes_review_run as fr
 from tests.faketools import Toolbox
@@ -322,3 +325,47 @@ def test_a_failed_run_with_an_unknown_reason_is_a_contract_mismatch(
     e.rr.set_scenario(fr.world([run]))
     assert e.fin.finalize(rid).detail == "lower_contract_mismatch"
     assert json.loads(e.row(rid)["failure"])["reason"] == "lower_contract_mismatch"
+
+
+def _draft_with_base(base: Any) -> dict[str, Any]:
+    doc = fr.draft(RUN, pr=PR1)
+    doc["anchor"]["base_ref"] = base
+    return doc
+
+
+@pytest.mark.parametrize("queued_base", ["main", None])
+def test_a_drafted_round_records_the_drafts_base_ref_anchor(
+    tmp_path: Path, fake_tools: Toolbox, queued_base: str | None
+) -> None:
+    e = make_fenv(tmp_path, fake_tools, rr=fr.world())
+    item, rid = e.running(run_obj("x", state="running"), base_ref=queued_base)
+    e.rr.set_scenario(
+        fr.world([run_obj(item, state="done")], drafts={RUN: _draft_with_base("release")})
+    )
+    assert e.fin.finalize(rid).outcome == "drafted"
+    assert e.row(rid)["base_ref"] == "release"
+
+
+@pytest.mark.parametrize("bad", [None, "", 7, "x" * 300, "a\x00b"])
+def test_an_unusable_draft_base_ref_leaves_the_rounds_base_ref_alone(
+    tmp_path: Path, fake_tools: Toolbox, bad: Any
+) -> None:
+    e = make_fenv(tmp_path, fake_tools, rr=fr.world())
+    item, rid = e.running(run_obj("x", state="running"))
+    e.rr.set_scenario(fr.world([run_obj(item, state="done")], drafts={RUN: _draft_with_base(bad)}))
+    e.fin.finalize(rid)  # drafted or failed, the unusable anchor is never stored
+    assert e.row(rid)["base_ref"] == "main"
+
+
+def test_a_base_move_marks_the_drafted_round_retargeted(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_fenv(tmp_path, fake_tools, rr=fr.world())
+    item, rid = e.running(run_obj("x", state="running"), base_ref=None)
+    e.rr.set_scenario(fr.world([run_obj(item, state="done")]))
+    assert e.fin.finalize(rid).outcome == "drafted"
+    assert e.row(rid)["base_ref"] == "main"
+    moved = PrRead(pr=PR1, pr_id="PR_1", state="open", head_sha=fr.SHA, base_ref="release")
+    apply_pr_read(e.db, lz.Leases(e.db), e.book, moved)
+    row = e.row(rid)
+    assert (row["state"], row["stale_reason"]) == ("stale", "retargeted")
