@@ -1,15 +1,723 @@
+"""The CLI frame: parsing, dispatch, output discipline, exit codes and signals."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 import pytest
 
-from review_watch import __version__
-from review_watch.cli import main
+from review_watch import __version__, cli
+from review_watch.command import CommandResult, Context
+from review_watch.errors import CliError
+from review_watch.render import Output, use_color
+from tests.schema_helpers import assert_valid
+
+COMMANDS = [
+    "poll",
+    "list",
+    "show",
+    "edit",
+    "accept",
+    "reject",
+    "rerun",
+    "resume",
+    "status",
+    "logs",
+    "cron",
+    "export",
+    "prune",
+    "browse",
+]
+
+# One valid invocation per command (a flag from every row of the interface table).
+VALID = {
+    "poll": ["poll", "--repo", "git.example.com/a/b", "--no-start", "--hook", "post-draft=true"],
+    "list": ["list", "--state", "drafted", "--state", "open", "--repo", "h/a", "--all"]
+    + ["--limit", "5", "--pr", "h/a#1"],
+    "show": ["show", "rw-aaaaaaaa", "--round", "2", "--draft", "--no-refresh"],
+    "edit": ["edit", "rw-aaaaaaaa", "--draft-file", "-", "--base-revision", "1"],
+    "accept": ["accept", "rw-aaaaaaaa#1", "--reanchor", "--dry-run", "--approve"]
+    + ["--override-escalation=scope", "--yes", "--expect-plan", "a" * 64],
+    "reject": ["reject", "rw-aaaaaaaa", "--reason-file", "-", "--dry-run", "--yes"],
+    "rerun": ["rerun", "rw-aaaaaaaa", "--force", "--dry-run", "--yes"],
+    "resume": ["resume", "rw-aaaaaaaa#1", "--prompt-file", "-", "--dry-run", "--yes"],
+    "status": ["status"],
+    "logs": ["logs", "rw-aaaaaaaa", "--round", "1", "--run", "--limit", "10"],
+    "cron": ["cron", "install", "--schedule", "*/5 * * * *", "--dry-run"],
+    "export": ["export", "--log", "--since", "2d"],
+    "prune": ["prune", "--older-than", "30d", "--dry-run"],
+    "browse": ["browse", "--focus", "rw-aaaaaaaa", "--result-file", "/x/r.json", "--all"],
+}
 
 
-def test_version_prints_version_and_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.fixture
+def config_file(tmp_path: Path) -> Path:
+    path = tmp_path / "config.yaml"
+    path.write_text("hosts:\n  - git.example.com\n", encoding="utf-8")
+    return path
+
+
+Run = Callable[..., tuple[int, str, str]]
+
+
+@pytest.fixture
+def run(capsys: pytest.CaptureFixture[str], config_file: Path) -> Run:
+    def _run(*argv: str, config: bool = True) -> tuple[int, str, str]:
+        full = list(argv) + (["--config", str(config_file)] if config else [])
+        code = cli.main(full)
+        cap = capsys.readouterr()
+        return code, cap.out, cap.err
+
+    return _run
+
+
+def envelope(out: str) -> dict[str, Any]:
+    doc = json.loads(out)
+    assert_valid(doc, "cli/error")
+    return doc["error"]
+
+
+@pytest.fixture
+def handler(monkeypatch: pytest.MonkeyPatch) -> Callable[[str, Callable[[Context], Any]], None]:
+    def install(name: str, fn: Callable[[Context], Any]) -> None:
+        handlers = dict(cli.HANDLERS)
+        handlers[name] = fn
+        monkeypatch.setattr(cli, "HANDLERS", handlers)
+
+    return install
+
+
+# --- version, help, no command ---------------------------------------------------------
+
+
+def test_version_prints_package_metadata(run: Run) -> None:
+    code, out, err = run("--version", config=False)
+    assert (code, err) == (0, "")
+    assert out.strip() == f"review-watch {__version__}"
+    assert __version__ in (importlib.metadata.version("review-watch"), "0+unknown")
+
+
+def test_version_wins_over_later_junk_but_not_after_dashdash(run: Run) -> None:
+    assert run("poll", "--version", "--bogus", config=False)[0] == 0
+    assert run("show", "--", "--version", config=False)[0] == 2  # an id, not a flag... stub
+
+
+def test_help_goes_to_stdout_and_exits_zero(run: Run) -> None:
+    code, out, err = run("--help", config=False)
+    assert code == 0 and err == ""
+    for name in COMMANDS:
+        assert name in out
+    assert run("poll", "-h", config=False)[0] == 0
+
+
+def test_no_command_is_a_usage_error(run: Run) -> None:
+    code, out, err = run("--json", config=False)
+    assert code == 2 and err == ""
+    assert envelope(out)["code"] == "usage"
+    code, out, err = run(config=False)
+    assert code == 2 and out == "" and "usage" in err
+
+
+def test_unknown_command(run: Run) -> None:
+    code, out, err = run("--json", "frobnicate", config=False)
+    assert code == 2
+    assert envelope(out)["code"] == "usage"
+
+
+# --- every command parses and reaches its stub ----------------------------------------
+
+
+def test_command_table_matches_the_interface() -> None:
+    assert list(cli.COMMANDS) == COMMANDS
+    assert set(cli.HANDLERS) == set(COMMANDS)
+
+
+@pytest.mark.parametrize("name", COMMANDS)
+def test_stub_exits_2_with_a_not_implemented_envelope(run: Run, name: str) -> None:
+    code, out, err = run(*VALID[name], "--json")
+    assert (code, err) == (2, "")
+    body = envelope(out)
+    assert body["code"] == "usage"
+    assert body["details"]["command"] == name
+    assert body["details"]["not_implemented"] is True
+
+
+@pytest.mark.parametrize("name", COMMANDS)
+def test_stub_in_human_mode_prints_one_line_on_stderr_only(run: Run, name: str) -> None:
+    code, out, err = run(*VALID[name])
+    assert code == 2 and out == ""
+    assert err.count("\n") == 1 and "not implemented" in err
+
+
+@pytest.mark.parametrize("name", COMMANDS)
+def test_global_flags_are_taken_by_every_command(run: Run, name: str) -> None:
+    code, _, _ = run(
+        *VALID[name], "--verbose", "--actor", "human:me", "--decision-id", "d1", "--json"
+    )
+    assert code == 2  # not_implemented, not a parse error
+    code, out, _ = run(*VALID[name], "--quiet", "--json")
+    assert envelope(out).get("details", {}).get("not_implemented") is True
+
+
+def test_global_flags_also_work_before_the_command(run: Run) -> None:
+    code, out, _ = run("--json", "--verbose", "status")
+    assert envelope(out)["details"]["command"] == "status"
+
+
+# --- argv edge cases ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["poll", "--js"],  # no abbreviations
+        ["poll", "--no-sta"],
+        ["pol"],
+        ["--verb", "poll"],
+        ["poll", "--json", "--json"],
+        ["poll", "--json", "--no-start", "--no-start"],
+        ["poll", "--repo", "a", "--repo", "b"],
+        ["status", "--actor", "human:a", "--actor", "human:b"],
+        ["--json", "status", "--json"],  # twice across positions
+        ["poll", "--repo"],  # missing value
+        ["poll", "--dry-run"],  # not taken by poll
+        ["edit", "rw-aaaaaaaa", "--dry-run"],  # nor by edit
+        ["list", "--hook", "post-draft=true"],  # --hook only on five commands
+        ["poll", "--hook", "nope=true"],
+        ["poll", "--hook", "post-draft"],
+        ["poll", "--hook", "post-draft="],
+        ["status", "extra"],
+        ["show"],  # id required
+        ["show", "a", "b"],
+        ["show", "-x"],  # leading dash is a flag
+        ["show", "--weird"],
+        ["list", "--limit", "0"],
+        ["list", "--limit", "-1"],
+        ["list", "--limit", "x"],
+        ["list", "--limit", str(10**30)],
+        ["show", "rw-aaaaaaaa", "--round", "0"],
+        ["edit", "x", "--base-revision", "-3"],
+        ["cron"],
+        ["cron", "explode"],
+        ["status", "--actor", "root"],
+        ["status", "--actor", "human:"],
+        ["status", "--actor", "human:a b"],
+        ["status", "--decision-id", "bad id"],
+        ["status", "--decision-id", "-x"],  # separate token: looks like a flag
+        ["status", "--decision-id="],
+        ["status", "--quiet", "--verbose"],
+        ["accept", "x", "--expect-plan", "a" * 64],  # needs --yes
+        ["accept", "x", "--yes", "--expect-plan", "xyz"],
+        ["accept", "x", "--yes", "--expect-plan", "A" * 64],
+        ["rerun", "x", "--reanchor"],  # accept-only
+    ],
+)
+def test_bad_argv_is_a_usage_error(run: Run, argv: list[str]) -> None:
+    code, out, err = run(*argv, "--json")
+    assert (code, err) == (2, "")
+    assert envelope(out)["code"] in {"usage"}
+
+
+def test_dashdash_lets_an_id_start_with_a_dash(run: Run, config_file: Path) -> None:
+    code, out, _ = run(
+        "show", "--json", "--config", str(config_file), "--", "--weird", config=False
+    )
+    assert code == 2
+    assert envelope(out)["details"]["not_implemented"] is True
+
+
+def test_decision_id_may_start_with_a_dash_after_an_equals_sign(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def h(ctx: Context) -> CommandResult:
+        seen.append(ctx.decision_ids)
+        return CommandResult({})
+
+    handler("status", h)
+    assert run("status", "--decision-id=-a", "--decision-id", "b:c", "--json")[0] == 0
+    assert seen == [("-a", "b:c")]
+
+
+def test_sixteen_decision_ids_pass_and_seventeen_fail(run: Run) -> None:
+    ids = lambda n: [x for i in range(n) for x in ("--decision-id", f"d{i}")]  # noqa: E731
+    assert run("status", *ids(16), "--json")[2] == ""
+    assert envelope(run("status", *ids(16), "--json")[1])["details"]["not_implemented"]
+    code, out, _ = run("status", *ids(17), "--json")
+    assert code == 2 and "not_implemented" not in out
+
+
+def test_repeated_decision_ids_are_not_a_duplicate_flag(run: Run) -> None:
+    code, out, _ = run("status", "--decision-id", "a", "--decision-id", "a", "--json")
+    assert envelope(out)["details"]["not_implemented"] is True
+
+
+def test_usage_error_does_not_echo_raw_argv(run: Run) -> None:
+    hostile = "\x1b[31mred‮evil\x07"
+    for argv in (["--json", hostile], ["--json", "status", hostile], ["--json", "list", hostile]):
+        code, out, _ = run(*argv, config=False)
+        assert code == 2
+        assert "\x1b" not in out and "‮" not in out and "\x07" not in out
+        assert len(envelope(out)["message"]) <= 512
+    code, out, err = run(hostile, config=False)
+    assert code == 2
+    assert "\x1b" not in err and "‮" not in err and "\x07" not in err
+
+
+def test_undecodable_argv_does_not_crash(run: Run) -> None:
+    bad = os.fsdecode(b"\xff\xfe")
+    code, out, _ = run("--json", "show", bad, config=False)
+    assert code in (0, 2)
+    json.loads(out)
+
+
+def test_huge_argument_is_capped_in_the_message(run: Run) -> None:
+    code, out, _ = run("--json", "x" * 200_000, config=False)
+    assert code == 2 and len(out) < 5_000
+    assert len(envelope(out)["message"]) <= 512
+
+
+def test_usage_error_wants_json_only_when_the_flag_is_before_dashdash(run: Run) -> None:
+    code, out, err = run("bogus", "--", "--json", config=False)
+    assert code == 2 and out == "" and err
+
+
+def test_usage_error_in_human_mode_goes_to_stderr(run: Run) -> None:
+    code, out, err = run("poll", "--bogus", config=False)
+    assert code == 2 and out == ""
+    assert err.startswith("review-watch: ") and err.count("\n") == 1
+
+
+# --- check order: usage, then config, then the handler --------------------------------
+
+
+def test_usage_beats_config(run: Run, tmp_path: Path) -> None:
+    code, out, _ = run(
+        "--json", "--config", str(tmp_path / "missing.yaml"), "--bogus", config=False
+    )
+    assert envelope(out)["code"] == "usage"
+
+
+def test_bad_config_beats_the_handler(
+    run: Run, tmp_path: Path, handler: Callable[..., None]
+) -> None:
+    called: list[int] = []
+    handler("status", lambda ctx: called.append(1) or CommandResult({}))
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("hosts: []\n", encoding="utf-8")
+    code, out, err = run("status", "--json", "--config", str(bad), config=False)
+    body = envelope(out)
+    assert (code, err, called) == (2, "", [])
+    assert body["code"] == "config_invalid"
+    assert body["details"]["problems"]
+
+
+def test_missing_config_file_names_the_path(run: Run, tmp_path: Path) -> None:
+    code, out, _ = run("status", "--json", "--config", str(tmp_path / "nope.yaml"), config=False)
+    body = envelope(out)
+    assert code == 2 and body["code"] == "config_invalid"
+    assert body["details"]["path"].endswith("nope.yaml")
+
+
+def test_config_error_in_human_mode(run: Run, tmp_path: Path) -> None:
+    code, out, err = run("status", "--config", str(tmp_path / "nope.yaml"), config=False)
+    assert code == 2 and out == "" and "config_invalid" in err
+
+
+# --- handlers: results, sanitizing, errors --------------------------------------------
+
+PRUNE = {"older_than": "30d", "results": [], "warnings": [], "dry_run": True}
+
+
+def test_json_result_is_one_valid_document_on_stdout(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    handler("prune", lambda ctx: CommandResult(PRUNE, lines=["nothing to prune"]))
+    code, out, err = run("prune", "--json")
+    assert (code, err) == (0, "")
+    assert out.count("\n") == 1 and out.endswith("\n")
+    assert_valid(json.loads(out), "cli/prune")
+
+
+def test_json_output_is_ascii_even_for_untrusted_strings(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    data = dict(PRUNE, warnings=["é", "‮"])
+    handler("prune", lambda ctx: CommandResult(data))
+    out = run("prune", "--json")[1]
+    assert out.isascii() and json.loads(out)["warnings"] == ["é", "‮"]
+
+
+def test_human_lines_are_sanitized_and_json_lines_are_not_printed(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    handler("prune", lambda ctx: CommandResult(PRUNE, lines=["ok \x1b[31m red‮\nsecond"]))
+    code, out, err = run("prune")
+    assert (code, err) == (0, "")
+    assert "\x1b" not in out and "‮" not in out
+    assert "<U+001B>" in out and "<U+202E>" in out
+    assert out.count("\n") == 1  # an embedded newline is marked, never printed raw
+    assert run("prune", "--json")[1].count("<U+") == 0
+
+
+def test_quiet_suppresses_human_result_output_but_not_json(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    handler("prune", lambda ctx: CommandResult(PRUNE, lines=["hello"]))
+    assert run("prune", "--quiet") == (0, "", "")
+    assert run("prune", "--quiet", "--json")[1] != ""
+
+
+def test_quiet_does_not_hide_errors(run: Run) -> None:
+    code, out, err = run("status", "--quiet")
+    assert code == 2 and err
+
+
+def test_handler_gets_its_context(run: Run, handler: Callable[..., None]) -> None:
+    seen: list[Context] = []
+
+    def h(ctx: Context) -> CommandResult:
+        seen.append(ctx)
+        return CommandResult({})
+
+    handler("poll", h)
+    run("poll", "--repo", "r", "--actor", "auto:x", "--decision-id", "d", "--hook", "pre-round=sh")
+    (ctx,) = seen
+    assert ctx.command == "poll"
+    assert ctx.args.repo == "r" and ctx.args.no_start is False
+    assert (ctx.actor, ctx.actor_source) == ("auto:x", "flag")
+    assert ctx.decision_ids == ("d",)
+    assert ctx.hooks == (("pre-round", "sh"),)
+    assert ctx.config.settings.hosts == ["git.example.com"]
+    assert (ctx.json, ctx.quiet, ctx.verbose) == (False, False, False)
+
+
+def test_default_actor_without_a_tty_is_auto_unknown(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    seen: list[Context] = []
+    handler("status", lambda ctx: seen.append(ctx) or CommandResult({}))
+    run("status")
+    assert (seen[0].actor, seen[0].actor_source) == ("auto:unknown", "default")
+
+
+def test_default_actor_on_a_tty_is_human_with_the_config_name(
+    run: Run, handler: Callable[..., None], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[Context] = []
+    handler("status", lambda ctx: seen.append(ctx) or CommandResult({}))
+    monkeypatch.setattr(cli, "stdin_is_tty", lambda: True)
+    cfg = tmp_path / "named.yaml"
+    cfg.write_text("hosts: [git.example.com]\nme:\n  name: alice\n", encoding="utf-8")
+    run("status", "--config", str(cfg), config=False)
+    assert seen[0].actor == "human:alice" and seen[0].stdin_tty is True
+
+
+def test_note_lines_are_human_only_and_flushed(run: Run, handler: Callable[..., None]) -> None:
+    def h(ctx: Context) -> CommandResult:
+        ctx.out.note("step one \x1b[0m")
+        return CommandResult(PRUNE)
+
+    handler("prune", h)
+    code, out, _ = run("prune")
+    assert out == "step one <U+001B>[0m\n"
+    assert run("prune", "--json")[1].count("step") == 0
+    assert run("prune", "--quiet")[1] == ""
+
+
+def test_verbose_diagnostics_go_to_stderr(run: Run, handler: Callable[..., None]) -> None:
+    def h(ctx: Context) -> CommandResult:
+        ctx.out.debug("detail")
+        return CommandResult(PRUNE)
+
+    handler("prune", h)
+    assert run("prune", "--json")[2] == ""
+    code, out, err = run("prune", "--json", "--verbose")
+    assert err == "detail\n" and json.loads(out)
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code"),
+    [
+        (CliError("not_found", "no item"), 10),
+        (CliError("ambiguous", "two"), 21),
+        (CliError("vetoed", "no"), 11),
+        (CliError("confirmation_required", "ask", reason="human_required"), 13),
+        (CliError("refused", "no", reason="not_drafted", details={"state": "running"}), 20),
+        (CliError("failed", "lower", reason="all_hosts_failed"), 12),
+        (CliError("state_unsafe", "unsafe", reason="state_unsafe"), 12),
+    ],
+)
+def test_cli_errors_exit_with_their_code(
+    run: Run, handler: Callable[..., None], error: CliError, exit_code: int
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise error
+
+    handler("show", h)
+    code, out, err = run("show", "x", "--json")
+    assert (code, err) == (exit_code, "")
+    assert envelope(out)["code"] == error.code
+    code, out, err = run("show", "x")
+    assert code == exit_code and out == "" and error.code in err
+
+
+def test_unknown_exception_is_a_safe_internal_error(run: Run, handler: Callable[..., None]) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise RuntimeError("password=hunter2")
+
+    handler("status", h)
+    for extra in ([], ["--json"], ["--verbose"], ["--json", "--verbose"]):
+        code, out, err = run("status", *extra)
+        assert code == 1
+        assert "hunter2" not in out + err and "Traceback" not in out + err
+        assert "RuntimeError" in out + err
+
+
+def test_verbose_internal_error_names_the_location_not_a_traceback(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise RuntimeError("secret")
+
+    handler("status", h)
+    code, out, err = run("status", "--verbose")
+    assert "test_cli.py" in err and "Traceback" not in err and "secret" not in err
+
+
+def test_no_partial_json_when_a_handler_fails_after_building_data(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    handler("prune", lambda ctx: CommandResult({"older_than": object()}))  # not serializable
+    code, out, err = run("prune", "--json")
+    assert code == 1 and envelope(out)["code"] == "internal"
+    assert out.count("\n") == 1
+
+
+def test_handler_returning_the_wrong_type_is_internal(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    handler("status", lambda ctx: None)
+    code, out, _ = run("status", "--json")
+    assert code == 1 and envelope(out)["code"] == "internal"
+
+
+def test_error_after_notes_in_json_mode_prints_only_the_envelope(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        ctx.out.note("progress")
+        raise CliError("not_found", "gone")
+
+    handler("show", h)
+    code, out, _ = run("show", "x", "--json")
+    assert code == 10 and envelope(out)["code"] == "not_found" and "progress" not in out
+
+
+def test_keyboard_interrupt_exits_130_quietly(run: Run, handler: Callable[..., None]) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise KeyboardInterrupt
+
+    handler("status", h)
+    code, out, err = run("status", "--json")
+    assert code == 130 and out == "" and "Traceback" not in err
+
+
+def test_sigterm_handler_is_installed_during_the_run_and_restored(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    during: list[Any] = []
+
+    def h(ctx: Context) -> CommandResult:
+        during.append(signal.getsignal(signal.SIGTERM))
+        return CommandResult({})
+
+    handler("status", h)
+    before = signal.getsignal(signal.SIGTERM)
+    run("status")
+    assert during[0] is not before and callable(during[0])
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_sigterm_handler_raises_system_exit_143() -> None:
     with pytest.raises(SystemExit) as exc:
-        main(["--version"])
-    assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == f"review-watch {__version__}"
+        cli.raise_system_exit_on_sigterm(signal.SIGTERM, None)
+    assert exc.value.code == 143
 
 
-def test_no_args_returns_usage_error() -> None:
-    assert main([]) == 2
+# --- broken pipe -----------------------------------------------------------------------
+
+
+class _Closed:
+    def __init__(self) -> None:
+        self.writes = 0
+
+    def write(self, text: str) -> int:
+        self.writes += 1
+        raise BrokenPipeError
+
+    def flush(self) -> None:
+        raise BrokenPipeError
+
+    def isatty(self) -> bool:
+        return False
+
+
+def test_broken_stdout_keeps_the_commands_exit_code(
+    monkeypatch: pytest.MonkeyPatch, config_file: Path, handler: Callable[..., None]
+) -> None:
+    closed = _Closed()
+    monkeypatch.setattr(sys, "stdout", closed)
+    handler("prune", lambda ctx: CommandResult(PRUNE))
+    assert cli.main(["prune", "--json", "--config", str(config_file)]) == 0
+    handler("show", lambda ctx: (_ for _ in ()).throw(CliError("not_found", "x")))
+    assert cli.main(["show", "x", "--json", "--config", str(config_file)]) == 10
+    assert closed.writes >= 1
+
+
+def test_broken_stdout_does_not_raise_for_notes(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = Output(_Closed(), _Closed(), env={})  # type: ignore[arg-type]
+    out.note("a")
+    out.note("b")  # swallowed after the first break
+    out.finish()
+
+
+# --- color -----------------------------------------------------------------------------
+
+
+class _Tty:
+    def __init__(self, tty: bool) -> None:
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+@pytest.mark.parametrize(
+    ("tty", "env", "json_mode", "expected"),
+    [
+        (True, {"TERM": "xterm"}, False, True),
+        (True, {}, False, True),
+        (True, {"TERM": "xterm", "NO_COLOR": "1"}, False, False),
+        (True, {"TERM": "xterm", "NO_COLOR": ""}, False, True),  # empty NO_COLOR is ignored
+        (True, {"TERM": "dumb"}, False, False),
+        (False, {"TERM": "xterm"}, False, False),
+        (True, {"TERM": "xterm"}, True, False),
+    ],
+)
+def test_use_color(tty: bool, env: dict[str, str], json_mode: bool, expected: bool) -> None:
+    assert use_color(_Tty(tty), env, json_mode=json_mode) is expected  # type: ignore[arg-type]
+
+
+# --- real processes: env -i, LC_ALL=C, stdin from /dev/null ---------------------------
+
+
+def _env(tmp_path: Path) -> dict[str, str]:
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "LC_ALL": "C",
+    }
+
+
+def _spawn(
+    args: list[str], tmp_path: Path, *, stdout: Any = subprocess.PIPE, code: str | None = None
+) -> subprocess.Popen[bytes]:
+    cmd = (
+        [sys.executable, "-I", "-c", code] if code else [sys.executable, "-I", "-m", "review_watch"]
+    )
+    return subprocess.Popen(
+        cmd + args,
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        env=_env(tmp_path),
+        cwd=tmp_path,
+    )
+
+
+def test_process_version_and_exit_status(tmp_path: Path) -> None:
+    proc = _spawn(["--version"], tmp_path)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0 and out.decode().strip() == f"review-watch {__version__}"
+    assert err == b""
+
+
+def test_process_usage_error_with_non_ascii_in_the_c_locale(tmp_path: Path) -> None:
+    proc = _spawn(["--json", "café"], tmp_path)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 2 and err == b""
+    assert envelope(out.decode())["code"] == "usage"
+
+
+def test_process_missing_config_is_exit_2_without_a_traceback(tmp_path: Path) -> None:
+    proc = _spawn(["status"], tmp_path)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 2 and out == b"" and b"Traceback" not in err
+
+
+def test_process_closed_stdout_pipe_is_silent(tmp_path: Path) -> None:
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = _spawn(["--json", "bogus"], tmp_path, stdout=write_fd)
+        _, err = proc.communicate(timeout=60)
+    finally:
+        os.close(write_fd)
+    assert proc.returncode == 2  # the exit code of the error, not 120 or a crash
+    assert err == b""
+
+
+_SLOW = """
+import sys, time
+from pathlib import Path
+from review_watch import cli
+from review_watch.command import CommandResult
+
+ready, marker = Path(sys.argv[1]), Path(sys.argv[2])
+
+def slow(ctx):
+    try:
+        ready.write_text("up")
+        time.sleep(60)
+    finally:
+        marker.write_text("cleaned")
+    return CommandResult({})
+
+cli.HANDLERS["status"] = slow
+sys.exit(cli.main(sys.argv[3:]))
+"""
+
+
+def test_process_sigterm_runs_finally_cleanup_and_exits_143(tmp_path: Path) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("hosts: [git.example.com]\n", encoding="utf-8")
+    ready, marker = tmp_path / "ready", tmp_path / "marker"
+    proc = _spawn([str(ready), str(marker), "status", "--config", str(cfg)], tmp_path, code=_SLOW)
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists(), proc.stderr.read() if proc.stderr else b""
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 143
+    assert marker.read_text() == "cleaned"
+    assert b"Traceback" not in err

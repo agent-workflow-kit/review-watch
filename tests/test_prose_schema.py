@@ -1303,7 +1303,9 @@ def test_refusal_reasons_are_error_reasons(schemas: Schemas) -> None:
     error_code = set(schema_names_of(follow(schemas, "defs", "/$defs/error_code")))
     assert refusal <= error_reason
     exits = section(INTERFACE, "## Exit codes")
-    table = {c for row in table_rows(exits) if row[0] in {"2", "12", "13"} for c in codes(row[1])}
+    table = {
+        c for row in table_rows(exits) if row[0] in {"2", "10", "12", "13"} for c in codes(row[1])
+    }
     others = error_reason - refusal
     assert others <= table, sorted(others - table)
     hooks = set(schema_names_of(follow(schemas, "defs", "/$defs/hook_name")))  # `pre-round` vetoes

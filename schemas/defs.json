@@ -377,9 +377,24 @@
         "lower_contract_mismatch",
         "lower_failed",
         "human_required",
-        "confirmation_required"
+        "confirmation_required",
+        "store_missing",
+        "store_corrupt",
+        "store_outdated",
+        "migration_failed",
+        "store_busy",
+        "store_read_only",
+        "store_disk_full",
+        "store_io",
+        "symlink",
+        "not_owner",
+        "writable_by_others",
+        "not_a_directory",
+        "not_a_file",
+        "newer_schema",
+        "inaccessible"
       ],
-      "description": "Exit 20 refusal reasons plus the reasons of exit 2 and 12."
+      "description": "Exit 20 refusal reasons plus the reasons of exit 2, 10, 12 and 13 (the store reasons are in the interface's Store error reasons table)."
     },
     "failure_code": {
       "type": "string",

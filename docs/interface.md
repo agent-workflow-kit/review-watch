@@ -552,9 +552,9 @@ See TUI.
 | 0 | success (`poll` cycle completed, also with some errors; `accept` posted or `already_posted`) |
 | 1 | internal error |
 | 2 | usage (including `usage`, `approve_conflicts_event`, `invalid_draft` and `config_invalid`) |
-| 10 | not found (item, round, revision, draft) |
+| 10 | not found (item, round, revision, draft; `store_missing`) |
 | 11 | vetoed (a `pre-round` hook, or pr-comment's or forgectl's veto passed through by `accept`) |
-| 12 | failed for a reportable reason (`tool_missing`, `tool_too_old`, `state_unsafe`, `all_hosts_failed`, `lower_contract_mismatch`, `lower_failed`) |
+| 12 | failed for a reportable reason (`tool_missing`, `tool_too_old`, `state_unsafe`, `all_hosts_failed`, `lower_contract_mismatch`, `lower_failed`, and the store reasons `store_corrupt`, `store_outdated`, `migration_failed`, `store_busy`, `store_read_only`, `store_disk_full`, `store_io`, `symlink`, `not_owner`, `writable_by_others`, `not_a_directory`, `not_a_file`, `newer_schema`, `inaccessible`) |
 | 13 | needs a human (`confirmation_required` with `human_required` or `confirmation_required`, an escalation of a lower tool or a `pre-round` hook) |
 | 20 | refused, with a `reason` |
 | 21 | ambiguous id prefix |
@@ -563,7 +563,7 @@ There are no tool-specific codes above 21. Refusal reasons (exit 20): `not_draft
 
 ### Store error reasons
 
-The state store raises the reasons below. The `error_reason` enum in `schemas/` does not list them yet; the issues that wire the commands (#6, #10) extend it, and until then this table is the contract.
+The state store raises the reasons below. The `error_reason` enum in `schemas/` lists them.
 
 | Exit | `code` | `reason` | When |
 |---|---|---|---|
