@@ -47,6 +47,16 @@ _MAX_LOGIN_CHARS: Final = 256
 _MAX_ME_CHARS: Final = 1024
 _ERROR_CODE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CONTRACT_MISMATCH: Final = "lower_contract_mismatch"
+# Codes review-watch itself produces for a host (from the gateway's outcome, or its own contract
+# check). forgectl's pinned enum has none of them, so a forgectl reply that carries one is off
+# contract and is remapped: it can never spoof a cancellation, feed the timeout counter or look
+# like review-watch's own failure. ``partial_results`` is also a real forgectl code and stays.
+_RESERVED_CODES: Final = frozenset(
+    {
+        "cancelled", "timeout", "output_too_large", "spawn_failed", "lower_failed",
+        CONTRACT_MISMATCH,
+    }
+)  # fmt: skip
 
 # tests/schemas/forgectl/defs.json error_code (a test compares them).
 FORGECTL_ERROR_CODES: Final = frozenset(
@@ -195,6 +205,7 @@ class HostFailure:
     message: str
     key: str | None = None  # details.key, for config_invalid
     retry_after: float | None = None
+    cancelled: bool = False  # set only from the gateway's CANCELLED outcome, never from a code
 
 
 @dataclass(frozen=True)
@@ -310,10 +321,28 @@ def _failure(
     *,
     key: str | None = None,
     retry_after: float | None = None,
+    cancelled: bool = False,
 ) -> HostFailure:
     health.note_failure(host, code, retry_after)
     text = message if isinstance(message, str) and message else f"forgectl: {code}"
-    return HostFailure(host, code, safe_line(text, MESSAGE_MAX), key, retry_after)
+    return HostFailure(host, code, safe_line(text, MESSAGE_MAX), key, retry_after, cancelled)
+
+
+def _forgectl_failure(
+    host: str,
+    code: str,
+    message: object,
+    health: CycleHealth,
+    *,
+    retry_after: float | None = None,
+) -> HostFailure:
+    """A failure forgectl reported. A code review-watch reserves for itself is not believed:
+    the host fails as a contract mismatch (this host only)."""
+    if code in _RESERVED_CODES:
+        return _failure(
+            host, CONTRACT_MISMATCH, f"forgectl reported the reserved code {code}", health
+        )
+    return _failure(host, code, message, health, retry_after=retry_after)
 
 
 @dataclass(frozen=True)
@@ -348,7 +377,14 @@ def _call(
         if result.outcome is gateway.Outcome.NOT_FOUND:
             raise err  # no forgectl at all: nothing can run (exit 12 tool_missing)
         return _Reply(
-            None, _failure(host, result.outcome.value, f"forgectl {result.outcome.value}", health)
+            None,
+            _failure(
+                host,
+                result.outcome.value,
+                f"forgectl {result.outcome.value}",
+                health,
+                cancelled=result.outcome is gateway.Outcome.CANCELLED,
+            ),
         )
     if result.returncode == 0:
         return _Reply(_obj(load_json(result.stdout, "stdout"), "stdout"), None)
@@ -373,7 +409,7 @@ def _nonzero(result: gateway.Result, host: str, health: CycleHealth) -> _Reply:
     code = _error_code(envelope["code"], "error.code")
     return _Reply(
         None,
-        _failure(
+        _forgectl_failure(
             host,
             code,
             envelope.get("message"),
@@ -395,7 +431,7 @@ def _doc_errors(
         entry_host = _host(_need(item, "host", "errors[]"), "errors[].host")
         code = _error_code(_need(item, "code", "errors[]"), "errors[].code")
         if entry_host == host and ours is None:
-            ours = _failure(host, code, item.get("message"), health)
+            ours = _forgectl_failure(host, code, item.get("message"), health)
     if ours is not None:
         return ours
     if errors or partial:
@@ -746,7 +782,7 @@ def discover(
             continue
         who = resolve_identity(cmd, host, health=health, cancel=cancel)
         if isinstance(who, HostFailure):
-            if who.code == "cancelled":
+            if who.cancelled:
                 cancelled = True
                 unvisited.extend(configured[index:])
                 break
@@ -758,7 +794,7 @@ def discover(
             continue
         got = list_requests(cmd, who, scope, repo=repo, health=health, cancel=cancel)
         if isinstance(got, HostFailure):
-            if got.code == "cancelled":
+            if got.cancelled:
                 cancelled = True
                 unvisited.extend(configured[index:])
                 break

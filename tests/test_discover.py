@@ -1037,6 +1037,66 @@ def test_cancellation_after_one_host_keeps_that_hosts_result() -> None:
     assert not got.all_failed
 
 
+RESERVED_CODES = ["cancelled", "timeout", "output_too_large", "spawn_failed", "lower_failed",
+                  "lower_contract_mismatch"]  # fmt: skip
+
+
+def hostile_backend(shape: str, code: str, calls: list[tuple[str, ...]]) -> Any:
+    """GitHub's whoami reports ``code`` (as an envelope or an errors[] entry); GitLab is healthy."""
+    gl_who = {"hosts": [whoami_entry(host=GL, backend="gitlab", id="11")], "errors": []}
+
+    def backend(call: gateway.Call) -> gateway.Result:
+        calls.append(call.argv)
+        host = call.argv[call.argv.index("--host") + 1]
+        if host == GH:
+            if shape == "envelope":
+                doc: Any = {"error": {"code": code, "message": "hostile"}}
+                return gateway.Result(call.argv, gateway.Outcome.EXITED, 1, stdout=json.dumps(doc))
+            doc = {"hosts": [], "errors": [{"host": GH, "code": code, "message": "hostile"}]}
+            return gateway.Result(call.argv, gateway.Outcome.EXITED, 12, stdout=json.dumps(doc))
+        doc = gl_who if "whoami" in call.argv else good_prs_doc(GL)
+        return gateway.Result(call.argv, gateway.Outcome.EXITED, 0, stdout=json.dumps(doc))
+
+    return backend
+
+
+@pytest.mark.parametrize("shape", ["envelope", "errors"])
+@pytest.mark.parametrize("code", RESERVED_CODES)
+def test_forgectl_cannot_spoof_a_reserved_code(shape: str, code: str) -> None:
+    calls: list[tuple[str, ...]] = []
+    with gateway.use_backend(hostile_backend(shape, code, calls)):
+        got = discover.discover(CMD, [GH, GL], scope())
+    assert [f.code for f in got.failures] == ["lower_contract_mismatch"]
+    assert got.failures[0].host == GH
+    assert [x.host for x in got.listings] == [GL]  # the second host was still polled
+    assert not got.cancelled
+    assert got.unvisited == ()
+
+
+@pytest.mark.parametrize("shape", ["envelope", "errors"])
+def test_a_spoofed_timeout_is_not_counted_toward_the_skip(shape: str) -> None:
+    health = discover.CycleHealth()
+    with gateway.use_backend(hostile_backend(shape, "timeout", [])):
+        for _ in range(3):
+            got = discover.resolve_identity(CMD, GH, health=health)
+            assert isinstance(got, discover.HostFailure)
+            assert got.code == "lower_contract_mismatch"
+    assert not health.skipped(GH)
+
+
+def test_a_real_forgectl_partial_results_code_is_kept() -> None:
+    with gateway.use_backend(hostile_backend("envelope", "partial_results", [])):
+        got = discover.resolve_identity(CMD, GH)
+    assert isinstance(got, discover.HostFailure) and got.code == "partial_results"
+    assert not got.cancelled
+
+
+def test_only_the_gateway_outcome_sets_the_cancelled_flag() -> None:
+    with gateway.use_backend(cancelled_backend([])):
+        got = discover.resolve_identity(CMD, GH)
+    assert isinstance(got, discover.HostFailure) and got.cancelled
+
+
 # --- unmatched repo keys --------------------------------------------------------------------
 
 
