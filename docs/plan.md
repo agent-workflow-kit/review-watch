@@ -22,7 +22,8 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `sanitize`, `log`, `audit` | 0 | the one sanitizer, `log.jsonl`, `audit.jsonl` |
 | `gateway` | 0 | every subprocess call and the fakes' contract |
 | `discover` | 1 | host listing, snapshots, scope, identity, skip rules, item matching |
-| `tiers` | 2 | deterministic tiers, the path matcher, fact binding and the hard rules |
+| `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
+| `tiers` | 2 | deterministic tiers, fact binding and the hard rules (paths via `pathmatch`) |
 | `rounds` | 3 | the state machine, caps, the daily limit, retries, staleness |
 | `launch` | 3 | jobsctl submission, inline `review-run run --no-wait` starts, capacity |
 | `finalize` | 3 | reading review-run, the run-outcomes table, copying drafts, resolving held jobs, cancel |
@@ -51,7 +52,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 
 **Goal**: Pure functions that compute the tier, its reasons and the hard-rule result.
 **Success Criteria**: every row of the tier table and every hard rule behaves as specified; an unknown fact gives tier 3 or fails a rule closed; model output only raises the tier; per-repo lists add to and never remove from the global ones; patterns are validated at load and the allowlist is exact.
-**Tests**: table-driven tests for each rule and threshold edge; a property test that removing a fact never lowers a tier; the path matcher's golden table (`src/Auth/login.py`, `sub/.vscode/tasks.json`, `packages/a/.cursor/rules/x.mdc`, `packages/a/.husky/pre-commit`, `sub/.devcontainer/devcontainer.json`, `.gemini/settings.json`, `.windsurfrules`, `sub/.circleci/config.yml` not matched (anchored), `a/b.txt` against `a/*.txt`, `a/**` against `a/b`, `.github/**` against `.github` and against `.github/workflows/ci.yml`, `.github/CODEOWNERS`, `docs/**` against `Docs/x.md`: no for the allowlist and yes for a veto, ASCII case folding) and rename cases; each pattern validation refusal (`[a]1.pem`, `a/{b,c}`, a backslash, empty segment, leading `/`, `.` or `..` segment, `**` inside a segment, more than three `*` or three `**`, over 256 characters, an allowlist entry without `/`); a quoted path (starting with `"`), a backslash, a control character or an empty path fails closed (`input_missing` in the tier, `facts_unbound` in the hard rules); one test per `meta_signal` source and each missing field; one test per rule code including `automatic_request_changes`, `approve_path_not_allowed`, `approve_author_not_trusted` (a trusted id from another host does not match), `edited`, `repo_changed`, `facts_unbound`; a pure-function check that facts read at another head fail closed.
+**Tests**: table-driven tests for each rule and threshold edge; a property test that removing a fact never lowers a tier; a tier or hard rule that gets a quoted, malformed or missing path fails closed (`input_missing` in the tier, `facts_unbound` in the hard rules), and a rename with a null `previous_path` does too (the path matcher's golden table and validation refusals live in `tests/test_pathmatch.py`); one test per `meta_signal` source and each missing field; one test per rule code including `automatic_request_changes`, `approve_path_not_allowed`, `approve_author_not_trusted` (a trusted id from another host does not match), `edited`, `repo_changed`, `facts_unbound`; a pure-function check that facts read at another head fail closed.
 **Status**: Not Started
 
 ## Stage 3: rounds, launch, finalize, hooks and cron
