@@ -240,7 +240,7 @@ def utc_now() -> str:
     return format_utc(datetime.now(UTC))
 
 
-def _check_ts(value: str) -> str:
+def check_ts(value: object) -> str:
     if isinstance(value, str) and _TS_RE.fullmatch(value) is not None:
         try:
             datetime.strptime(value, _TS_FORMAT)
@@ -528,7 +528,7 @@ def _unsafe(path: Path, what: str, reason: str) -> StateUnsafe:
     return StateUnsafe(f"{path} is unsafe: {what}", reason=reason)
 
 
-def _map_oserror(error: OSError, path: Path) -> StoreError:
+def map_oserror(error: OSError, path: Path) -> StoreError:
     """A documented store error for an operating-system failure on ``path``."""
     if isinstance(error, (NotADirectoryError, FileExistsError)):
         return _unsafe(path, "a path component is not a directory", "not_a_directory")
@@ -551,7 +551,7 @@ def check_private_dir(path: Path) -> None:
     except FileNotFoundError:
         raise
     except OSError as error:
-        raise _map_oserror(error, path) from error
+        raise map_oserror(error, path) from error
     if stat.S_ISLNK(info.st_mode):
         raise _unsafe(path, "it is a symlink", "symlink")
     if not stat.S_ISDIR(info.st_mode):
@@ -571,11 +571,11 @@ def prepare_state_dir(root: Path) -> Path:
         except FileExistsError:
             pass
     except OSError as error:
-        raise _map_oserror(error, root) from error
+        raise map_oserror(error, root) from error
     try:
         check_private_dir(root)
     except FileNotFoundError as error:
-        raise _map_oserror(error, root) from error
+        raise map_oserror(error, root) from error
     return root
 
 
@@ -586,7 +586,7 @@ def _check_db_file(path: Path, *, tighten: bool) -> None:
     except FileNotFoundError:
         raise
     except OSError as error:
-        raise _map_oserror(error, path) from error
+        raise map_oserror(error, path) from error
     if stat.S_ISLNK(info.st_mode):
         raise _unsafe(path, "it is a symlink", "symlink")
     if not stat.S_ISREG(info.st_mode):
@@ -598,7 +598,7 @@ def _check_db_file(path: Path, *, tighten: bool) -> None:
             try:
                 os.chmod(path, 0o600)
             except OSError as error:
-                raise _map_oserror(error, path) from error
+                raise map_oserror(error, path) from error
     elif info.st_mode & 0o022:
         raise _unsafe(path, "it is writable by group or others", "writable_by_others")
 
@@ -633,7 +633,7 @@ def create_private_file(root: Path, *, prefix: str = "", suffix: str = "") -> tu
             except FileExistsError:
                 continue
     except OSError as error:
-        raise _map_oserror(error, tmp) from error
+        raise map_oserror(error, tmp) from error
     raise StoreError(f"could not create a unique file in {tmp}", reason="tmp_name_collision")
 
 
@@ -878,7 +878,7 @@ class Store:
                 _check_db_file(db_path, tighten=True)
             cls._check_header(db_path, readonly=readonly)
         except OSError as error:
-            raise _map_oserror(error, db_path) from error
+            raise map_oserror(error, db_path) from error
         conn = cls._connect(db_path, readonly=readonly, busy_timeout_ms=busy_timeout_ms)
         try:
             cls._prepare(conn, db_path, readonly=readonly, clock=now)
@@ -1041,7 +1041,7 @@ class Store:
                             f"version {reached}, expected {migration.version}"
                         )
                     conn.execute(
-                        _LEDGER_INSERT, (migration.version, migration.name, _check_ts(clock()))
+                        _LEDGER_INSERT, (migration.version, migration.name, check_ts(clock()))
                     )
                 except sqlite3.OperationalError as error:
                     mapped = _map_operational(error)
@@ -1122,7 +1122,7 @@ class Store:
             raise
 
     def _now(self) -> str:
-        return _check_ts(self._clock())
+        return check_ts(self._clock())
 
     # -- references ------------------------------------------------------------------------
 
@@ -1183,7 +1183,7 @@ class Store:
                 raise StoreInputError("a draft revision has no author")
         elif not isinstance(author, str) or _HUMAN_ACTOR_RE.fullmatch(author) is None:
             raise StoreInputError("an edit or reanchor revision needs a human actor (human:name)")
-        stamp = _check_ts(created_at) if created_at is not None else self._now()
+        stamp = check_ts(created_at) if created_at is not None else self._now()
         if len(data) > MAX_REVISION_BYTES:
             raise RevisionTooLarge(
                 f"a revision is at most {MAX_REVISION_BYTES} bytes, got {len(data)}"
@@ -1263,7 +1263,7 @@ class Store:
         if not isinstance(level, str) or level not in LOG_LEVELS:
             raise StoreInputError(f"event level must be one of {sorted(LOG_LEVELS)}")
         encoded = _encode_data({} if data is None else data)
-        stamp = _check_ts(ts) if ts is not None else self._now()
+        stamp = check_ts(ts) if ts is not None else self._now()
         with self.transaction():
             self._require_rows(item_id, round_id)
             cursor = self.conn.execute(
@@ -1319,7 +1319,7 @@ class Store:
         if hook not in OUTBOX_HOOKS:
             raise StoreInputError(f"hook must be one of {sorted(OUTBOX_HOOKS)}")
         encoded = _encode_data({} if payload is None else payload)
-        stamp = _check_ts(ts) if ts is not None else self._now()
+        stamp = check_ts(ts) if ts is not None else self._now()
         with self.transaction():
             if item_id is not None:
                 self._require_rows(item_id, round_id)
@@ -1353,6 +1353,6 @@ class Store:
         """Mark one outbox row delivered; False when unknown or already delivered."""
         if not isinstance(event_id, str):
             raise StoreInputError("event_id must be a string")
-        stamp = _check_ts(ts) if ts is not None else self._now()
+        stamp = check_ts(ts) if ts is not None else self._now()
         with self.transaction():
             return self.conn.execute(_OUTBOX_DELIVER, (stamp, event_id)).rowcount > 0
