@@ -124,7 +124,7 @@ def world(
         "faults": [dict(f) for f in faults],
         "overlay": {k: dict(v) for k, v in (overlay or {}).items()},
         "outputs": dict(outputs or {}),
-        "queues": {k: dict(v) for k, v in (queues or {"reviews": {"cap": 2}}).items()},
+        "queues": {k: dict(v) for k, v in (queues if queues is not None else {"reviews": {"cap": 2}}).items()},
         "default_cap": default_cap,
         "global_cap": global_cap,
         "env_defined": list(env_defined),

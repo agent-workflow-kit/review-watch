@@ -476,6 +476,8 @@ def positional_limits(command: str) -> tuple[int, int]:
         return 1, 2 if command == "priority" else 1
     if command == "label":
         return 3, 99
+    if command == "cron":
+        return 1, 1
     return 0, 0
 
 
@@ -512,6 +514,8 @@ def check_command(args: Args) -> None:
             raise usage("cancel needs an id or a selector (--queue, --label, --unique-key)")
         if "--all" in args.flags and not selectors:
             raise usage("--all needs a selector")
+        if "--force" in args.flags and selectors and selectors != ["--unique-key"]:
+            raise usage("--force cannot be combined with selectors other than --unique-key")
         if "--wait-timeout" in v:
             if "--force" not in args.flags:
                 raise usage("--wait-timeout needs --force")
@@ -728,8 +732,6 @@ def actor_of(args: Args) -> str:
 
 
 def cmd_add(world: World, args: Args) -> tuple[str, str]:
-    if "--wait" in args.flags:
-        raise NotModeled("add --wait")
     v = args.values
     queue = v.get("--queue", "default")
     key = v.get("--unique-key")
@@ -926,10 +928,6 @@ def cmd_capacity(world: World, args: Args) -> str:
 # --- driver ------------------------------------------------------------------------------
 
 
-class NotModeled(Exception):
-    pass
-
-
 def fail_from(spec: dict[str, Any]) -> Fail:
     known = {"code", "message", "reason", "candidates", "details"}
     if set(spec) - known:
@@ -1044,8 +1042,7 @@ def run_main(argv: list[str]) -> int:
         assert cmd is not None
         extra: dict[str, Any] = {}
         if cmd == "add":
-            extra.update(job_argv=args.argv, unique_key=args.values.get("--unique-key"),
-                         queue=args.values.get("--queue", "default"))  # fmt: skip
+            extra["job_argv"] = args.argv
             facts.update(unique_key=args.values.get("--unique-key"),
                          queue=args.values.get("--queue", "default"))  # fmt: skip
         if cmd == "show" and "--unique-key" in args.values:
@@ -1058,6 +1055,10 @@ def run_main(argv: list[str]) -> int:
             raise Fail("config_invalid", f"the config file does not exist: {args.values['--config']}")
         if cmd not in MODELED:
             return not_modeled(f"command {cmd}")
+        if cmd == "add" and "--wait" in args.flags:
+            return not_modeled("add --wait")
+        if cmd == "cancel" and not args.positional:
+            return not_modeled("cancel with selectors")
         target_id = None
         with run.state() as st:
             world = World(scenario, st)
@@ -1066,8 +1067,6 @@ def run_main(argv: list[str]) -> int:
                     target_id = world.resolve(args.positional[0])["id"]
                 elif cmd == "show":
                     target_id = world.by_unique_key(args.values["--unique-key"])["id"]
-                if cmd == "cancel" and not args.positional:
-                    return not_modeled("cancel with selectors")
         if target_id:
             facts["job"] = target_id
         fault = run.matching_fault(command=cmd, **facts)
@@ -1094,8 +1093,6 @@ def run_main(argv: list[str]) -> int:
         fakecommon.write_text(sys.stdout, text)
         fakecommon.write_text(sys.stderr, err)
         return code
-    except NotModeled as exc:
-        return not_modeled(str(exc))
     except Fail as err:
         if run.seq == 0:
             run.record(stdin=stdin_text, command=None if args is None else args.command, **facts)
