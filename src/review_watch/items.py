@@ -109,6 +109,7 @@ __all__ = [
     "Rename",
     "SnapshotOutcome",
     "TRANSITIONS",
+    "VETO_KEY_PREFIX",
     "choose_item",
     "invariant_violations",
     "my_requests",
@@ -395,7 +396,11 @@ _META_PUT: Final = (
     " ON CONFLICT (key) DO UPDATE SET value = excluded.value,"
     " updated_at = max(meta.updated_at, excluded.updated_at)"
 )
+_META_DEL: Final = "DELETE FROM meta WHERE key = ?"
 _FINGERPRINT_KEY: Final = "trust_fingerprint"
+# The ``pre-round`` veto memory of one item (kept by :mod:`rounds`, forgotten here when the item
+# closes, in the closing transaction).
+VETO_KEY_PREFIX: Final = "veto:"
 _V_SKIPPED_ROUND: Final = (
     "SELECT i.id FROM items i WHERE i.state = 'skipped'"
     " AND EXISTS (SELECT 1 FROM rounds r WHERE r.item_id = i.id)"
@@ -790,6 +795,7 @@ class Items:
         closed: tuple[ClosedRound, ...] = ()
         if to == "closed":
             closed = self._close_rounds(row, cause)
+            self.conn.execute(_META_DEL, (VETO_KEY_PREFIX + row.id,))
         else:
             active = self.conn.execute(_ROUNDS_ACTIVE, (row.id,)).fetchone()
             if to == "skipped" and self._has_round(row.id):

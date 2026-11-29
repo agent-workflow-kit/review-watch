@@ -220,6 +220,10 @@
             "hook_veto",
             "author_rule"
           ]
+        },
+        "decision_ids": {
+          "$ref": "defs.json#/$defs/decision_ids",
+          "description": "The pre-round hook's decision ids (hook_veto only; omitted when it printed none)."
         }
       },
       "additionalProperties": false,

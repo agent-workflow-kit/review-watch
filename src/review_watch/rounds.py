@@ -36,9 +36,13 @@ outcomes (:class:`Created`, :class:`NotCreated`, :class:`Exists`):
 Race safety. Every decision is re-evaluated inside the writing transaction (``BEGIN
 IMMEDIATE``), so the cap and the one-round-per-item rule hold across processes: the partial
 unique index ``rounds_one_active`` backs the check, never replaces it. A per-item lease
-(``create:<item id>``) serializes creators around the hook call; nothing waits for it
-(:class:`RoundBusy` after one re-read). Creating twice yields one round: the second call is
-:class:`Exists`.
+(``create:<item id>``) serializes creators around the hook call and is kept alive by a
+heartbeat while the hook runs (a hook may outlast the lease's ttl); nothing waits for it
+(:class:`RoundBusy` after one re-read). The hook runs at most once per call: a lease or
+compare-and-set lost after it returned is :class:`RoundBusy`, never a second run. An item that
+changed since the caller read it is :class:`RoundBusy` for an automatic start (the caller
+re-reads next cycle) and, for a human ``rerun``, one re-read of the item and a fresh decision.
+Creating twice yields one round: the second call is :class:`Exists`.
 
 Seams
 -----
@@ -47,12 +51,14 @@ Seams
   (``allow``, ``veto`` or ``escalate`` plus the decision ids). The runner supplies the callable
   to :meth:`Rounds.create`; the default allows. A veto of an item with no round skips the item
   (``hook_veto``, ``vetoed_head``); the item writer refuses ``skipped`` for an item that has a
-  round, so a veto of a re-request or a ``rerun`` leaves the item as it is and the vetoed head
-  is remembered here (``meta`` key ``veto:<item id>``) so the next poll does not re-ask until
-  the head moves or a human runs ``rerun``. An escalation creates the round ``queued`` /
+  round, so a veto of a re-request leaves the item as it is and the vetoed head and the
+  decision ids are remembered here (``meta`` key ``veto:<item id>``, cleared when a round is
+  created, on ``rerun`` and when the item closes) so the next poll does not re-ask until the
+  head moves or a human runs ``rerun``. An escalation creates the round ``queued`` /
   ``held`` with one escalation episode.
 * ``post-attention`` (#26): outcomes list :class:`Attention` records, already deduplicated
-  (``round_limit`` once per item until a round is created). The hook runner enqueues them.
+  (``round_limit`` once per item until a round is created). The hook runner enqueues them in
+  the same call that sees ``logged`` (todo(#26): make that atomic with the record).
 * Tier (#33): the caller passes the creation tier and reasons (:func:`failed_read_tier` is the
   fail-closed value for a failed ``forgectl files`` read).
 * Launch capacity and the daily limit are not creation checks (#22, #25).
@@ -60,7 +66,8 @@ Seams
   event, into the store's ``events`` table in the same transaction; ``poll`` copies them to
   ``log.jsonl``.
 
-Time: stored stamps never move backwards for one item (``max(clock, latest stamp)``).
+Time: stored stamps never move backwards for one item (``max(clock, latest stamp)``), for
+creation and for every transition (the round's ``updated_at`` and the event's ``ts``).
 """
 
 from __future__ import annotations
@@ -69,12 +76,12 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from .items import Change, ClosedRound, ItemCasLost, ItemRow, Items
-from .leases import CasLost, Lease, LeaseHeld, LeaseLost, Leases
+from .items import VETO_KEY_PREFIX, Change, ClosedRound, ItemCasLost, ItemRow, Items
+from .leases import HEARTBEAT_SECONDS, CasLost, Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
 from .sanitize import is_safe_char, is_valid_id
 from .skiprules import PERMANENT_SKIPS, SkipConfig, author_rule_cleared
 from .store import (
@@ -89,6 +96,7 @@ from .tiers import REASON_TIER
 __all__ = [
     "ALL_CAUSES",
     "Attention",
+    "CAUSE_COLUMNS",
     "Created",
     "Exists",
     "IllegalRoundTransition",
@@ -110,6 +118,7 @@ __all__ = [
     "Rounds",
     "TERMINAL_STATES",
     "TRANSITIONS",
+    "TRIGGERS",
     "allow_all",
     "author_rule_applies",
     "cap_count",
@@ -165,6 +174,19 @@ TRANSITIONS: Final[Mapping[tuple[str, str], tuple[str, ...]]] = {
 }
 ALL_CAUSES: Final = frozenset(c for causes in TRANSITIONS.values() for c in causes)
 
+# The column values a cause fixes (interface: Transitions): a transition whose ``updates`` say
+# otherwise is refused, so the log's reason and the row never contradict each other.
+CAUSE_COLUMNS: Final[Mapping[str, Mapping[str, str]]] = {
+    "pr_closed": {"closed_reason": "pr_closed"},
+    "pr_merged": {"closed_reason": "pr_merged"},
+    "superseded": {"closed_reason": "superseded"},
+    "pre_run_escalated": {"escalation_kind": "pre_run"},
+    "run_escalated": {"escalation_kind": "session"},
+    "head_moved": {"stale_reason": "stale_head"},
+    "base_moved": {"stale_reason": "retargeted"},
+    "retry": {"queue_reason": "retry_wait"},
+}
+
 # The columns each target state needs from the caller (a JSON column takes the JSON text).
 _NEEDS: Final[Mapping[str, tuple[str, ...]]] = {
     "queued": ("queue_reason",),
@@ -179,7 +201,19 @@ _NEEDS: Final[Mapping[str, tuple[str, ...]]] = {
 _OWNED: Final = frozenset({"state"})
 _MAX_BASE_REF: Final = 256
 _SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
-_VETO_KEY_PREFIX: Final = "veto:"
+# Columns that hold a JSON object as text, and the cap on any text a transition stores.
+_JSON_OBJECT_COLUMNS: Final = frozenset(
+    {
+        "failure",
+        "post_intent",
+        "post_result",
+        "post_error",
+        "last_failure",
+        "launch_override",
+        "meta",
+    }
+)
+_MAX_COLUMN_BYTES: Final = 1 << 20
 _N_MAX: Final = 999_999_999
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -205,6 +239,14 @@ class NotEligible(RoundError):
 
 class RoundStateUnknown(StoreCorrupt):
     """A stored round has a state this code does not know: fail closed."""
+
+
+class _ItemMoved(Exception):
+    """Internal: the item's state or ``rev`` is not what the caller read (before the hook)."""
+
+    def __init__(self, error: ItemCasLost) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 class _Refused(RoundError):
@@ -418,10 +460,12 @@ _INSERT: Final = (
     " created_at, updated_at) VALUES (?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, '[]', 0, ?, ?, ?,"
     " ?, ?)"
 )
-_LAST_NOTE: Final = (
-    "SELECT kind, data FROM events WHERE item_id = ? AND kind IN ('round_not_created',"
-    " 'round_state') ORDER BY id DESC LIMIT 1"
+_NOTES_SINCE: Final = (
+    "SELECT data FROM events WHERE item_id = ? AND kind = 'round_not_created' AND id >"
+    " coalesce((SELECT max(id) FROM events WHERE item_id = ? AND kind = 'round_state'), 0)"
 )
+_SET_UPDATED: Final = "UPDATE rounds SET updated_at = ? WHERE id = ?"
+_EVENT_STAMP: Final = "SELECT max(ts) FROM events WHERE item_id = ? AND hook IS NULL"
 _META_GET: Final = "SELECT value FROM meta WHERE key = ?"
 _META_PUT: Final = (
     "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)"
@@ -445,6 +489,20 @@ _V_QUEUE_REASON: Final = (
 )
 _V_CLOSED: Final = "SELECT id FROM rounds WHERE (state = 'closed') != (closed_reason IS NOT NULL)"
 _V_GAPS: Final = "SELECT item_id FROM rounds GROUP BY item_id HAVING max(n) != count(*)"
+_V_RUN: Final = (
+    "SELECT id FROM rounds WHERE state = 'queued' AND (run_id IS NOT NULL OR job_id IS NOT NULL)"
+)
+_V_ESCALATION: Final = (
+    "SELECT id FROM rounds WHERE escalation_kind IS NOT NULL AND state != 'escalated'"
+)
+_V_INTENT: Final = (
+    "SELECT id FROM rounds WHERE post_intent IS NOT NULL AND state IN ('queued', 'running',"
+    " 'escalated', 'drafted', 'stale')"
+)
+_V_STALE: Final = (
+    "SELECT id FROM rounds WHERE (stale_reason IS NOT NULL OR stale_head_sha IS NOT NULL"
+    " OR stale_since IS NOT NULL) AND state != 'stale'"
+)
 _V_TERMINAL_ACTIVE: Final = (
     "SELECT r.id FROM rounds r JOIN items i ON i.id = r.item_id WHERE i.state = 'closed'"
     " AND r.state NOT IN " + _TERMINAL_SQL
@@ -518,6 +576,13 @@ def _row(values: Sequence[Any]) -> RoundRow:
     )
 
 
+def _is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _check_sha(value: object) -> str:
     if not isinstance(value, str) or _SHA_RE.fullmatch(value) is None:
         raise StoreInputError("head_sha must be a 40-character lowercase hex sha")
@@ -545,11 +610,16 @@ def _check_tier(tier: object, reasons: object) -> tuple[int, tuple[str, ...]]:
         or len(set(reasons)) != len(reasons)
     ):
         raise StoreInputError("tier_reasons must be distinct known tier reason codes")
+    expected = max((REASON_TIER[r] for r in reasons), default=0)
+    if tier != expected:
+        raise StoreInputError(
+            f"tier {tier} does not match its reasons (the highest reason tier is {expected})"
+        )
     return tier, tuple(reasons)
 
 
 def _check_decision_ids(ids: object) -> tuple[str, ...]:
-    if not isinstance(ids, (tuple, list)) or len(ids) > 32:
+    if not isinstance(ids, (tuple, list)) or len(ids) > 16:
         raise StoreInputError("decision_ids must be a short list")
     if not all(is_valid_id("decision_id", d) for d in ids):
         raise StoreInputError("a decision id does not match its grammar")
@@ -633,7 +703,10 @@ class Rounds:
 
     def _stamp(self, item: ItemRow) -> str:
         top = self.conn.execute(_ITEM_STAMP, (item.id,)).fetchone()[0]
-        return _later(self.store.now(), item.updated_at if _instant(item.updated_at) else None, top)
+        logged = self.conn.execute(_EVENT_STAMP, (item.id,)).fetchone()[0]
+        return _later(
+            self.store.now(), item.updated_at if _instant(item.updated_at) else None, top, logged
+        )
 
     # -- events ----------------------------------------------------------------------------
 
@@ -653,26 +726,27 @@ class Rounds:
         self.store.append_event(item_id, "round_state", data, round_id=round_id, ts=stamp)
 
     def _noted(self, item: ItemRow, reason: str) -> bool:
-        """True when the item's newest creation record already says ``reason``: a refusal is
-        logged once until a round is created (a ``round_state`` record resets it)."""
-        last = self.conn.execute(_LAST_NOTE, (item.id,)).fetchone()
-        if last is None or last[0] != "round_not_created":
-            return False
-        try:
-            return bool(json.loads(last[1]).get("reason") == reason)
-        except ValueError:
-            return False
+        """True when a ``round_not_created`` record with ``reason`` was already written for the
+        item since its last ``round_state`` record: a refusal is logged once until a round is
+        created (or any round moves), however other refusals alternate in between."""
+        for (raw,) in self.conn.execute(_NOTES_SINCE, (item.id, item.id)):
+            try:
+                if json.loads(raw).get("reason") == reason:
+                    return True
+            except ValueError:
+                continue
+        return False
 
-    def _note_refusal(self, item: ItemRow, reason: str, stamp: str) -> bool:
+    def _note_refusal(
+        self, item: ItemRow, reason: str, stamp: str, decision_ids: tuple[str, ...] = ()
+    ) -> bool:
         """Write the ``round_not_created`` record unless it is a repeat; True when written."""
         if self._noted(item, reason):
             return False
-        self.store.append_event(
-            item.id,
-            "round_not_created",
-            {"item": item.id, "pr": item.pr, "reason": reason},
-            ts=stamp,
-        )
+        data: dict[str, Any] = {"item": item.id, "pr": item.pr, "reason": reason}
+        if decision_ids:
+            data["decision_ids"] = list(decision_ids)
+        self.store.append_event(item.id, "round_not_created", data, ts=stamp)
         return True
 
     # -- transitions -----------------------------------------------------------------------
@@ -701,6 +775,15 @@ class Rounds:
         """
         if not is_valid_id("round_id", round_id):
             raise StoreInputError("round id is not a valid identifier")
+        if not (isinstance(to, str) and isinstance(cause, str) and isinstance(expect_state, str)):
+            raise IllegalRoundTransition(
+                "a transition's states and cause must be strings",
+                details={
+                    "from": str(expect_state)[:32],
+                    "to": str(to)[:32],
+                    "cause": str(cause)[:64],
+                },
+            )
         if to not in ROUND_STATES or expect_state not in ROUND_STATES:
             raise IllegalRoundTransition(
                 f"unknown round state {expect_state!r} or {to!r}",
@@ -714,7 +797,8 @@ class Rounds:
         extra = dict(updates or {})
         with self.store.transaction():
             row = self.get(round_id)  # also rejects an unknown stored state
-            merged = self._derive(row, expect_state, to, cause, extra)
+            stamp = _later(self._stamp(self.items.get(row.item_id)), row.updated_at, row.created_at)
+            merged = self._derive(row, expect_state, to, cause, extra, stamp)
             new_rev = self.leases.commit_round(
                 round_id,
                 expected_rev=expect_rev,
@@ -723,7 +807,7 @@ class Rounds:
                 lease=lease,
             )
             item_change = self._couple(row, to)
-            stamp = self.get(round_id).updated_at
+            stamp = self._settle(round_id, stamp)
             tier = merged.get("tier", row.tier)
             self._state_event(
                 row.item_id,
@@ -736,24 +820,46 @@ class Rounds:
             )
         return RoundChange(round_id, row.item_id, expect_state, to, cause, new_rev, item_change)
 
+    def _settle(self, round_id: str, stamp: str) -> str:
+        """The round's ``updated_at`` after a commit, never earlier than ``stamp`` (the commit
+        takes the lease clock, which may have stepped back); returns the stamp the event uses."""
+        stored = self.get(round_id).updated_at
+        final = _later(stamp, stored)
+        if final != stored:
+            self.conn.execute(_SET_UPDATED, (final, round_id))
+        return final
+
     def _derive(
-        self, row: RoundRow, expect_state: str, to: str, cause: str, extra: dict[str, Any]
+        self,
+        row: RoundRow,
+        expect_state: str,
+        to: str,
+        cause: str,
+        extra: dict[str, Any],
+        stamp: str,
     ) -> dict[str, str | int | None]:
-        why = self._refusal_of(row, expect_state, to, extra)
+        why = self._refusal_of(row, expect_state, to, cause, extra)
         if why is not None:
             raise IllegalRoundTransition(
                 f"round {row.id}: {expect_state} -> {to} by {cause} is refused ({why})",
                 details={"from": expect_state, "to": to, "cause": cause, "why": why},
             )
-        stamp = self.store.now()
         merged: dict[str, Any] = dict(extra)
         merged["state"] = to
+        # Columns bound to a state are cleared on leaving it (the invariants pin each).
         if to != "queued":
             merged["queue_reason"] = None
-        if to == "drafted" and expect_state == "stale":
-            merged.update(stale_reason=None, stale_head_sha=None, stale_since=None)
+        else:
+            merged["run_id"] = None  # interface: run_id is null while the round is queued
+            merged["job_id"] = None
+        if to != "escalated":
+            merged["escalation_kind"] = None
         if to == "stale":
             merged.setdefault("stale_since", stamp)
+        else:
+            merged.update(stale_reason=None, stale_head_sha=None, stale_since=None)
+        if to in ("drafted", "stale"):
+            merged["post_intent"] = None  # a refused post clears its intent (Post intent)
         if to == "escalated":
             merged.setdefault("escalated_since", stamp)
             merged["escalations"] = row.escalations + 1
@@ -761,14 +867,16 @@ class Rounds:
             merged.setdefault("drafted_at", stamp)
         if to == "posted":
             merged.setdefault("posted_at", stamp)
-        if to == "closed" and expect_state == "posting":
-            merged["post_unconfirmed"] = 1
+        if to in ("closed", "rejected") and expect_state == "posting":
+            merged["post_unconfirmed"] = 1  # the outcome of the started post is unknown
         return merged
 
     @staticmethod
     def _refusal_of(
-        row: RoundRow, expect_state: str, to: str, extra: Mapping[str, Any]
+        row: RoundRow, expect_state: str, to: str, cause: str, extra: Mapping[str, Any]
     ) -> str | None:
+        if not all(isinstance(c, str) for c in extra):
+            return "column names must be strings"
         owned = sorted(c for c in extra if c in _OWNED or c in ("rev", "id", "item_id", "n"))
         if owned:
             return f"{owned[0]} is not the caller's to set"
@@ -780,26 +888,48 @@ class Rounds:
                 return f"{column} is required"
         if to != "queued" and extra.get("queue_reason") is not None:
             return "queue_reason belongs to queued"
-        checks: Mapping[str, tuple[str, Collection[str]]] = {
-            "queue_reason": ("queue_reason", QUEUE_REASONS),
-            "stale_reason": ("stale_reason", STALE_REASONS),
-            "closed_reason": ("closed_reason", CLOSED_REASONS),
-            "escalation_kind": ("escalation_kind", ESCALATION_KINDS),
+        checks: Mapping[str, Collection[str]] = {
+            "queue_reason": QUEUE_REASONS,
+            "stale_reason": STALE_REASONS,
+            "closed_reason": CLOSED_REASONS,
+            "escalation_kind": ESCALATION_KINDS,
         }
-        for column, (label, allowed) in checks.items():
+        for column, allowed in checks.items():
             value = extra.get(column)
-            if value is not None and value not in allowed:
-                return f"{label} is not one of its values"
+            if value is not None and (not isinstance(value, str) or value not in allowed):
+                return f"{column} is not one of its values"
+        for column, required in CAUSE_COLUMNS.get(cause, {}).items():
+            if extra.get(column) != required:
+                return f"{cause} fixes {column} to {required}"
         if (
             to == "closed"
             and extra.get("closed_reason") == "superseded"
             and expect_state != "stale"
         ):
             return "only a stale round is superseded"
+        for column, value in extra.items():
+            if not isinstance(value, str):
+                continue
+            if len(value.encode("utf-8", "replace")) > _MAX_COLUMN_BYTES:
+                return f"{column} is larger than {_MAX_COLUMN_BYTES} bytes"
+            if column in _JSON_OBJECT_COLUMNS and not _is_json_object(value):
+                return f"{column} must be a JSON object"
+        if (expect_state, to) == ("queued", "running") and row.queue_reason == "held":
+            # A pre-round hold is released only by ``resume`` (interface: Hooks, resume).
+            return "a held round is never launched without a resume"
         return None
 
     def _couple(self, row: RoundRow, to: str) -> Change | None:
-        """The item side of a round transition, inside the same transaction."""
+        """The item side of a round transition, inside the same transaction.
+
+        Only ``posted`` moves the item here. Other ends of a round leave the item to their owner:
+        todo(#23): ``reject`` ends the round and moves the item (``rejected``) in one
+        transaction, and ``resume`` releases a ``held`` round (``queue_reason: held`` to
+        ``waiting_slot``, a change of the column inside ``queued``, which no writer has yet);
+        todo(#24): ``pr_closed`` and ``pr_merged`` arrive through :meth:`Items.close_pr`, which
+        closes the item and its rounds together, so this writer is not the path for them;
+        todo(#25): the daily limit recomputes ``queue_reason`` (``daily_limit``) each cycle.
+        """
         if to != "posted":
             return None
         item = self.items.get(row.item_id)
@@ -830,7 +960,7 @@ class Rounds:
     ) -> Created | NotCreated | Exists:
         """Create the item's next round, or say why not (see the module docstring)."""
         self._item_id(item_id)
-        if trigger not in TRIGGERS:
+        if not isinstance(trigger, str) or trigger not in TRIGGERS:
             raise StoreInputError("unknown trigger")
         if type(expect_item_rev) is not int or expect_item_rev < 0:
             raise StoreInputError("expect_item_rev must be a non-negative integer")
@@ -856,24 +986,83 @@ class Rounds:
             hook=hook or allow_all,
         )
 
-        def attempt() -> Created | NotCreated | Exists:
-            return self._create_once(plan)
+        return self._create_with_reread(plan)
 
-        return with_reread(attempt)
+    def _create_with_reread(self, plan: _Plan) -> Created | NotCreated | Exists:
+        """One re-read, as the interface says (:func:`with_reread`), but only where it can help.
+
+        A lost lease or compare-and-set before the hook ran is retried once. An item whose
+        state or ``rev`` is not what the caller read is final for an automatic start (the caller
+        re-reads next cycle: retrying the same expectation could only fail again); a human
+        ``rerun`` re-reads the item once and decides again from what it finds.
+        """
+        try:
+            return with_reread(lambda: self._create_once(plan))
+        except _ItemMoved as moved:
+            if plan.trigger != "rerun":
+                raise self._busy_item(moved.error) from moved
+        item = self.items.get(plan.item_id)
+        fresh = replace(plan, expect_state=item.state, expect_rev=item.rev)
+        try:
+            return with_reread(lambda: self._create_once(fresh))
+        except _ItemMoved as moved:
+            raise self._busy_item(moved.error) from moved
+
+    @staticmethod
+    def _busy_item(error: ItemCasLost) -> RoundBusy:
+        return RoundBusy("the item changed since it was read", details=dict(error.details or {}))
 
     def _create_once(self, plan: _Plan) -> Created | NotCreated | Exists:
         lease = self.leases.acquire(f"create:{plan.item_id}")
         try:
-            with self.store.transaction():
-                first = self._decide(plan)
-                if isinstance(first, (NotCreated, Exists)):
-                    return self._finish_refusal(plan, first)
-            result = plan.hook(first.request)
-            verdict = self._check_verdict(result)
-            self.leases.ensure_held(lease)
-            return self._commit(plan, first.request.n, verdict)
+            try:
+                with self.store.transaction():
+                    first = self._decide(plan)
+                    if isinstance(first, (NotCreated, Exists)):
+                        return self._finish_refusal(plan, first)
+            except ItemCasLost as error:
+                raise _ItemMoved(error) from error
+            # From here the hook has been asked: nothing below may run it again, so a lost
+            # lease or compare-and-set is final (RoundBusy), never a retry of this function.
+            verdict = self._ask(plan, first.request, lease)
+            try:
+                self.leases.renew(lease)  # LeaseLost when another creator took it over
+                self.leases.ensure_held(lease)
+                return self._commit(plan, first.request.n, verdict)
+            except (CasLost, LeaseHeld, LeaseLost, ItemCasLost) as error:
+                raise RoundBusy(
+                    "the round changed while the hook ran", details=dict(error.details or {})
+                ) from error
         finally:
             self.leases.release(lease)
+
+    def _ask(self, plan: _Plan, request: PreRoundRequest, lease: Lease) -> PreRoundResult:
+        """Run the hook with the creation lease kept alive (a hook may run for 10 minutes, the
+        lease lasts 5 and renews every 60 s, interface: Timeouts and leases)."""
+        root = self.store.root
+        ttl = self.leases.ttl
+
+        def open_leases() -> Leases:
+            return Leases(
+                Store.open(root),
+                clock=self.leases.clock,
+                platform=self.leases.platform,
+                ttl=ttl,
+            )
+
+        beat = Heartbeat(
+            open_leases,
+            lease,
+            interval=min(HEARTBEAT_SECONDS, ttl / 2),
+            clock=self.leases.clock,
+            close_when_done=True,
+        )
+        beat.start()
+        try:
+            result = plan.hook(request)
+        finally:
+            beat.stop()
+        return self._check_verdict(result)
 
     @staticmethod
     def _check_verdict(result: object) -> PreRoundResult:
@@ -913,14 +1102,16 @@ class Rounds:
             superseded = active
         latest = self.latest(item.id)
         self._check_eligible(item, latest, plan.trigger)
-        stamp = self._stamp(item)
+        # The author rule comes before the cap: an author-skipped item never gets a round, so a
+        # cap record (and its attention) would be noise (interface: Creating a round).
         if plan.author_rule and automatic:
-            return self._not_created(item, "author_rule", stamp)
+            return self._not_created(item, "author_rule")
         count = cap_count(self.store, item.pr_id)
         if not plan.forced and count >= plan.max_rounds:
-            return self._not_created(item, "round_limit", stamp, count, plan.max_rounds)
-        if automatic and latest is not None and self._vetoed(item) == plan.head_sha:
-            return self._not_created(item, "hook_veto", stamp)
+            return self._not_created(item, "round_limit", rounds=count, max_rounds=plan.max_rounds)
+        remembered = self._vetoed(item)
+        if automatic and latest is not None and remembered and remembered[0] == plan.head_sha:
+            return self._not_created(item, "hook_veto", decision_ids=remembered[1])
         n = int(self.conn.execute(_MAX_N, (item.id,)).fetchone()[0]) + 1
         if n > _N_MAX:
             raise StoreCorrupt(f"item {item.id} has no round numbers left")
@@ -963,19 +1154,30 @@ class Rounds:
                 details={"item": item.id, "state": item.state, "trigger": trigger},
             )
 
-    def _vetoed(self, item: ItemRow) -> str | None:
-        found = self.conn.execute(_META_GET, (_VETO_KEY_PREFIX + item.id,)).fetchone()
-        return None if found is None else str(found[0])
+    def _vetoed(self, item: ItemRow) -> tuple[str, tuple[str, ...]] | None:
+        """The remembered veto of an item that already has a round: the vetoed head and the
+        hook's decision ids. An unreadable entry is no memory (the hook is asked again)."""
+        found = self.conn.execute(_META_GET, (VETO_KEY_PREFIX + item.id,)).fetchone()
+        if found is None:
+            return None
+        try:
+            data = json.loads(found[0])
+            return _check_sha(data["head"]), _check_decision_ids(data["decision_ids"])
+        except (ValueError, KeyError, TypeError, StoreInputError):
+            return None
 
+    @staticmethod
     def _not_created(
-        self,
         item: ItemRow,
         reason: str,
-        stamp: str,
-        count: int | None = None,
+        *,
+        rounds: int | None = None,
         max_rounds: int | None = None,
+        decision_ids: tuple[str, ...] = (),
     ) -> NotCreated:
-        return NotCreated(item.id, reason, rounds=count, max_rounds=max_rounds)
+        return NotCreated(
+            item.id, reason, decision_ids=decision_ids, rounds=rounds, max_rounds=max_rounds
+        )
 
     def _commit(
         self, plan: _Plan, n: int, verdict: PreRoundResult
@@ -1032,9 +1234,14 @@ class Rounds:
     def _record(self, plan: _Plan, item: ItemRow, outcome: NotCreated) -> NotCreated:
         if plan.trigger == "rerun":
             return outcome
-        written = self._note_refusal(item, outcome.reason, self._stamp(item))
+        written = self._note_refusal(item, outcome.reason, self._stamp(item), outcome.decision_ids)
         attention: tuple[Attention, ...] = ()
         if written and outcome.reason == "round_limit":
+            # todo(#26): the attention is returned, not enqueued here: its stored payload needs
+            # the repo id and labels that only the hook runner knows. The caller must enqueue it
+            # in the same call that sees ``logged``; a crash in between loses it for good (the
+            # record dedupes the next cycle). #26 closes the gap, for example by passing the
+            # runner's enqueue in so it runs inside this transaction.
             attention = (Attention("round_limit", "item", item.id, {}),)
         return NotCreated(
             outcome.item_id,
@@ -1068,10 +1275,11 @@ class Rounds:
             )
             self.items.record_hook_decisions(item.id, decision_ids)
         elif plan.trigger != "rerun":
-            self.conn.execute(_META_PUT, (_VETO_KEY_PREFIX + item.id, plan.head_sha, stamp))
+            memory = json.dumps({"head": plan.head_sha, "decision_ids": list(decision_ids)})
+            self.conn.execute(_META_PUT, (VETO_KEY_PREFIX + item.id, memory, stamp))
         written = False
         if plan.trigger != "rerun":
-            written = self._note_refusal(item, "hook_veto", stamp)
+            written = self._note_refusal(item, "hook_veto", stamp, decision_ids)
         return NotCreated(
             item.id,
             "hook_veto",
@@ -1081,7 +1289,7 @@ class Rounds:
         )
 
     def _forget_veto(self, item: ItemRow) -> None:
-        self.conn.execute(_META_DEL, (_VETO_KEY_PREFIX + item.id,))
+        self.conn.execute(_META_DEL, (VETO_KEY_PREFIX + item.id,))
 
     def _supersede(self, old: RoundRow | None, stamp: str) -> ClosedRound | None:
         if old is None:
@@ -1179,6 +1387,13 @@ def invariant_violations(store: Store) -> list[str]:
         ("closed_reason set outside closed, or missing on closed", c.execute(_V_CLOSED)),
         ("round numbers have a gap", c.execute(_V_GAPS)),
         ("closed item with a round in progress", c.execute(_V_TERMINAL_ACTIVE)),
+        ("run_id or job_id set on a queued round", c.execute(_V_RUN)),
+        ("escalation_kind set outside escalated", c.execute(_V_ESCALATION)),
+        (
+            "post_intent set before posting (queued, running, escalated, drafted, stale)",
+            c.execute(_V_INTENT),
+        ),
+        ("stale_reason, stale_head_sha or stale_since set outside stale", c.execute(_V_STALE)),
     ):
         out.extend(f"{label}: {row[0]}" for row in cursor)
     return out
