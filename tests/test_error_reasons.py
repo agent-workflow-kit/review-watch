@@ -29,7 +29,8 @@ CASES: list[tuple[store.StoreError, int, str, str]] = [
     (leases.LeaseLost("lost", details={"name": "poll", "fence": 3}), 20, "refused", "lease_lost"),
     (
         leases.CasLost(
-            "cas", details={"round_id": "rw-abcdefgh#1", "state": "drafted", "rev": 4, "terminal": False}
+            "cas",
+            details={"round_id": "rw-abcdefgh#1", "state": "drafted", "rev": 4, "terminal": False},
         ),
         20,
         "refused",
@@ -104,7 +105,9 @@ def _reasons_of(heading: str, skip: frozenset[str] = frozenset()) -> set[str]:
 def test_the_prose_tables_name_exactly_the_new_reasons() -> None:
     enum = set(load_schema("defs")["$defs"]["error_reason"]["enum"])
     store_table = _reasons_of("### Store error reasons")
-    log_table = _reasons_of("### Log and audit error reasons", frozenset({"lock_not_held", "attempt_finished"}))
+    log_table = _reasons_of(
+        "### Log and audit error reasons", frozenset({"lock_not_held", "attempt_finished"})
+    )
     assert set(LEASE_REASONS) <= store_table
     assert set(LOG_REASONS) | {"hardlinked"} <= log_table
     assert (store_table | log_table) <= enum
