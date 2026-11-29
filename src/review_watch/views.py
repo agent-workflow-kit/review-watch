@@ -17,11 +17,10 @@ import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time
 from typing import Any, Final
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .store import Store, StoreCorrupt, format_utc
+from . import dailylimit
+from .store import Store, StoreCorrupt
 
 ITEM_STATES: Final = ("open", "skipped", "posted", "rejected", "closed")
 ROUND_STATES: Final = (
@@ -306,44 +305,14 @@ def hook_records(store: Store, item_id: str, n: int) -> list[dict[str, Any]]:
 
 
 def day_start(epoch: float, timezone: str | None) -> str:
-    """The stored stamp of this local day's midnight (``limits.timezone``, else the machine's).
-
-    The machine's zone is applied to a naive local midnight, so a day on which the clocks change
-    still starts at its own midnight, not at the current offset's."""
-    moment = datetime.fromtimestamp(epoch, UTC)
-    if timezone is not None:
-        try:
-            zone = ZoneInfo(timezone)
-        except (ZoneInfoNotFoundError, ValueError, OSError):
-            pass
-        else:
-            local = moment.astimezone(zone)
-            return format_utc(datetime.combine(local.date(), time.min, tzinfo=zone).astimezone(UTC))
-    local_day = moment.astimezone().date()
-    return format_utc(datetime.combine(local_day, time.min).astimezone().astimezone(UTC))
+    """The stored stamp of this local day's midnight (see :func:`dailylimit.day_start`)."""
+    return dailylimit.day_start(epoch, timezone)
 
 
 def rounds_started_today(conn: sqlite3.Connection, since: str) -> int:
-    """Rounds whose first launch was today: the first ``queued -> running`` event of the round,
-    not counting ``limit_exempt`` rounds. TODO(#25): read the daily limit's own counter if it
-    stores one."""
-    first: dict[str, str] = {}
-    for round_id, ts, data in conn.execute(
-        "SELECT round_id, ts, data FROM events WHERE kind = 'round_state' AND round_id IN"
-        " (SELECT round_id FROM events WHERE kind = 'round_state' AND ts >= ?)"
-        " ORDER BY id",
-        (since,),
-    ):
-        try:
-            doc = json.loads(data)
-        except ValueError:
-            continue
-        if isinstance(doc, dict) and doc.get("to") == "running" and round_id not in first:
-            first[round_id] = ts
-    exempt = {
-        r[0] for r in conn.execute("SELECT id FROM rounds WHERE limit_exempt = 1") if r[0] in first
-    }
-    return sum(1 for rid, ts in first.items() if ts >= since and rid not in exempt)
+    """Rounds whose first launch was today, ``limit_exempt`` ones excluded: the daily limit's
+    own counter (:func:`dailylimit.rounds_started_today`)."""
+    return dailylimit.rounds_started_today(conn, since)
 
 
 def counts(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
