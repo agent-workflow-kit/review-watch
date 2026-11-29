@@ -342,6 +342,20 @@ def test_unparseable_success_with_no_run_is_a_contract_mismatch(
     assert json.loads(e.row(rid)["failure"])["reason"] == "lower_contract_mismatch"
 
 
+@pytest.mark.parametrize("state", [[], {}])
+def test_unhashable_run_state_in_run_stdout_is_a_contract_mismatch(
+    tmp_path: Path, fake_tools: Toolbox, state: object
+) -> None:
+    e = make_env(tmp_path, fake_tools)
+    item, rid = e.new_round()
+    doc = {"run_id": "rr-cccccccc", "state": state, "labels": list(labels(item))}
+    raw = {"exit": 0, "stdout": json.dumps(doc)}
+    e.rr.set_scenario(fr.world(faults=[fr.fault(command="run", raw=raw)]))
+    res = e.launcher.launch(rid)
+    assert res.status == "failed"
+    assert json.loads(e.row(rid)["failure"])["reason"] == "lower_contract_mismatch"
+
+
 def test_held_round_is_never_submitted(env: Env) -> None:
     _, rid = env.new_round()
     env.db.conn.execute("UPDATE rounds SET queue_reason = 'held' WHERE id = ?", (rid,))

@@ -230,6 +230,18 @@ def test_a_later_escalation_episode_on_an_escalated_round_fires_again(
     assert e.fin.finalize(rid).status == "unchanged"  # the same episode is not fired twice
 
 
+def test_a_naive_escalated_at_never_raises_and_is_compared_as_utc(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_fenv(tmp_path, fake_tools, rr=fr.world())
+    item, rid = e.running(run_obj("x", state="running"), state="escalated", session_launched=1)
+    run = run_obj(item, state="escalated", escalated_at="2026-10-03T10:00:00")
+    e.rr.set_scenario(fr.world([run]))
+    res = e.fin.finalize(rid)
+    assert (res.status, res.outcome) == ("finalized", "escalated")
+    assert e.row(rid)["escalations"] == 2
+
+
 def test_an_escalation_that_is_not_later_is_unchanged(tmp_path: Path, fake_tools: Toolbox) -> None:
     e = make_fenv(tmp_path, fake_tools, rr=fr.world())
     item, rid = e.running(run_obj("x", state="running"), state="escalated", session_launched=1)

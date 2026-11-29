@@ -1014,7 +1014,8 @@ class Launcher:
             labels = doc.get("labels")
             if (
                 is_valid_id("run_id", doc.get("run_id"))
-                and doc.get("state") in RUN_STATES
+                and isinstance(doc.get("state"), str)  # untrusted: a list or dict is unhashable
+                and doc["state"] in RUN_STATES
                 and isinstance(labels, list)
                 and mine in labels
                 and number in labels

@@ -378,8 +378,12 @@ def _later(stamp: object, since: str | None) -> bool:
     if not isinstance(stamp, str) or since is None:
         return False
     try:
-        return datetime.fromisoformat(stamp) > datetime.fromisoformat(since)
-    except ValueError:
+        # A stamp without an offset is read as UTC, so comparing it with an aware one never raises.
+        a, b = (datetime.fromisoformat(v) for v in (stamp, since))
+        a = a if a.tzinfo else a.replace(tzinfo=UTC)
+        b = b if b.tzinfo else b.replace(tzinfo=UTC)
+        return a > b
+    except (ValueError, TypeError):
         return False
 
 
