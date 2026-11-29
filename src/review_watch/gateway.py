@@ -94,13 +94,14 @@ _WRAPPERS = frozenset(
     {"env", "nohup", "sudo", "doas", "command", "xargs", "exec", "time", "timeout", "nice",
      "setsid", "stdbuf", "busybox", "watch", "script", "flock", "ionice", "chroot", "strace",
      "ltrace", "gdb", "ssh", "find", "parallel", "at", "batch", "taskset", "chrt", "nsenter",
-     "unshare", "systemd-run", "su", "uv", "npx"} | _SHELLS
+     "unshare", "systemd-run", "su", "uv", "npx", "eval", "builtin", "trap"} | _SHELLS
 )  # fmt: skip
 _SHELL_META = re.compile(r"[\s;&|()`$<>]")  # a token with these is scanned as a shell string
 _SEP_CHARS = frozenset(";&|()")
 _KEYWORDS = frozenset(
     {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "time", "coproc"}
 )
+_GLUED_REDIRECT = re.compile(r"\d*[<>]&?\d*-?\Z")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
@@ -303,10 +304,18 @@ def _scan_command(words: Sequence[str]) -> None:
     i = 0
     while i < len(words):
         word = words[i]
-        if word in _KEYWORDS or _ASSIGNMENT.match(word):
+        if word == "time":
             i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 1  # ``time -p``
+        elif word in _KEYWORDS or _ASSIGNMENT.match(word):
+            i += 1
+        elif word.isdigit() and i + 1 < len(words) and words[i + 1][:1] in {"<", ">"}:
+            i += 1  # the fd number of ``2>file``
         elif set(word) <= set("<>&") and ("<" in word or ">" in word):
             i += 2  # a redirection and its target
+        elif _GLUED_REDIRECT.match(word):
+            i += 1  # ``2>&1``: the target is part of the word
         else:
             break
     rest = list(words[i:])

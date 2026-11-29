@@ -787,6 +787,29 @@ def test_wrapped_state_changing_tools_are_refused(argv: list[str]) -> None:
 @pytest.mark.parametrize(
     "argv",
     [
+        ["sh", "-c", "2>/dev/null crontab -r"],
+        ["sh", "-c", "2>&1 tmux x"],
+        ["sh", "-c", "2>&1 git config --global a b"],
+        ["sh", "-c", "2> /dev/null tmux x"],
+        ["sh", "-c", "eval tmux x"],
+        ["sh", "-c", "eval 'tmux x'"],
+        ["sh", "-c", "builtin tmux"],
+        ["sh", "-c", "FOO=1 eval tmux"],
+        ["sh", "-c", "trap 'tmux x' EXIT"],
+        ["sh", "-c", "time -p tmux x"],
+        ["eval", "tmux x"],
+        ["trap", "tmux x", "EXIT"],
+        ["builtin", "tmux"],
+    ],
+)
+def test_fd_redirects_and_eval_builtins_do_not_hide_refused_tools(argv: list[str]) -> None:
+    with pytest.raises(GatewayRefusal, match="refused"):
+        gateway.check_argv(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
         ["sh", "-c", "echo tmux is nice"],
         ["sh", "-c", "git log -- crontab"],
         ["sh", "-c", "notify 'tmux done'"],
@@ -794,6 +817,9 @@ def test_wrapped_state_changing_tools_are_refused(argv: list[str]) -> None:
         ["sh", "-c", "grep -r launchctl docs > crontab.txt"],
         ["sh", "-c", "echo hi # tmux"],
         ["sh", "-c", "cat tmux.conf"],
+        ["sh", "-c", "2>/dev/null echo hi"],
+        ["sh", "-c", "2>&1 echo tmux"],
+        ["sh", "-c", "time -p echo tmux"],
         ["sh", "-c", 'echo "$(date) tmux"'],
         ["sh", "-c", "echo ssh-add"],
         ["env", "FOO=1", "ls"],
