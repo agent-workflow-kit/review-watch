@@ -342,6 +342,20 @@ def test_unparseable_success_with_no_run_is_a_contract_mismatch(
     assert json.loads(e.row(rid)["failure"])["reason"] == "lower_contract_mismatch"
 
 
+@pytest.mark.parametrize("state", [[], {}])
+def test_unhashable_run_state_in_run_stdout_is_a_contract_mismatch(
+    tmp_path: Path, fake_tools: Toolbox, state: object
+) -> None:
+    e = make_env(tmp_path, fake_tools)
+    item, rid = e.new_round()
+    doc = {"run_id": "rr-cccccccc", "state": state, "labels": list(labels(item))}
+    raw = {"exit": 0, "stdout": json.dumps(doc)}
+    e.rr.set_scenario(fr.world(faults=[fr.fault(command="run", raw=raw)]))
+    res = e.launcher.launch(rid)
+    assert res.status == "failed"
+    assert json.loads(e.row(rid)["failure"])["reason"] == "lower_contract_mismatch"
+
+
 def test_held_round_is_never_submitted(env: Env) -> None:
     _, rid = env.new_round()
     env.db.conn.execute("UPDATE rounds SET queue_reason = 'held' WHERE id = ?", (rid,))
@@ -371,7 +385,8 @@ def test_admit_seam_can_hold_a_round(tmp_path: Path, fake_tools: Toolbox) -> Non
 
 def test_launch_never_touches_an_escalated_round(tmp_path: Path, fake_tools: Toolbox) -> None:
     """Launch only reads ``queued`` rounds: an escalated one is skipped by ``launch_queued``.
-    That the poll keeps it escalated, and does not relaunch it, is the finalize's (TODO(#23))."""
+    That the poll keeps it escalated, and does not relaunch it, is the finalize's
+    (``tests/test_finalize_jobs.py``)."""
     e = make_env(tmp_path, fake_tools, rr=fr.scenario("pre_run_escalated"))
     _, rid = e.new_round()
     e.launcher.launch_queued()

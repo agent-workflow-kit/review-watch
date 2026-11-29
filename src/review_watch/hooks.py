@@ -53,7 +53,7 @@ Decisions (the interface leaves them open; each has a test):
   and more than 16 per hook drop them all.
 
 TODO(#28): call :func:`reconcile_attention` and ``OutboxDeliverer.run`` at step 12 of the cycle.
-TODO(#23): ``resume`` builds ``PreRoundRunner(..., escalation_is_allow=True)``.
+TODO(#32): ``resume`` builds ``PreRoundRunner(..., escalation_is_allow=True)``.
 """
 
 from __future__ import annotations
