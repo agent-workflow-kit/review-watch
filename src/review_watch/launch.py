@@ -60,6 +60,7 @@ from typing import Any, Final
 
 from . import gateway
 from .config import LoadedConfig, RepoSettings, parse_duration
+from .dailylimit import DailyLimit
 from .items import ItemCasLost, ItemRow
 from .leases import (
     HEARTBEAT_SECONDS,
@@ -487,7 +488,7 @@ class Launcher:
         settings: LaunchSettings,
         loaded: LoadedConfig,
         *,
-        admit: Callable[[RoundRow], str | None] | None = None,  # TODO(#25): the daily limit
+        admit: Callable[[RoundRow], str | None] | None = None,
         heartbeat_interval: float | None = None,
     ) -> None:
         self.store = store
@@ -495,7 +496,10 @@ class Launcher:
         self.rounds = rounds
         self.settings = settings
         self.loaded = loaded
-        self._admit = admit
+        # The daily limit by default; a caller's own ``admit`` replaces it (tests, #28 wiring).
+        self._admit = (
+            admit if admit is not None else DailyLimit.from_config(store, rounds, loaded).admit
+        )
         self._interval = heartbeat_interval
 
     # -- public ----------------------------------------------------------------------------
@@ -661,7 +665,7 @@ class Launcher:
             job = self._job_by_key(held, row)
             if job is not None:
                 return self._commit_launch(held, row, item, "launched", job_id=job, adopted=True)
-        if self._admit is not None:  # TODO(#25): the daily limit and ``limit_exempt``
+        if self._admit is not None:  # the daily limit (exempt, retried and resumed rounds pass)
             hold = self._admit(self.rounds.get(row.id))
             if hold is not None:
                 raise _Waiting(hold)
