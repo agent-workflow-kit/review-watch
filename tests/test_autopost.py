@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from review_watch import autopost, gateway, post
+from review_watch import audit, autopost, gateway, post
 from review_watch.discover import CycleHealth
 from review_watch.leases import Leases, round_lease_name
 from review_watch.store import Store
@@ -771,9 +771,12 @@ def test_an_os_error_while_posting_leaves_the_draft_and_does_not_raise(
         raise OSError(28, "No space left on device")
 
     w = make()
-    monkeypatch.setattr(post, "ensure_jobs_dir", full)
+    # past the dry run, inside ``Poster.attempt``: the audit entry opens just before the spawn
+    monkeypatch.setattr(audit.AuditWriter, "attempt", full)
     report = w.step()
-    assert report.auto.get("tool_error", 0) + report.auto.get("dry_run_failed", 0) == 1
+    assert report.auto == {"tool_error": 1} and w.errors == []
+    (event,) = warnings(w)
+    assert event["code"] == "auto_post_tool_error" and event["key"] == "io_error"
     untouched(w)
 
 
