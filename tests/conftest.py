@@ -184,13 +184,9 @@ def refuse_state_changing_tool(
 
 
 @pytest.fixture(autouse=True)
-def no_state_changing_tools(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[None]:
-    """Refuse to spawn state-changing tools unless the test is marked `live`."""
-    if request.node.get_closest_marker("live"):
-        yield
-        return
+def no_state_changing_tools(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Refuse to spawn state-changing tools, in `live` tests too (the live suite never needs them:
+    its children get a private HOME and TMUX_TMPDIR, and it never installs a crontab)."""
     original = subprocess.Popen.__init__
 
     def guarded(self: Any, *args: Any, **kwargs: Any) -> None:
