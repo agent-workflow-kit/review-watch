@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from . import discover
-from .discover import Candidate, CycleHealth, HostFailure
+from .discover import Candidate, CycleHealth, HostFailure, Identity
 from .hardrules import HardRuleFacts
 from .start import tier_facts
 from .tiers import MISSING, TierFacts
@@ -77,16 +77,27 @@ def bind_facts(
     *,
     health: CycleHealth | None = None,
     cancel: threading.Event | None = None,
+    identities: dict[str, Identity] | None = None,
 ) -> Bound:
-    """Four fresh reads, bound to ``rf.anchor_head_sha``. Never raises for a host's trouble."""
+    """Four fresh reads, bound to ``rf.anchor_head_sha``. Never raises for a host's trouble.
+
+    ``identities`` (optional) is a per-host cache of ``whoami`` answers for the caller's own
+    lifetime (the gate step's cycle): a stored identity replaces that one read and only a
+    successful answer is stored. The post-time binding passes none and always reads all four.
+    """
     health = health or CycleHealth()
     host = rf.pr.partition("/")[0]
     failed = 0
 
-    me = discover.resolve_identity(cmd, host, health=health, cancel=cancel)
-    if isinstance(me, HostFailure):
-        failed += 1
-        me = None
+    me = identities.get(host) if identities is not None else None
+    if me is None:
+        found = discover.resolve_identity(cmd, host, health=health, cancel=cancel)
+        if isinstance(found, HostFailure):
+            failed += 1
+        else:
+            me = found
+            if identities is not None:
+                identities[host] = found
     show = discover.fetch_pr_read(cmd, rf.pr, rf.pr_id, health=health, cancel=cancel)
     if isinstance(show, HostFailure):
         failed += 1

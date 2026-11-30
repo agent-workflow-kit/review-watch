@@ -48,7 +48,7 @@ from typing import Any, Final
 from . import discover, gateway
 from .bind import Bound, RoundFacts, bind_facts
 from .config import LoadedConfig, RepoSettings, Settings, parse_duration
-from .discover import CycleHealth
+from .discover import CycleHealth, Identity
 from .errors import CliError
 from .hardrules import (
     Action,
@@ -469,6 +469,9 @@ class GateStep:
     # on the wall clock ``epoch`` because the memory is stored and outlives the process.
     backoff: float = 0.0
     epoch: Callable[[], float] = time.time
+    # ``whoami`` answers by host, read once per step (a step is one cycle) and never stored after
+    # a failure. Only this step's bindings use it; the post-time binding reads afresh.
+    identities: dict[str, Identity] = field(default_factory=dict, init=False, repr=False)
 
     # -- the cycle's entry --------------------------------------------------------------------
 
@@ -536,14 +539,8 @@ class GateStep:
                 self._store_blocked_quick(row, [code], report)
             return
         post_rec = row.records.get("post_gate")
-        approve_rec = row.records.get("approve_gate")
         need_post = not _final(post_rec, post_policy) and not _exhausted(post_rec, post_policy)
-        need_approve = (
-            approve_policy is not None
-            and _eligible_for_approve(post_rec, post_policy)
-            and not _final(approve_rec, approve_policy)
-            and not _exhausted(approve_rec, approve_policy)
-        )
+        need_approve = _approve_due(row.records, post_policy, approve_policy)
         if not (need_post or need_approve):
             report.skipped += 1
             return
@@ -597,8 +594,6 @@ class GateStep:
             age = self.epoch() - at
         except OverflowError:  # an integer beyond float range: damaged, so due
             return False
-        # TODO(#98): a listing ``updated_at`` bypass, interval growth and cheaper reads than the
-        # four-read binding are not implemented; deferred as non-blocking, owned by #98.
         return math.isfinite(age) and 0 <= age < self.backoff
 
     def _hold(self, lease: Lease) -> _Held:
@@ -641,7 +636,11 @@ class GateStep:
             repo, s.tiers.trusted_authors, s.auto_approve.trusted_author_ids, authors=s.authors
         )
         bound = bind_facts(
-            s.forgectl_cmd, self._round_facts(row), health=self.health, cancel=held.cancel
+            s.forgectl_cmd,
+            self._round_facts(row),
+            health=self.health,
+            cancel=held.cancel,
+            identities=self.identities,
         )
         if held.cancel.is_set():
             raise _Abandon("cancelled")
@@ -664,10 +663,7 @@ class GateStep:
         mark, at = self._mark(row.id), self.epoch()
         bound, hr = self._hard(held, row, repo, "post")
         codes = list(hr.codes)
-        memory: dict[str, Any] | None = None
-        if self.backoff > 0 and row.head_sha is not None and bound.failed_reads == 0:
-            # Not after a failed read: that is a host in trouble, retried at the next cycle.
-            memory = {"head_sha": row.head_sha, "at": at, "mark": mark}
+        memory = self._memory(row, bound, mark, at)
         input_doc: dict[str, Any] | None = None
         if not hr.blocked:
             try:
@@ -682,40 +678,53 @@ class GateStep:
             row = self._call(
                 held, row, post_policy, "post_gate", input_doc, hr, post_policy, report
             )
-            post_rec = row.records.get("post_gate")
             fresh = False  # the call took time: the approve rules need a new binding
         else:
-            # TODO(#98): a round blocked only at the approve rules is re-bound every cycle (no
-            # backoff memory); deferred as non-blocking.
+            # The binding above is this cycle's, with nothing between: the approve rules read it
+            # now, so a round blocked only at them is stored once, with its backoff memory.
+            if self._again(repo, "approve", bound).blocked and _approve_due(
+                row.records, post_policy, approve_policy
+            ):
+                self._commit(held, row, lambda r: _blocked(r, codes, hr, post_policy, memory))
+                report.blocked += 1
+                return
             self._commit(held, row, lambda r: _blocked(r, codes, hr, post_policy))
             row = self._load(row.id) or row
-            fresh = True  # the binding above is this cycle's, with nothing between
-        approve_rec = row.records.get("approve_gate")
-        if (
-            approve_policy is None
-            or not _eligible_for_approve(post_rec, post_policy)
-            or _final(approve_rec, approve_policy)
-            or _exhausted(approve_rec, approve_policy)
-        ):
+            fresh = True
+        if not _approve_due(row.records, post_policy, approve_policy):
             return
-        # The approve gate: the approve hard rules on facts bound after the post call.
-        bound2, hr_post = (bound, hr) if fresh else self._hard(held, row, repo, "post")
+        assert approve_policy is not None
+        # The approve gate: the approve hard rules on facts bound after the post call. The mark
+        # and the time are taken before this binding's reads, as for the first one.
+        if fresh:
+            bound2, hr_post, memory2 = bound, hr, memory
+        else:
+            mark2, at2 = self._mark(row.id), self.epoch()
+            bound2, hr_post = self._hard(held, row, repo, "post")
+            memory2 = self._memory(row, bound2, mark2, at2)
         hr_appr = self._again(repo, "approve", bound2)
         if hr_post.blocked or hr_appr.blocked:
-            # TODO(#98): no backoff memory for an approve-blocked round (see above).
             self._commit(
-                held, row, lambda r: _blocked(r, list(hr_post.codes), hr_post, post_policy)
-            )
+                held, row,
+                lambda r: _blocked(r, list(hr_post.codes), hr_post, post_policy, memory2),
+            )  # fmt: skip
             report.blocked += 1
             return
         try:
             doc = self._input(row, hr_appr, bound2.facts, "approve")
         except GateInputInvalid:
             unbound = [*hr_post.codes, "facts_unbound"]
-            self._commit(held, row, lambda r: _blocked(r, unbound, hr_post, post_policy))
+            self._commit(held, row, lambda r: _blocked(r, unbound, hr_post, post_policy, memory2))
             report.blocked += 1
             return
         self._call(held, row, approve_policy, "approve_gate", doc, hr_appr, post_policy, report)
+
+    def _memory(self, row: _Row, bound: Bound, mark: int, at: float) -> dict[str, Any] | None:
+        """The backoff memory of one binding: none without a backoff, without an anchor head or
+        after a failed read (a host in trouble is retried at the next cycle)."""
+        if self.backoff > 0 and row.head_sha is not None and bound.failed_reads == 0:
+            return {"head_sha": row.head_sha, "at": at, "mark": mark}
+        return None
 
     def _record_block(
         self, held: _Held, row: _Row, codes: Sequence[str], hr: HardRuleResult, post_policy: str
@@ -917,6 +926,17 @@ def _eligible_for_approve(post_rec: object, post_policy: str) -> bool:
         and current.get("decision") == "allow"
         and current.get("state") in ("enforced", "shadow")
         and isinstance(current.get("decision_id"), str)
+    )
+
+
+def _approve_due(records: Mapping[str, Any], post_policy: str, approve_policy: str | None) -> bool:
+    """The approve gate may still be called: the post gate allowed, no final record, calls left."""
+    approve_rec = records.get("approve_gate")
+    return (
+        approve_policy is not None
+        and _eligible_for_approve(records.get("post_gate"), post_policy)
+        and not _final(approve_rec, approve_policy)
+        and not _exhausted(approve_rec, approve_policy)
     )
 
 
