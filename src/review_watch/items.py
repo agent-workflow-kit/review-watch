@@ -891,6 +891,13 @@ class Items:
             ),
         )
 
+    def note_closure(self, round_id: str) -> None:
+        """Record that a round that was ended by a human (``reject``) may own a live job or run,
+        in the caller's transaction: ``poll``'s closure settlement retries what the command's own
+        cancel did not finish. Only a ``queued``, ``running`` or ``escalated`` round has any."""
+        with self.store.transaction():
+            self._note_closure(round_id, self._ts())
+
     def record_hook_decisions(self, item_id: str, decision_ids: Sequence[str]) -> None:
         """Store the ``pre-round`` hook's decision ids on the item (a veto; ids are validated)."""
         ids = list(decision_ids)

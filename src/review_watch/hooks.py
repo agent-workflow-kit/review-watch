@@ -59,7 +59,7 @@ Decisions (the interface leaves them open; each has a test):
 
 The poll cycle calls :func:`reconcile_attention` and ``OutboxDeliverer.run`` at step 12
 (``poll._hooks_step``), passing ``templates=settings.templates.by_hook()``.
-TODO(#32): ``resume`` builds ``PreRoundRunner(..., escalation_is_allow=True)``.
+``resume`` of a held round builds ``PreRoundRunner(..., escalation_is_allow=True)`` (``humanact``).
 """
 
 from __future__ import annotations
