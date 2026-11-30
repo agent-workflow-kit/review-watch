@@ -127,11 +127,12 @@ suite creates are named `rw-live-<hex>-...`: after a killed run, close and delet
   `est_usd_per_run`) or past `max_seconds`, the whole session stops (`pytest.exit`, return code 3)
   and the finalizers still run. The summary line `live budget:` names what was used.
 - A billed poll starts a session for every open review request it finds, so the count holds only
-  when the test's own PR is the sandbox's only open review request. The billed tests that poll
+  when the test's own PR is the only open review request in the sandbox repo. The billed tests that poll
   (`test_a_real_review_is_drafted_validated_and_posted`, `test_reject_cancels_a_live_run`) list the
-  review-requested PRs first and fail before the scope unless the only candidate is their own, and
+  review-requested PRs first and fail before the scope unless the only candidate in the sandbox
+  repo is their own (the check is skipped when no model credential is set), and
   they set `max_attempts: 1` and `max_concurrent: 1` in the review-watch configuration so a retry
-  or a second slot cannot add a session. Close other open review requests in the sandbox before a
+  or a second slot cannot add a session. Close other open review requests in the sandbox repo before a
   run.
 - The wall-clock cap is checked before each billed step, before every attempt of every wait loop
   (`eventually` and the poll loops of the end-to-end tests), at the start of each live test, and
@@ -159,7 +160,9 @@ stops the others. A billed scope registers its undo before the first billed call
 runs of a per-test unique label (or of the test's own PR) and cancels each unfinished one, so a
 failure between the start of a run and the test's own cancel still ends it. Every child process
 the suite started is stopped last (SIGTERM, then SIGKILL, only for the pid captured at launch and
-only while it is unreaped), a timed-out child is read for a bounded time and its pipes closed, and
+only while it is unreaped: a child whose leader already exited and was reaped is not signalled
+again, since its group cannot be re-verified, and runs are cancelled through the label-based undo
+instead), a timed-out child is read for a bounded time and its pipes closed, and
 a pseudo-terminal session kills its whole process group and closes its terminal. What could not be
 removed is listed at the end of the run under `live cleanup left these for manual removal`, even
 when an interrupt cut the cleanup short. The private home and state directory are deleted with
@@ -370,8 +373,8 @@ writing elsewhere:
 
 - `gh api` and `glab api` take `--hostname`, `-X`, `--input -` and `-H`, and print the JSON body.
 - A GitLab MR can be given `reviewer_ids` at creation, and approving it finishes the request.
-- GitHub's `DELETE` then `POST` of `requested_reviewers` is a re-request; GitLab's `PUT` of the
-  same `reviewer_ids` is one.
+- GitHub's `DELETE` then `POST` of `requested_reviewers` is a re-request; so is GitLab's `PUT` of
+  `reviewer_ids: []` followed by `PUT` of `[id]` (an unchanged set would not reset the state).
 - `gatectl set <policy> <state> --actor human:live` succeeds on an ordinary pipe subprocess with no
   TTY and no confirmation (a human actor is enough).
 - review-run reads `hooks.pre-run` from `$XDG_CONFIG_HOME/review-run/config.yaml` as a list of

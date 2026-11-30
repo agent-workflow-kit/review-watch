@@ -374,7 +374,11 @@ class SandboxFactory:
         return str(commit["id"])
 
     def rerequest(self, pr: SandboxPr) -> None:
-        """Ask the reviewer again: remove the request and add it, or re-send the same set."""
+        """Ask the reviewer again: remove the request, then add it (both hosts).
+
+        GitLab does not reset the review state when the reviewer set is unchanged, so the set is
+        emptied first, like GitHub's delete-then-add.
+        """
         sb = self.sandbox
         if sb.backend == "github":
             base = f"repos/{sb.repo}/pulls/{pr.number}/requested_reviewers"
@@ -382,12 +386,9 @@ class SandboxFactory:
             self.api.call("POST", base, {"reviewers": [sb.login]}, role="author")
         else:
             enc = quote(sb.repo, safe="")
-            self.api.call(
-                "PUT",
-                f"projects/{enc}/merge_requests/{pr.number}",
-                {"reviewer_ids": [self._reviewer()]},
-                role="author",
-            )
+            endpoint = f"projects/{enc}/merge_requests/{pr.number}"
+            self.api.call("PUT", endpoint, {"reviewer_ids": []}, role="author")
+            self.api.call("PUT", endpoint, {"reviewer_ids": [self._reviewer()]}, role="author")
 
     def close(self, pr: SandboxPr) -> None:
         sb = self.sandbox

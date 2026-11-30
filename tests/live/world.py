@@ -268,15 +268,23 @@ class LiveWorld:
         """Fail before a billed scope when the sandbox lists a review request that is not ours.
 
         A billed poll would start a session for every open request it finds, and the budget counts
-        only the reserved steps: the test's own PR must be the only candidate.
+        only the reserved steps: the test's own PR must be the only candidate in the sandbox repo.
+        Without a model credential nothing can be billed, so nothing is checked.
         """
         assert self.sandbox is not None
+        if not self.settings.llm_key_env:
+            return
         out = self.tool(
             "forgectl", "prs", "--host", self.sandbox.host, "--review-requested-from", "me",
-            "--json",
+            "--state", "open", "--limit", "1000", "--json",
         )  # fmt: skip
         assert out.code == 0, out.describe()
-        others = sorted(i["pr"] for i in parse_json(out)["items"] if i["pr"] != pr_ref)
+        prefix = self.sandbox.repo_id + "#"
+        others = sorted(
+            i["pr"]
+            for i in parse_json(out)["items"]
+            if i["pr"].startswith(prefix) and i["pr"] != pr_ref
+        )
         if others:
             pytest.fail(
                 "refusing to start a billed poll: the sandbox has other open review requests "

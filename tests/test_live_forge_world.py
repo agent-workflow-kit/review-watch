@@ -18,6 +18,7 @@ from tests.live.forge import (
     ForgeApi,
     ForgeError,
     SandboxFactory,
+    SandboxPr,
     check_endpoint,
     repo_prefix,
     verify_sandbox,
@@ -318,9 +319,16 @@ def test_billed_scope_over_the_cap_stops_the_session_and_never_opens(tmp_path: P
 
 def test_the_scope_closes_when_the_body_raises(tmp_path: Path) -> None:
     world = make_world(tmp_path, GH)
-    with pytest.raises(RuntimeError), world.billed_scope("a", undo=lambda: None):
+    undone: list[str] = []
+    with (
+        pytest.raises(RuntimeError),
+        world.billed_scope("a", undo=lambda: undone.append("undo")),
+    ):
         raise RuntimeError
     assert "ANTHROPIC_API_KEY" not in world.env()
+    assert len(world.cleanup) == 1
+    assert world.cleanup.run() == []
+    assert undone == ["undo"]
 
 
 def test_written_configs_load_in_review_watch_and_name_only_the_sandbox(tmp_path: Path) -> None:
@@ -563,3 +571,31 @@ def test_a_billed_poll_is_refused_when_the_sandbox_has_another_review_request(
     ])  # fmt: skip
     with pytest.raises(pytest.fail.Exception, match="other open review requests"):
         world.refuse_other_review_requests("github.com/o/review-watch-sandbox#5")
+
+
+def test_a_request_in_another_repo_does_not_refuse_the_billed_poll(tmp_path: Path) -> None:
+    world = make_world(tmp_path, GH)
+    runner = FakeRunner([{"items": [
+        {"pr": "github.com/o/review-watch-sandbox#5"}, {"pr": "github.com/o/elsewhere#2"},
+    ]}])  # fmt: skip
+    world.runner = runner
+    world.refuse_other_review_requests("github.com/o/review-watch-sandbox#5")
+    argv = runner.calls[0]["argv"]
+    assert argv[argv.index("--state") + 1] == "open"
+    assert argv[argv.index("--limit") + 1] == "1000"
+
+
+def test_the_billed_poll_check_is_skipped_without_a_model_credential(tmp_path: Path) -> None:
+    world = make_world(tmp_path, GH, llm=None)
+    runner = FakeRunner()
+    world.runner = runner
+    world.refuse_other_review_requests("github.com/o/review-watch-sandbox#5")
+    assert runner.calls == []
+
+
+def test_a_gitlab_rerequest_empties_the_reviewer_set_then_restores_it(tmp_path: Path) -> None:
+    runner = FakeRunner([{}, [{"id": 42}], {}])
+    factory = SandboxFactory(api_for(tmp_path, GL, runner), Cleanup())
+    factory.rerequest(SandboxPr(9, "b", "s", "r", "main"))
+    bodies = [json.loads(c["stdin"]) for c in runner.calls if c["stdin"]]
+    assert bodies == [{"reviewer_ids": []}, {"reviewer_ids": [42]}]
