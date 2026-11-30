@@ -162,7 +162,7 @@ def test_an_over_cap_version_output_is_cut_off_by_the_gateway(
     fr.install(fake_tools, fr.world(faults=raw("x" * 20_000)))
     res = gateway.review_run(["review-run"], ["--version"])
     assert res.outcome is gateway.Outcome.OUTPUT_TOO_LARGE
-    assert len(res.stdout or "") <= 2 * gateway.MAX_STDOUT_VERSION
+    assert len(res.stdout or "") <= gateway.MAX_STDOUT_VERSION
 
 
 def test_an_over_cap_outcome_is_tool_too_old(tmp_path: Path, fake_tools: Toolbox) -> None:
