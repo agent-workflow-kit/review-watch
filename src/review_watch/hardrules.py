@@ -2,7 +2,7 @@
 
 A pure function from plain facts and a compiled config to the list of failing rule codes.
 No I/O, no clock. The caller (fact binding, ``bind``, and the automatic post and approve
-flow, ``TODO(#34)``) reads forgectl and the round, builds :class:`HardRuleFacts` and acts only
+flow, ``autopost``) reads forgectl and the round, builds :class:`HardRuleFacts` and acts only
 when ``check_hard_rules(...).blocked`` is false. ``gate_warning`` and ``gate_error`` belong to
 the gate flow: it merges them with :func:`canonical_codes`.
 
