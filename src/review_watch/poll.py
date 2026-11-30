@@ -789,7 +789,7 @@ def _gate_step(
 
     step = gate.GateStep(
         store=store, leases=leases, loaded=loaded, health=health, cancel=cancel, guard=guard,
-        on_error=on_error,
+        on_error=on_error, backoff=parse_duration(loaded.settings.poll.recheck_interval),
     )  # fmt: skip
     step.run(only=_rounds_of_repo(store, repo))
     guard()

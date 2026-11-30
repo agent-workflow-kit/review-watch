@@ -1250,3 +1250,173 @@ def test_status_reads_every_pair_within_the_budget_and_caps_the_pairs_at_twenty(
     repos = [f"github.com/acme/r{n:02d}" for n in range(25)]
     assert gate.status_stats(loaded, repos) == []
     assert stats_calls(world) == 20
+
+
+# --- backing off a blocked binding (#94) ------------------------------------------------------
+
+HOUR = 3600.0
+
+
+class Epoch:
+    def __init__(self, now: float = 1_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def blocked_world(tmp_path: Path, fake_tools: Toolbox) -> World:
+    other = snap(author_association="NONE")  # tier 3: blocked without a gate call
+    return World(tmp_path, fake_tools, forge=fix(ff.world(prs=[other], files={GH_PR: files_for()})))
+
+
+def memory(w: World) -> Any:
+    return w.row()["records"].get(gate.BACKOFF_KEY)
+
+
+def test_a_blocked_round_is_not_bound_again_within_the_interval(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    first = len(w.forge_reads())
+    assert first >= 4 and "tier_too_high" in w.row()["records"]["auto_blocked_by"]
+    clock.now += HOUR - 1
+    report = w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) == first and report.deferred == {"bind_backoff": 1}
+    clock.now += 1
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) == 2 * first  # due again at the interval
+
+
+def test_without_a_backoff_a_blocked_round_is_bound_every_cycle(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = blocked_world(tmp_path, fake_tools)
+    w.step()
+    first = len(w.forge_reads())
+    w.step()
+    assert len(w.forge_reads()) == 2 * first and memory(w) is None
+
+
+def test_a_never_gated_round_is_bound_at_once(world: World) -> None:
+    world.step(backoff=HOUR, epoch=Epoch())
+    assert world.forge_reads() and len(world.checks()) == 1
+    assert memory(world) is None  # a gate ran: nothing to back off from
+
+
+def test_a_block_that_clears_without_a_push_is_found_after_the_interval(world: World) -> None:
+    clock = Epoch()
+    failing = snap()
+    failing["ci"] = {**failing["ci"], "state": "failing"}
+    world.forge.set_scenario(fix(ff.world(prs=[failing], files={GH_PR: files_for()})))
+    world.step(backoff=HOUR, epoch=clock)
+    assert "ci_not_passing" in world.row()["records"]["auto_blocked_by"] and memory(world)
+    world.forge.set_scenario(fix(ff.world(prs=[snap()], files={GH_PR: files_for()})))
+    world.step(backoff=HOUR, epoch=clock)
+    assert world.checks() == []  # still inside the interval
+    clock.now += HOUR
+    world.step(backoff=HOUR, epoch=clock)
+    assert gate.acts(world.row()["records"]["post_gate"], POST)
+    assert memory(world) is None
+
+
+def test_the_memory_survives_a_restart_and_names_head_and_time(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = blocked_world(tmp_path, fake_tools)
+    w.step(backoff=HOUR, epoch=Epoch(5.0))
+    mem = memory(w)
+    assert mem["head_sha"] == SHA and mem["at"] == 5.0 and isinstance(mem["mark"], int)
+    before = len(w.forge_reads())
+    w.step(backoff=HOUR, epoch=Epoch(6.0))  # a new step object on the stored state
+    assert len(w.forge_reads()) == before
+
+
+def test_a_transition_after_the_binding_voids_the_memory(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    # stale and back to drafted (anchor_restored) leaves a round_state event behind
+    w = blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    before = len(w.forge_reads())
+    with Store.open() as store:
+        store.append_event(
+            w.item, "round_state",
+            {"round": w.round, "from": "stale", "to": "drafted", "reason": "anchor_restored"},
+            round_id=w.round,
+        )  # fmt: skip
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > before
+
+
+def test_a_memory_for_another_head_is_not_honored(tmp_path: Path, fake_tools: Toolbox) -> None:
+    w = blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    before = len(w.forge_reads())
+    records = w.row()["records"]
+    records[gate.BACKOFF_KEY]["head_sha"] = H2
+    w.sql("UPDATE rounds SET gate_records = ? WHERE id = ?", json.dumps(records), w.round)
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > before
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "junk",
+        [],
+        None,
+        {},
+        {"at": 1_000_000.0},  # head and mark missing
+        {"head_sha": SHA, "at": "now", "mark": 1},
+        {"head_sha": SHA, "at": True, "mark": 1},
+        {"head_sha": SHA, "at": float("nan"), "mark": 1},
+        {"head_sha": SHA, "at": float("inf"), "mark": 1},
+        {"head_sha": SHA, "at": 2_000_000.0, "mark": 1},  # the future: a clock that went back
+        {"head_sha": SHA, "at": 1_000_000.0, "mark": "1"},
+        {"head_sha": SHA, "at": 1_000_000.0, "mark": True},
+    ],
+)
+def test_a_damaged_memory_means_due_never_never(
+    tmp_path: Path, fake_tools: Toolbox, damage: Any
+) -> None:
+    w = blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    before = len(w.forge_reads())
+    records = w.row()["records"]
+    if isinstance(damage, dict) and type(damage.get("mark")) is int:  # a real mark, bad rest
+        damage = {**damage, "mark": records[gate.BACKOFF_KEY]["mark"]}
+    records[gate.BACKOFF_KEY] = damage
+    w.sql("UPDATE rounds SET gate_records = ? WHERE id = ?", json.dumps(records), w.round)
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > before
+
+
+def test_a_failed_read_leaves_no_memory_and_is_retried_next_cycle(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = World(tmp_path, fake_tools)
+    w.forge.set_scenario(
+        fix(ff.world(prs=[snap()], files={GH_PR: files_for()},
+                     faults=[ff.fault(command="files", error=ff.error("upstream_error"))]))
+    )  # fmt: skip
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    assert "facts_unbound" in w.row()["records"]["auto_blocked_by"] and memory(w) is None
+    before = len(w.forge_reads())
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > before
+
+
+@pytest.mark.parametrize("flag", ["edited", "reanchored"])
+def test_an_edited_or_reanchored_round_stores_no_memory(
+    tmp_path: Path, fake_tools: Toolbox, flag: str
+) -> None:
+    w = World(tmp_path, fake_tools, **{flag: 1})  # pyright: ignore[reportArgumentType]
+    w.step(backoff=HOUR, epoch=Epoch())
+    assert memory(w) is None and w.row()["records"]["auto_blocked_by"] == [flag]
