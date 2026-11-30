@@ -100,6 +100,10 @@ _CHECK_REASONS: Final = frozenset(
 )  # fmt: skip
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _FINGERPRINT: Final = re.compile(r"sha256:[0-9a-f]{64}")
+# The memory of a blocked binding, kept in ``gate_records`` next to the gate records: the anchor
+# head, the wall-clock time of the binding and the round's last ``round_state`` event id (any
+# transition, such as stale and back, voids it).
+BACKOFF_KEY: Final = "bind_backoff"
 _UNPINNED_TIER_CODES: Final = frozenset({"head_moved_since_draft", "facts_unbound"})
 
 _DRAFTED: Final = (
@@ -110,6 +114,9 @@ _LOAD: Final = (
     "SELECT r.id, r.item_id, r.n, r.rev, r.state, r.head_sha, r.base_ref, r.tier, r.tier_reasons,"
     " r.meta, r.gate_records, r.edited, r.reanchored, i.pr, i.pr_id, i.repo"
     " FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
+)
+_STATE_MARK: Final = (
+    "SELECT COALESCE(MAX(id), 0) FROM events WHERE round_id = ? AND kind = 'round_state'"
 )
 _REVISION_ONE: Final = "SELECT blob FROM revisions WHERE round_id = ? AND n = 1"
 _CREATION: Final = (
@@ -448,6 +455,10 @@ class GateStep:
     on_error: Callable[[str | None, str | None, str, str], None]
     interval: float | None = None
     clock: Callable[[], float] = time.monotonic
+    # Seconds a blocked round is left unbound after a binding that blocked it (0: no backoff),
+    # on the wall clock ``epoch`` because the memory is stored and outlives the process.
+    backoff: float = 0.0
+    epoch: Callable[[], float] = time.time
 
     # -- the cycle's entry --------------------------------------------------------------------
 
@@ -521,6 +532,9 @@ class GateStep:
         if not (need_post or need_approve):
             report.skipped += 1
             return
+        if self._backed_off(row):
+            report.defer("bind_backoff")
+            return
         host = row.pr.partition("/")[0]
         if self.health.skipped(host):
             report.defer("host_paused")
@@ -535,9 +549,42 @@ class GateStep:
             row = self._load(round_id)
             if row is None:
                 return
+            if self._backed_off(row):  # another poller bound it while we waited for the lease
+                report.defer("bind_backoff")
+                return
             self._locked(held, row, repo, post_policy, approve_policy, report)
         finally:
             held.close()
+
+    def _mark(self, round_id: str) -> int:
+        found = self.store.conn.execute(_STATE_MARK, (round_id,)).fetchone()
+        return int(found[0]) if found is not None else 0
+
+    def _backed_off(self, row: _Row) -> bool:
+        """True only for a well-formed memory of a binding made at this anchor head, after the
+        round's last transition, less than ``backoff`` seconds ago. Anything else (no memory, a
+        damaged one, a clock that went backwards) means the round is due."""
+        if self.backoff <= 0:
+            return False
+        rec = row.records.get(BACKOFF_KEY)
+        if not isinstance(rec, dict) or row.head_sha is None:
+            return False
+        at, mark = rec.get("at"), rec.get("mark")
+        if (
+            rec.get("head_sha") != row.head_sha
+            or isinstance(at, bool)
+            or not isinstance(at, int | float)
+            or isinstance(mark, bool)
+            or mark != self._mark(row.id)
+        ):
+            return False
+        try:
+            age = self.epoch() - at
+        except OverflowError:  # an integer beyond float range: damaged, so due
+            return False
+        # TODO(#98): a listing ``updated_at`` bypass, interval growth and cheaper reads than the
+        # four-read binding are not implemented; deferred as non-blocking, owned by #98.
+        return math.isfinite(age) and 0 <= age < self.backoff
 
     def _hold(self, lease: Lease) -> _Held:
         root = self.store.root
@@ -617,8 +664,15 @@ class GateStep:
     ) -> None:
         post_rec = row.records.get("post_gate")
         need_post = not _final(post_rec, post_policy) and not _exhausted(post_rec, post_policy)
+        # The mark and the time are taken before the reads: a transition during the binding is
+        # newer than the mark and voids the memory (fail closed).
+        mark, at = self._mark(row.id), self.epoch()
         bound, hr = self._hard(held, row, repo, "post")
         codes = list(hr.codes)
+        memory: dict[str, Any] | None = None
+        if self.backoff > 0 and row.head_sha is not None and bound.failed_reads == 0:
+            # Not after a failed read: that is a host in trouble, retried at the next cycle.
+            memory = {"head_sha": row.head_sha, "at": at, "mark": mark}
         input_doc: dict[str, Any] | None = None
         if not hr.blocked:
             try:
@@ -626,7 +680,7 @@ class GateStep:
             except GateInputInvalid:
                 codes.append("facts_unbound")
         if hr.blocked or input_doc is None:
-            self._commit(held, row, lambda r: _blocked(r, codes, hr, post_policy))
+            self._commit(held, row, lambda r: _blocked(r, codes, hr, post_policy, memory))
             report.blocked += 1
             return
         if need_post:
@@ -636,6 +690,8 @@ class GateStep:
             post_rec = row.records.get("post_gate")
             fresh = False  # the call took time: the approve rules need a new binding
         else:
+            # TODO(#98): a round blocked only at the approve rules is re-bound every cycle (no
+            # backoff memory); deferred as non-blocking.
             self._commit(held, row, lambda r: _blocked(r, codes, hr, post_policy))
             row = self._load(row.id) or row
             fresh = True  # the binding above is this cycle's, with nothing between
@@ -651,6 +707,7 @@ class GateStep:
         bound2, hr_post = (bound, hr) if fresh else self._hard(held, row, repo, "post")
         hr_appr = self._again(repo, "approve", bound2)
         if hr_post.blocked or hr_appr.blocked:
+            # TODO(#98): no backoff memory for an approve-blocked round (see above).
             self._commit(
                 held, row, lambda r: _blocked(r, list(hr_post.codes), hr_post, post_policy)
             )
@@ -850,8 +907,15 @@ def _apply_tier(records: dict[str, Any], hr: HardRuleResult, codes: Sequence[str
 
 
 def _blocked(
-    records: dict[str, Any], codes: Sequence[str], hr: HardRuleResult, post_policy: str
+    records: dict[str, Any],
+    codes: Sequence[str],
+    hr: HardRuleResult,
+    post_policy: str,
+    memory: dict[str, Any] | None = None,
 ) -> None:
+    records.pop(BACKOFF_KEY, None)
+    if memory is not None:
+        records[BACKOFF_KEY] = memory
     final = canonical_codes({*codes, *_gate_codes(records, post_policy)})
     records["auto_blocked_by"] = list(final)
     _apply_tier(records, hr, final)
@@ -865,6 +929,7 @@ def _set_record(
     post_policy: str,
 ) -> None:
     records[slot] = rec
+    records.pop(BACKOFF_KEY, None)
     final = canonical_codes({*hr.codes, *_gate_codes(records, post_policy)})
     records["auto_blocked_by"] = list(final)
     _apply_tier(records, hr, final)
