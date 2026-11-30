@@ -41,7 +41,7 @@ from .cron import cron_command
 from .edit import edit_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .export import export_command
-from .hooks import with_flag_hooks
+from .hooks import MAX_FLAG_HOOKS, with_flag_hooks
 from .humanact import reject_command, rerun_command, resume_command
 from .poll import poll_command
 from .post import accept_command
@@ -254,7 +254,11 @@ class _Builder:
 
     # shared flag groups of the interface table
     def hooks(self) -> None:
-        self.many("--hook", _hook, "NAME=CMD", "add a hook for this invocation")
+        # the default is suppressed: a value given before the command (see _add_globals) stays
+        self.parser.add_argument(
+            "--hook", action=_Many, bag=self.bag, limit=MAX_FLAG_HOOKS, type=_hook,
+            metavar="NAME=CMD", default=argparse.SUPPRESS, help="add a hook for this invocation",
+        )  # fmt: skip
 
     def dry_run(self) -> None:
         self.flag("--dry-run", "show what would change and change nothing")
@@ -288,6 +292,12 @@ def _add_globals(b: _Builder, *, suppress: bool) -> None:
         metavar="ID", default=sup if suppress else None,
         help="a gatectl decision id (repeatable, at most 16)",
     )  # fmt: skip
+    if not suppress:  # before the command; _check_flag_rules refuses it where no command takes it
+        p.add_argument(
+            "--hook", action=_Many, bag=b.bag, limit=MAX_FLAG_HOOKS, type=_hook,
+            metavar="NAME=CMD", default=None,
+            help="add a hook for this invocation (poll, accept, reject, rerun, resume)",
+        )  # fmt: skip
     p.add_argument("--version", action="version", version=f"{PROG} {__version__}")
 
 
@@ -510,7 +520,12 @@ def _wants_json(argv: Sequence[str]) -> bool:
     return False
 
 
+HOOK_COMMANDS: Final = frozenset({"poll", "accept", "reject", "rerun", "resume"})
+
+
 def _check_flag_rules(args: argparse.Namespace) -> None:
+    if getattr(args, "hook", None) and args.command not in HOOK_COMMANDS:
+        raise usage_error(f"--hook is not taken by {args.command}")
     if args.quiet and args.verbose:
         raise usage_error("--quiet and --verbose cannot be combined")
     if getattr(args, "expect_plan", None) and not getattr(args, "yes", False):

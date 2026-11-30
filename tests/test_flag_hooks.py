@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from review_watch import hooks
+from review_watch.config import load_config
 from review_watch.leases import Leases
 from review_watch.store import Store
 from tests.faketools import Toolbox
@@ -94,7 +95,11 @@ def test_a_flag_hook_also_runs_when_the_command_fails_after_queuing(
     code, body = act(w, "accept", w.rid, "--hook", flag)
     assert code == 20 and body["error"]["reason"] == "stale_head"
     (run,) = runs(log)
-    assert json.loads(run["stdin"])["reason"] == "stale"
+    payload = json.loads(run["stdin"])
+    assert payload["reason"] == "stale" and payload["hook"] == "post-attention"
+    assert payload["object_id"] == w.rid and payload["event_id"].startswith(f"{w.rid}-")
+    assert run["env"]["REVIEW_WATCH_HOOK"] == "post-attention"
+    assert pending(w, "post-attention") == 0  # delivered by the flag entry
 
 
 def test_a_failing_flag_hook_changes_nothing_and_the_row_stays_queued(
@@ -164,3 +169,53 @@ def test_rerun_takes_post_hook_flags_beside_a_pre_round_flag(w: PEnv, tmp_path: 
     code, body = act(w, "rerun", w.item, "--hook", pre, "--hook", post)
     assert code == 0, body
     assert len(runs(pre_log)) == 1 and runs(post_log) == []
+
+
+def test_a_later_delivery_never_runs_a_flag_entry_that_was_not_configured(
+    w: PEnv, tmp_path: Path
+) -> None:
+    flag, log = hook(tmp_path, "post-post", code=3)
+    assert act(w, "accept", w.rid, "--hook", flag)[0] == 0
+    assert len(runs(log)) == 1 and pending(w, "post-post") == 1  # failed: the row stays queued
+    config = load_config(str(w.cli.config))
+    with Store.open(w.root) as store:  # what poll does: the configured entries only
+        deliverer = hooks.OutboxDeliverer(
+            store, Leases(store), hooks.build_hook_set(config.settings.hooks, ())
+        )
+        report = deliverer.run()
+    assert report.delivered >= 1  # the other queued row; the failed one backs off
+    assert len(runs(log)) == 1  # the flag command was not run again
+
+
+def test_hook_before_the_command_works_and_merges_with_one_after_it(
+    w: PEnv, tmp_path: Path
+) -> None:
+    flag, log = hook(tmp_path, "post-post")
+    code, _, _ = w.cli("--hook", flag, "accept", w.rid, "--yes", "--actor", HUMAN, "--json")
+    assert code == 0 and len(runs(log)) == 1
+
+
+def test_hook_in_both_positions_merges_and_the_cap_applies_to_the_total(
+    w: PEnv, tmp_path: Path
+) -> None:
+    flag, log = hook(tmp_path, "post-post")
+    code, _, _ = w.cli(
+        "--hook", flag, "accept", w.rid, "--yes", "--hook", flag, "--actor", HUMAN, "--json"
+    )
+    assert code == 0 and len(runs(log)) == 2
+
+
+def test_the_hook_cap_of_16_applies_to_the_total_of_both_positions(w: PEnv, tmp_path: Path) -> None:
+    flag, log = hook(tmp_path, "post-post")
+    nine = ["--hook", flag] * 9
+    code, _, _ = w.cli(*nine, "accept", w.rid, *nine, "--yes", "--actor", HUMAN, "--json")
+    assert code == 2 and w.row()["state"] == "drafted" and runs(log) == []
+    eight = ["--hook", flag] * 8
+    code, _, _ = w.cli(*eight, "accept", w.rid, *eight, "--yes", "--actor", HUMAN, "--json")
+    assert code == 0 and len(runs(log)) == 16
+
+
+def test_hook_before_a_command_that_takes_none_is_usage(w: PEnv, tmp_path: Path) -> None:
+    flag, _ = hook(tmp_path, "post-post")
+    for command in ("list", "browse", "status"):
+        assert w.cli("--hook", flag, command, "--json")[0] == 2, command

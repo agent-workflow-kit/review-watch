@@ -91,12 +91,20 @@ def test_a_symlink_at_the_target_is_replaced_never_followed(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(
     "text",
-    ["", "\x00", "a\nb", "x\x1b[2Jy", "a‮b", "/", ".", "..", "q" * 5000],
+    ["", "\x00", "a\nb", "x\x1b[2Jy", "a‮b", "/", ".", "..", "q" * 5000, "out/", "dir//", "a/b/./"],
 )
 def test_unusable_paths_are_usage_errors(text: str) -> None:
     with pytest.raises(CliError) as caught:
         result_path(text)
     assert caught.value.code == "usage"
+
+
+def test_a_trailing_slash_never_names_an_existing_file(tmp_path: Path) -> None:
+    existing = tmp_path / "out"
+    existing.write_text("keep")
+    with pytest.raises(CliError) as caught:
+        result_path(str(existing) + "/")
+    assert caught.value.code == "usage" and existing.read_text() == "keep"
 
 
 def test_a_directory_target_or_a_missing_parent_is_a_usage_error(tmp_path: Path) -> None:
@@ -426,3 +434,45 @@ def test_e_hands_the_real_terminal_to_the_editor_and_takes_it_back(
     assert doc["intent"] == "done"
     assert [(d["action"], d["exit_code"]) for d in doc["done"]] == [("edit", 0)]
     assert valid(doc) == []
+
+
+BASE_INSTALL_SCRIPT = """\
+import importlib.abc, sys
+
+
+class Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("textual", "rich"):
+            raise ImportError("blocked: " + name)
+        return None
+
+
+sys.meta_path.insert(0, Block())
+import review_watch.cli, review_watch.tui  # noqa: E401
+from review_watch.errors import CliError
+
+assert not [m for m in sys.modules if m.split(".")[0] in ("textual", "rich")], "imported"
+assert "review_watch.tuiapp" not in sys.modules
+try:
+    review_watch.tui._require_textual()
+except CliError as error:
+    assert error.code == "tool_missing" and error.exit_code == 12, error
+else:
+    raise SystemExit("textual was found")
+print("ok")
+"""
+
+
+def test_a_base_install_never_imports_textual(tmp_path: Path) -> None:
+    import subprocess
+
+    env = {
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+        "PATH": os.environ["PATH"],
+    }
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", BASE_INSTALL_SCRIPT],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr

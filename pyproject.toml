@@ -8,7 +8,7 @@ license = "MIT"
 dependencies = ["pydantic>=2.7", "pyyaml>=6"]
 
 [project.optional-dependencies]
-tui = ["textual>=1.0"]
+tui = ["textual>=3.1"]
 
 [project.scripts]
 review-watch = "review_watch.cli:main"
@@ -28,7 +28,7 @@ dev = [
     "pymarkdownlnt>=0.9.41",
     "jsonschema>=4.26",
     "types-pyyaml>=6",
-    "textual>=1.0",
+    "textual>=6",
 ]
 
 [tool.ruff]

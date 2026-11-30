@@ -146,6 +146,8 @@ def result_path(text: str) -> Path:
         raise usage_error("--result-file is not a usable path", reason="usage")
     if sanitize_text(text, limit=None) != text:
         raise usage_error("--result-file holds a control character", reason="usage")
+    if text.endswith(("/", os.sep)):  # abspath would strip it and name a file the user did not
+        raise usage_error("--result-file must name a file, not end in a slash", reason="usage")
     path = Path(os.path.abspath(text))
     if path.name in ("", ".", ".."):
         raise usage_error("--result-file must name a file", reason="usage")

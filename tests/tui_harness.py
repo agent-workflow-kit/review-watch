@@ -17,7 +17,12 @@ ROUND = "rw-aaaaaaab#1"
 SHA = "d" * 64
 
 
-def item_doc(state: str = "open", round_state: str | None = "drafted", **kw: Any) -> dict[str, Any]:
+def item_doc(
+    state: str = "open",
+    round_state: str | None = "drafted",
+    round_kw: dict[str, Any] | None = None,
+    **kw: Any,
+) -> dict[str, Any]:
     latest = (
         None
         if round_state is None
@@ -30,6 +35,8 @@ def item_doc(state: str = "open", round_state: str | None = "drafted", **kw: Any
             "post_gate": None,
         }
     )
+    if latest is not None:
+        latest.update(round_kw or {})
     doc = {"id": ITEM, "pr": "git.example.com/a/b#1", "state": state, "latest_round": latest}
     doc.update(kw)
     return doc
@@ -106,12 +113,26 @@ def drive(
         async with app.run_test(size=size) as pilot:
             await pilot.pause()
             if keys:
-                await pilot.press(*keys)
-                await pilot.pause()
+                await press(pilot, app, *keys)
             await scenario(pilot, app)
 
     asyncio.run(main())
     return app
+
+
+async def settle(pilot: Pilot[BrowseResult], app: BrowseApp) -> None:
+    """Wait until the message queue is idle and no worker thread is running."""
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def press(pilot: Pilot[BrowseResult], app: BrowseApp, *keys: str) -> None:
+    """One key at a time, each settled: an action runs in a worker behind the working screen
+    that swallows keys, so the next key must wait for its dialog."""
+    for key in keys:
+        await pilot.press(key)
+        await settle(pilot, app)
 
 
 def screen_text(app: BrowseApp) -> str:

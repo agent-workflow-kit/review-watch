@@ -3,6 +3,7 @@ with the real handlers over the fake tools (the accept dialog, plan binding, hum
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -11,13 +12,31 @@ import pytest
 from textual.pilot import Pilot
 from textual.widgets import OptionList
 
+from review_watch import tuiapp
 from review_watch.config import load_config
+from review_watch.errors import CliError
 from review_watch.tui import BrowseResult, CliBackend, DoneAction, Outcome
 from review_watch.tuiapp import BrowseApp
 from tests.faketools import Toolbox
 from tests.post_harness import H2, HUMAN, PEnv
-from tests.test_human_actions import make_henv, shell_for_hooks  # noqa: F401
-from tests.tui_harness import ITEM, ROUND, SHA, FakeBackend, Suspender, drive, item_doc, screen_text
+from tests.test_human_actions import (  # noqa: F401
+    ctl_calls,
+    escalate,
+    make_henv,
+    shell_for_hooks,
+)
+from tests.tui_harness import (
+    ITEM,
+    ROUND,
+    SHA,
+    FakeBackend,
+    Suspender,
+    drive,
+    item_doc,
+    press,
+    screen_text,
+    settle,
+)
 
 Scene = Pilot[BrowseResult]
 
@@ -31,6 +50,12 @@ def draft(findings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
             {"id": "f1", "path": "a/b.py", "line": 3, "title": HOSTILE_TITLE, "body": HOSTILE_BODY}
         ]
     return {"draft_id": "x", "event": "comment", "body": HOSTILE_TITLE, "findings": findings}
+
+
+SESSION_ITEM = item_doc(
+    round_state="escalated", round_kw={"escalation_kind": "session", "queue_reason": None}
+)
+SESSION_ITEM_PRE_RUN = item_doc(round_state="escalated", round_kw={"escalation_kind": "pre_run"})
 
 
 def listing(*items: dict[str, Any]) -> dict[str, Any]:
@@ -61,8 +86,8 @@ def test_hostile_text_renders_as_plain_marked_text_and_a_click_does_not_run_mark
         seen["row"] = findings.get_option_at_index(0).prompt.plain  # type: ignore[union-attr]
         seen["detail"] = screen_text(app)
         await pilot.click("#findings")  # the row text holds a click action: it must stay text
-        await pilot.press("enter")
-        await pilot.pause()
+        await press(pilot, app, "enter")
+        await settle(pilot, app)
         seen["dialog"] = screen_text(app)
         assert app.is_running
 
@@ -93,8 +118,8 @@ def test_item_fields_from_the_store_are_sanitized_too() -> None:
 
 def run_keys(backend: FakeBackend, *keys: str, suspender: Suspender | None = None) -> BrowseApp:
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press(*keys)
-        await pilot.pause()
+        await press(pilot, app, *keys)
+        await settle(pilot, app)
 
     return drive(backend, scenario, suspender=suspender)
 
@@ -118,11 +143,11 @@ def test_question_mark_shows_the_keys() -> None:
     seen: list[str] = []
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("question_mark")
-        await pilot.pause()
+        await press(pilot, app, "question_mark")
+        await settle(pilot, app)
         seen.append(screen_text(app))
-        await pilot.press("escape")
-        await pilot.pause()
+        await press(pilot, app, "escape")
+        await settle(pilot, app)
         assert len(app.screen_stack) == 1
 
     drive(FakeBackend(scripts()), scenario)
@@ -138,11 +163,11 @@ def test_slash_filters_the_list_and_empty_clears_it() -> None:
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
         items = app.query_one("#items", OptionList)
         counts.append(items.option_count)
-        await pilot.press("slash", *"aaaaaaac", "enter")
-        await pilot.pause()
+        await press(pilot, app, "slash", *"aaaaaaac", "enter")
+        await settle(pilot, app)
         counts.append(items.option_count)
-        await pilot.press("slash", "enter")
-        await pilot.pause()
+        await press(pilot, app, "slash", "enter")
+        await settle(pilot, app)
         counts.append(items.option_count)
 
     drive(backend, scenario)
@@ -171,8 +196,8 @@ def test_enter_opens_the_finding_in_full() -> None:
     seen: list[str] = []
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("tab", "enter")
-        await pilot.pause()
+        await press(pilot, app, "tab", "enter")
+        await settle(pilot, app)
         seen.append(screen_text(app))
 
     drive(backend, scenario)
@@ -186,16 +211,16 @@ def test_a_shows_the_plan_in_full_and_a_scroll_and_runs_accept_yes_with_the_plan
     seen: dict[str, Any] = {}
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("a")
-        await pilot.pause()
+        await press(pilot, app, "a")
+        await settle(pilot, app)
         seen["text"] = screen_text(app)
         scroll = app.screen.query_one("#dialog-scroll")
         seen["max"] = scroll.max_scroll_y
-        await pilot.press("pagedown")
-        await pilot.pause()
+        await press(pilot, app, "pagedown")
+        await settle(pilot, app)
         seen["moved"] = scroll.scroll_y
-        await pilot.press("y")
-        await pilot.pause()
+        await press(pilot, app, "y")
+        await settle(pilot, app)
 
     app = drive(backend, scenario, size=(100, 20))
     assert "LAST-LINE" in seen["text"] and SHA in seen["text"]
@@ -226,8 +251,8 @@ def test_a_refused_dry_run_opens_no_dialog_and_posts_nothing() -> None:
     depth: list[int] = []
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("a", "y")
-        await pilot.pause()
+        await press(pilot, app, "a", "y")
+        await settle(pilot, app)
         depth.append(len(app.screen_stack))
 
     drive(backend, scenario)
@@ -252,8 +277,8 @@ def test_an_automatic_approve_intent_is_completed_on_the_terminal_not_in_the_dia
     depth: list[int] = []
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("a")
-        await pilot.pause()
+        await press(pilot, app, "a")
+        await settle(pilot, app)
         depth.append(len(app.screen_stack))
 
     app = drive(backend, scenario, suspender=suspender)
@@ -311,10 +336,24 @@ def test_capital_r_reruns_the_item() -> None:
 
 
 def test_u_resumes_a_held_round_after_confirmation() -> None:
-    backend = FakeBackend(scripts(resume={"kind": "pre_run", "dry_run": True}))
+    held = item_doc(round_state="queued", round_kw={"queue_reason": "held"})
+    backend = FakeBackend(scripts(list=listing(held), resume={"kind": "pre_round"}))
     app = run_keys(backend, "u", "y")
-    assert ("resume", (ROUND, "--yes")) in backend.calls
+    assert [argv for c, argv in backend.calls if c == "resume"] == [(ROUND, "--yes")]
     assert app.done == [DoneAction("resume", ROUND, 0)]
+
+
+def test_u_on_a_pre_run_escalation_confirms_then_resumes() -> None:
+    backend = FakeBackend(scripts(list=listing(SESSION_ITEM_PRE_RUN)))
+    app = run_keys(backend, "u", "y")
+    assert [argv for c, argv in backend.calls if c == "resume"] == [(ROUND, "--yes")]
+    assert app.done == [DoneAction("resume", ROUND, 0)]
+
+
+def test_u_on_a_round_that_is_not_held_says_so_and_runs_nothing() -> None:
+    backend = FakeBackend(scripts())
+    app = run_keys(backend, "u", "y")
+    assert "resume" not in backend.commands() and app.done == []
 
 
 def test_u_on_a_session_escalation_sends_the_answer_in_a_private_file_not_argv(
@@ -331,22 +370,24 @@ def test_u_on_a_session_escalation_sends_the_answer_in_a_private_file_not_argv(
             seen["mode"] = path.stat().st_mode & 0o777
             seen["path"] = path
             seen["argv"] = argv
-        return Outcome(0, {"kind": "session", "dry_run": "--dry-run" in argv}, [])
+        return Outcome(0, {"kind": "session", "dry_run": False}, [])
 
-    backend = FakeBackend(scripts(resume=resume))
+    backend = FakeBackend(scripts(list=listing(SESSION_ITEM), resume=resume))
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("u")
-        await pilot.pause()
-        await pilot.press(
+        await press(pilot, app, "u")
+        await settle(pilot, app)
+        await press(
+            pilot,
+            app,
             *secret.replace("-", "minus")
             .replace("0", "zero")
             .replace("4", "four")
             .replace("5", "five")
-            .replace("1", "one")
+            .replace("1", "one"),
         )
-        await pilot.press("ctrl+s")
-        await pilot.pause()
+        await press(pilot, app, "ctrl+s")
+        await settle(pilot, app)
 
     drive(backend, scenario)
     assert seen["body"].startswith("the") and seen["mode"] == 0o600
@@ -354,19 +395,19 @@ def test_u_on_a_session_escalation_sends_the_answer_in_a_private_file_not_argv(
 
 
 def test_u_with_an_empty_answer_resumes_nothing() -> None:
-    backend = FakeBackend(scripts(resume={"kind": "session", "dry_run": True}))
+    backend = FakeBackend(scripts(list=listing(SESSION_ITEM)))
     depth: list[int] = []
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("u")
-        await pilot.pause()
+        await press(pilot, app, "u")
+        await settle(pilot, app)
         depth.append(len(app.screen_stack))  # the prompt is open
-        await pilot.press("ctrl+s")
-        await pilot.pause()
+        await press(pilot, app, "ctrl+s")
+        await settle(pilot, app)
 
     app = drive(backend, scenario)
     assert depth == [2] and app.done == []
-    assert [argv for c, argv in backend.calls if c == "resume"] == [(ROUND, "--dry-run", "--yes")]
+    assert "resume" not in backend.commands()
 
 
 def test_l_shows_the_logs_of_the_item_sanitized() -> None:
@@ -375,8 +416,8 @@ def test_l_shows_the_logs_of_the_item_sanitized() -> None:
     seen: list[str] = []
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("l")
-        await pilot.pause()
+        await press(pilot, app, "l")
+        await settle(pilot, app)
         seen.append(screen_text(app))
 
     drive(backend, scenario)
@@ -438,15 +479,15 @@ def test_the_accept_dialog_posts_through_accept_yes_expect_plan(w: PEnv) -> None
     shown: list[str] = []
 
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press("a")
-        await pilot.pause()
+        await press(pilot, app, "a")
+        await settle(pilot, app)
         shown.append(screen_text(app))
         code, cli_out, _ = w.cli("accept", w.rid, "--dry-run", "--actor", HUMAN)
         assert code == 0
         for line in cli_out.splitlines():  # the dialog shows what the command line prints
             assert line in shown[0], line
-        await pilot.press("y")
-        await pilot.pause()
+        await press(pilot, app, "y")
+        await settle(pilot, app)
 
     app = drive(real(w), scenario)
     assert "plan_sha256" in shown[0]
@@ -493,7 +534,142 @@ def test_edit_without_a_terminal_is_exit_2_and_the_browser_survives(w: PEnv) -> 
 
 def _press(*keys: str) -> Any:
     async def scenario(pilot: Scene, app: BrowseApp) -> None:
-        await pilot.press(*keys)
-        await pilot.pause()
+        await press(pilot, app, *keys)
+        await settle(pilot, app)
 
     return scenario
+
+
+def test_u_on_a_session_escalation_reaches_the_prompt_and_resumes_with_a_private_file(
+    w: PEnv,
+) -> None:
+    escalate(w)
+
+    async def scenario(pilot: Scene, app: BrowseApp) -> None:
+        await press(pilot, app, "r", "u")
+        assert type(app.screen).__name__ == "PromptDialog"  # no probe refused it
+        await press(pilot, app, "g", "o", "ctrl+s")
+
+    app = drive(real(w), scenario)
+    [call] = ctl_calls(w.f.rr, "resume")
+    assert call.extra.get("prompt") == "go"
+    assert app.done == [DoneAction("resume", w.rid, 0)]
+
+
+# --- one action at a time, behind the working screen ------------------------------------------
+
+
+def test_keys_typed_while_an_action_runs_are_swallowed_and_start_nothing() -> None:
+    gate = threading.Event()
+    started = threading.Event()
+
+    def accept(argv: tuple[str, ...]) -> Outcome:
+        if "--yes" in argv:
+            started.set()
+            assert gate.wait(30)
+            return Outcome(0, {}, [])
+        return plan_outcome("plan")
+
+    backend = FakeBackend(scripts(accept=accept))
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Scene, app: BrowseApp) -> None:
+        await press(pilot, app, "a")  # the plan dialog
+        await pilot.press("y")
+        while not started.is_set():
+            await pilot.pause()
+        for key in ("a", "y", "A", "n", "x", "R", "u", "e", "o", "q", "ctrl+q", "escape"):
+            await pilot.press(key)
+        await pilot.pause()
+        seen["working"] = type(app.screen).__name__
+        seen["running"] = app.is_running
+        gate.set()
+        await settle(pilot, app)
+        seen["after"] = (len(app.screen_stack), type(app.screen).__name__)
+
+    app = drive(backend, scenario)
+    assert seen["working"] == "WorkingScreen" and seen["running"]
+    assert seen["after"] == (1, "Screen")
+    accepts = [argv for c, argv in backend.calls if c == "accept"]
+    assert accepts == [(ROUND, "--dry-run"), (ROUND, "--yes", "--expect-plan", SHA)]
+    assert backend.commands().count("reject") == 0 and backend.terminal_calls == []
+    assert app.done == [DoneAction("accept", ROUND, 0)]
+    assert app.return_value is None  # q and ctrl+q did nothing while it ran
+
+
+def test_a_real_action_runs_wholly_in_one_worker_thread(w: PEnv) -> None:
+    seen: set[int] = set()
+    backend = real(w)
+    original = backend.run
+
+    def spy(command: str, *argv: str) -> Outcome:
+        if command == "reject":
+            seen.add(threading.get_ident())
+        return original(command, *argv)
+
+    backend.run = spy  # type: ignore[method-assign]
+    drive(backend, _press("x", "y"))
+    assert w.row()["state"] == "rejected" and len(seen) == 1
+    assert seen != {threading.main_thread().ident}
+
+
+# --- ending ---------------------------------------------------------------------------------
+
+
+def test_ctrl_q_is_q_and_keeps_what_was_done() -> None:
+    app = run_keys(FakeBackend(scripts()), "R", "y", "ctrl+q")
+    assert app.return_value == BrowseResult("done", (), (DoneAction("rerun", ITEM, 0),))
+    assert run_keys(FakeBackend(scripts()), "ctrl+q").return_value == BrowseResult("back")
+
+
+def test_a_crash_in_a_handler_is_a_failed_error_and_not_a_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_run = BrowseApp.run
+    real_mount = BrowseApp.on_mount
+
+    def crash() -> None:
+        raise RuntimeError("scripted crash")
+
+    def on_mount(self: BrowseApp) -> None:
+        real_mount(self)
+        self.set_timer(0.2, crash)  # an unhandled exception in a callback
+
+    monkeypatch.setattr(BrowseApp, "run", lambda self: real_run(self, headless=True))
+    monkeypatch.setattr(BrowseApp, "on_mount", on_mount)
+    with pytest.raises(CliError) as caught:
+        tuiapp.run(FakeBackend(scripts()), focus=None, show_all=False)
+    assert caught.value.code == "failed" and caught.value.exit_code == 12
+
+
+def test_a_signal_ended_app_is_an_interrupt_with_no_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(BrowseApp, "run", lambda self: None)  # no result, no failure
+    with pytest.raises(KeyboardInterrupt):
+        tuiapp.run(FakeBackend(scripts()), focus=None, show_all=False)
+
+
+def test_an_unwritable_prompt_is_reported_in_the_status_line_not_a_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(*_a: Any, **_k: Any) -> Any:
+        raise CliError("failed", "no private state directory")
+
+    monkeypatch.setattr(tuiapp, "create_private_file", refuse)
+    backend = FakeBackend(scripts(list=listing(SESSION_ITEM)))
+
+    async def scenario(pilot: Scene, app: BrowseApp) -> None:
+        await press(pilot, app, "u", "g", "ctrl+s")
+
+    app = drive(backend, scenario)
+    assert "resume" not in backend.commands() and app.done == []
+
+
+def test_capital_a_keeps_reanchor_when_an_automatic_approve_intent_goes_to_the_terminal() -> None:
+    backend = FakeBackend(
+        scripts(accept=plan_outcome("plan", origin="automatic_intent", approve=True))
+    )
+    app = run_keys(backend, "A", suspender=Suspender())
+    assert backend.terminal_calls == [("accept", (ROUND, "--reanchor"))]
+    assert app.done == [DoneAction("accept", ROUND, 0)]

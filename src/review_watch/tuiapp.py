@@ -11,20 +11,23 @@ command line; this module decides nothing about what may happen.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
 from collections.abc import Callable, Iterator, Sequence
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar, Final, TypeVar
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
+from textual.events import Key
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from .errors import CliError, to_cli_error
 from .sanitize import is_valid_id, sanitize_text
 from .store import create_private_file, state_dir
 from .tui import BrowseResult, CliBackend, DoneAction, Outcome
@@ -33,6 +36,7 @@ LINE_LIMIT: Final = 200
 BODY_LIMIT: Final = 1 << 20
 MAX_FINDINGS: Final = 500
 PROMPT_LIMIT: Final = 64 * 1024
+T = TypeVar("T")
 TERMINAL_STATES: Final = frozenset({"posted", "rejected", "closed", "failed"})
 HELP: Final = """\
 q       quit (back, or done when you acted)
@@ -156,6 +160,24 @@ class PromptDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class WorkingScreen(ModalScreen[None]):
+    """Shown while a backend action runs in its worker thread. It takes every key and does
+    nothing with it, so keys typed meanwhile can never reach the list or a later dialog."""
+
+    def __init__(self, label: str) -> None:
+        super().__init__()
+        self.label = label  # fixed words and ids only
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Static(Content(f"Working: {self.label}"), id="dialog-title")
+            yield Static(Content("Keys are ignored until it finishes."), id="dialog-hint")
+
+    def on_key(self, event: Key) -> None:
+        event.stop()
+        event.prevent_default()
+
+
 class FilterDialog(ModalScreen[str | None]):
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("escape", "cancel", "cancel"),
@@ -245,6 +267,7 @@ class BrowseApp(App[BrowseResult]):
         self.opened: tuple[str, ...] = ()
         self._suspender = suspender
         self._pause = pause
+        self._busy = False
 
     # -- layout ------------------------------------------------------------------------------
 
@@ -432,9 +455,43 @@ class BrowseApp(App[BrowseResult]):
         )
         self.load_items()
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """While an action runs nothing else may start; quit is refused with a notice."""
+        if self._busy and action != "quit":
+            return False
+        return True
+
+    def background(self, label: str, work: Callable[[], T], then: Callable[[T], None]) -> bool:
+        """Run ``work`` (one backend action, wholly) in a worker thread behind the working screen,
+        then ``then(result)`` on the UI thread. The thread opens its own store connection and
+        sets and reads ``capture_outbox`` itself; nothing is shared with this thread. A second
+        action while one runs is refused."""
+        if self._busy:
+            return False
+        self._busy = True
+        self.push_screen(WorkingScreen(label))
+        self.run_worker(self._job(work, then), name="action")
+        return True
+
+    async def _job(self, work: Callable[[], T], then: Callable[[T], None]) -> None:
+        try:
+            result = await asyncio.to_thread(work)
+        finally:
+            self._busy = False
+            if isinstance(self.screen, WorkingScreen):
+                self.pop_screen()
+        then(result)
+
     # -- actions -----------------------------------------------------------------------------
 
+    async def action_quit(self) -> None:
+        """ctrl+q and the palette's Quit are ``q``: the intent follows what was done."""
+        self.action_quit_browser()
+
     def action_quit_browser(self) -> None:
+        if self._busy:
+            self.notify("an action is running: wait for it", severity="error", markup=False)
+            return
         self.exit(BrowseResult("done" if self.done else "back", (), tuple(self.done)))
 
     def action_open_selected(self) -> None:
@@ -474,39 +531,51 @@ class BrowseApp(App[BrowseResult]):
         if target is None:
             return
         flag = ["--reanchor"] if reanchor else []
-        plan = self.backend.run("accept", target, "--dry-run", *flag)
-        if not plan.ok:
-            self.say(plan.message, error=True)
-            return
-        data = plan.data if isinstance(plan.data, dict) else {}
-        if data.get("origin") == "automatic_intent" and data.get("approve"):
-            # an automatic approve intent asks on the terminal itself, never through this dialog
-            self.terminal("accept", target)
-            return
-        sha = data.get("plan_sha256")
-        if not isinstance(sha, str) or len(sha) != 64:
-            self.say("the plan has no checksum: not posting", error=True)
-            return
-        body = plain("\n".join(plan.lines), None, multiline=True)
-        command = "review-watch accept " + target + (" --reanchor" if reanchor else "")
 
-        def confirmed(yes: bool | None) -> None:
-            if not yes:
-                self.say("not posted")
+        def planned(plan: Outcome) -> None:
+            if not plan.ok:
+                self.say(plan.message, error=True)
                 return
-            out = self.backend.run("accept", target, "--yes", "--expect-plan", sha, *flag)
-            self.record("accept", target, out)
+            data = plan.data if isinstance(plan.data, dict) else {}
+            if data.get("origin") == "automatic_intent" and data.get("approve"):
+                # an automatic approve intent asks on the terminal itself, never through the dialog
+                self.terminal("accept", target, *flag)
+                return
+            sha = data.get("plan_sha256")
+            if not isinstance(sha, str) or len(sha) != 64:
+                self.say("the plan has no checksum: not posting", error=True)
+                return
+            body = plain("\n".join(plan.lines), None, multiline=True)
+            command = "review-watch accept " + target + (" --reanchor" if reanchor else "")
 
-        self.push_screen(ConfirmDialog(command, body, "Post?"), confirmed)
+            def confirmed(yes: bool | None) -> None:
+                if not yes:
+                    self.say("not posted")
+                    return
+                self.background(
+                    f"accept {target}",
+                    lambda: self.backend.run(
+                        "accept", target, "--yes", "--expect-plan", sha, *flag
+                    ),
+                    lambda out: self.record("accept", target, out),
+                )
+
+            self.push_screen(ConfirmDialog(command, body, "Post?"), confirmed)
+
+        self.background(
+            f"accept {target} (plan)",
+            lambda: self.backend.run("accept", target, "--dry-run", *flag),
+            planned,
+        )
 
     def action_edit(self) -> None:
         target = self._need(self._round_id(), "edit (the item has no round)")
-        if target is not None:
+        if target is not None and not self._busy:
             self.terminal("edit", target)
 
     def action_reject(self) -> None:
         item = self.current
-        if item is None:
+        if item is None or self._busy:
             return
         latest = _round_of(item)
         live = latest is not None and latest.get("state") not in TERMINAL_STATES
@@ -519,38 +588,63 @@ class BrowseApp(App[BrowseResult]):
 
         def confirmed(yes: bool | None) -> None:
             if yes:
-                self.record("reject", target, self.backend.run("reject", target, "--yes"))
+                self.background(
+                    f"reject {target}",
+                    lambda: self.backend.run("reject", target, "--yes"),
+                    lambda out: self.record("reject", target, out),
+                )
 
         self.push_screen(ConfirmDialog(f"review-watch reject {target}", body, "Reject?"), confirmed)
 
     def action_rerun(self) -> None:
         target = self._need(self._item_id(), "rerun")
-        if target is None:
+        if target is None or self._busy:
             return
 
         def confirmed(yes: bool | None) -> None:
             if yes:
-                self.record("rerun", target, self.backend.run("rerun", target, "--yes"))
+                self.background(
+                    f"rerun {target}",
+                    lambda: self.backend.run("rerun", target, "--yes"),
+                    lambda out: self.record("rerun", target, out),
+                )
 
         body = "This starts another round for the item."
         self.push_screen(ConfirmDialog(f"review-watch rerun {target}", body, "Rerun?"), confirmed)
 
+    def _resume_kind(self) -> str | None:
+        """What a resume would do, from the round the list shows (the command re-checks it under
+        its lease): ``session``, ``pre_run`` or ``pre_round``; None when nothing is held."""
+        latest = _round_of(self.current) if self.current else None
+        if latest is None:
+            return None
+        state, kind = latest.get("state"), latest.get("escalation_kind")
+        if state == "escalated" and kind in ("session", "pre_run"):
+            return str(kind)
+        if state == "queued" and latest.get("queue_reason") == "held":
+            return "pre_round"
+        return None
+
     def action_resume(self) -> None:
         target = self._need(self._round_id(), "resume (the item has no round)")
-        if target is None:
+        if target is None or self._busy:
             return
-        probe = self.backend.run("resume", target, "--dry-run", "--yes")
-        if not probe.ok:
-            self.say(probe.message, error=True)
+        kind = self._resume_kind()
+        if kind is None:
+            self.say("nothing to resume: the round is neither held nor escalated (r refreshes)",
+                     error=True)  # fmt: skip
             return
-        kind = probe.data.get("kind") if isinstance(probe.data, dict) else None
         if kind == "session":
             self.push_screen(PromptDialog(), lambda answer: self._resume_session(target, answer))
             return
 
         def confirmed(yes: bool | None) -> None:
             if yes:
-                self.record("resume", target, self.backend.run("resume", target, "--yes"))
+                self.background(
+                    f"resume {target}",
+                    lambda: self.backend.run("resume", target, "--yes"),
+                    lambda out: self.record("resume", target, out),
+                )
 
         body = plain(f"resume of a {kind} hold", 100)
         self.push_screen(ConfirmDialog(f"review-watch resume {target}", body, "Resume?"), confirmed)
@@ -560,15 +654,31 @@ class BrowseApp(App[BrowseResult]):
             self.say("no answer: nothing resumed")
             return
         data = answer.encode("utf-8", "replace")[:PROMPT_LIMIT].decode("utf-8", "ignore").encode()
-        fd, path = create_private_file(state_dir(), prefix="tui-prompt-", suffix=".txt")
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-            out = self.backend.run("resume", target, "--prompt-file", str(path), "--yes")
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(path)
-        self.record("resume", target, out)
+
+        def work() -> Outcome | str:
+            try:
+                fd, path = create_private_file(state_dir(), prefix="tui-prompt-", suffix=".txt")
+            except (OSError, CliError) as exc:
+                return (
+                    f"the answer could not be kept in a private file: {to_cli_error(exc).message}"
+                )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                return self.backend.run("resume", target, "--prompt-file", str(path), "--yes")
+            except OSError as exc:
+                return f"the answer could not be written: {exc.strerror or type(exc).__name__}"
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+
+        def finished(out: Outcome | str) -> None:
+            if isinstance(out, str):
+                self.say(out, error=True)
+            else:
+                self.record("resume", target, out)
+
+        self.background(f"resume {target}", work, finished)
 
     def action_logs(self) -> None:
         target = self._need(self._item_id(), "show logs for")
@@ -584,11 +694,11 @@ class BrowseApp(App[BrowseResult]):
 
     # -- the terminal handoff ----------------------------------------------------------------
 
-    def terminal(self, command: str, target: str) -> None:
+    def terminal(self, command: str, target: str, *flags: str) -> None:
         """Hand the terminal over, run one command on it as on the command line, take it back.
         Only ``edit`` and a completing automatic ``approve`` intent come here."""
         with self._suspend():
-            outcome = self.backend.run_terminal(command, target)
+            outcome = self.backend.run_terminal(command, target, *flags)
             self._pause()
         self.record(command, target, outcome)
 
@@ -600,7 +710,14 @@ class BrowseApp(App[BrowseResult]):
 
 
 def run(backend: CliBackend, *, focus: str | None, show_all: bool) -> BrowseResult:
-    """Run the browser on the real terminal; a normal end returns its result."""
+    """Run the browser on the real terminal. A normal end (``q``, ``o``, ctrl+q) returns its
+    result. A crash (an unhandled exception in a callback) is a ``failed`` error, and an end with
+    no result and no failure (a signal) is an interrupt: neither writes a result file."""
     app = BrowseApp(backend, focus=focus, show_all=show_all)
     result = app.run()
-    return result if isinstance(result, BrowseResult) else BrowseResult("back")
+    if isinstance(result, BrowseResult):
+        return result
+    if app.return_code or getattr(app, "_exception", None) is not None:
+        raise CliError("failed", "the terminal browser stopped on an internal error",
+                       reason=None)  # fmt: skip
+    raise KeyboardInterrupt
