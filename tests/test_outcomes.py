@@ -305,6 +305,116 @@ def test_a_reject_of_an_edited_round_files_the_post_gate_only(make: Callable[...
     assert len(w.outcome_calls()) == 1
 
 
+# --- the table through the reject command -------------------------------------------------------
+
+
+def reject(w: AEnv, *argv: str) -> tuple[int, Any]:
+    code, out, _err = w.p.cli("reject", w.p.rid, "--yes", "--actor", "human:me", "--json", *argv)
+    return code, json.loads(out)
+
+
+@pytest.mark.parametrize(
+    ("post", "approve", "expected"),
+    [
+        ("allow", None, ["disagree"]),
+        ("escalate", None, ["agree"]),
+        ("deny", None, ["agree"]),
+        ("allow", "allow", ["disagree", "disagree"]),
+        ("allow", "deny", ["disagree", "agree"]),
+        ("allow", "escalate", ["disagree", "agree"]),
+    ],
+)
+def test_the_reject_command_files_the_reject_rows(
+    make: Callable[..., AEnv], post: str, approve: str | None, expected: list[str]
+) -> None:
+    w = gated(make, post=post, approve=approve)
+    code, out = reject(w)
+    assert code == 0, out
+    assert [o for _, o in filed(w)] == expected
+    assert [o["outcome"] for o in out["outcomes"]] == expected
+    assert w.state() == "rejected"
+    assert_valid(out, "cli/reject")
+
+
+def test_the_reject_command_of_an_edited_round_files_the_post_gate_only(
+    make: Callable[..., AEnv],
+) -> None:
+    w = gated(make, approve="allow")
+    w.sql("UPDATE rounds SET edited = 1 WHERE id = ?", w.p.rid)
+    code, out = reject(w)
+    assert code == 0, out
+    assert [o for _, o in filed(w)] == ["disagree"]
+    assert w.records()["approve_gate"]["outcome"] is None
+
+
+def test_the_reject_command_files_a_shadow_decision(make: Callable[..., AEnv]) -> None:
+    w = gated(make, state="shadow")
+    code, out = reject(w)
+    assert code == 0, out
+    assert filed(w) == [(w.records()["post_gate"]["decision_id"], "disagree")]
+    assert w.records()["post_gate"]["outcome"] == "disagree"
+
+
+def test_a_repeated_reject_files_nothing_more(make: Callable[..., AEnv]) -> None:
+    w = gated(make)
+    assert reject(w)[0] == 0
+    code, _out = reject(w)  # a terminal round is refused (20): nothing is filed again
+    assert code == 20
+    code, out, _ = w.p.cli("reject", w.p.item, "--yes", "--actor", "human:me", "--json")
+    assert code == 0, out
+    assert len(w.outcome_calls()) == 1
+
+
+def test_a_reject_dry_run_files_nothing(make: Callable[..., AEnv]) -> None:
+    w = gated(make)
+    code, out = reject(w, "--dry-run")
+    assert code == 0 and out["outcomes"] == [] and w.outcome_calls() == []
+
+
+def test_a_missing_gatectl_does_not_stop_the_reject(
+    make: Callable[..., AEnv], fake_tools: Toolbox
+) -> None:
+    w = gated(make)
+    fake_tools.remove("gatectl")
+    code, out = reject(w)
+    assert code == 0 and w.state() == "rejected" and out["outcomes"] == []
+    assert w.records()["post_gate"]["outcome"] is None
+    (event,) = gate_events(w)
+    assert event["error"] == "tool_missing"
+
+
+def test_a_failing_gatectl_does_not_stop_the_reject(make: Callable[..., AEnv]) -> None:
+    w = gated(make)
+    w.gatectl.set_scenario(
+        fg.world(
+            {POST: fg.policy("enforced", "allow")},
+            faults=[fg.fault(command="outcome", exit=1)],
+        )
+    )
+    code, out = reject(w)
+    assert code == 0 and w.state() == "rejected" and out["outcomes"] == []
+    assert w.records()["post_gate"]["outcome"] is None
+
+
+def test_the_reject_outcome_audit_pair_carries_the_actor_source(make: Callable[..., AEnv]) -> None:
+    w = gated(make)
+    reject(w)
+    records = w.p.audit()
+    rej = next(r for r in records if r["action"] == "reject" and r["phase"] == "attempted")
+    out = next(r for r in records if r["action"] == "gate_outcome" and r["phase"] == "attempted")
+    assert out["actor"] == "human:me"
+    assert out["inputs"]["actor_source"] == rej["inputs"]["actor_source"] == "flag"
+    assert out["inputs"]["stdin_tty"] is rej["inputs"]["stdin_tty"]
+    assert_valid(out, "audit")
+
+
+def test_rejecting_an_item_files_the_outcomes_of_its_round(make: Callable[..., AEnv]) -> None:
+    w = gated(make)
+    code, out, _ = w.p.cli("reject", w.p.item, "--yes", "--actor", "human:me", "--json")
+    assert code == 0, out
+    assert [o for _, o in filed(w)] == ["disagree"]
+
+
 # --- once per decision id, and nothing filed on a doubt -----------------------------------------
 
 
