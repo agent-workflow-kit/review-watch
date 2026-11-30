@@ -43,7 +43,7 @@ COMMANDS = [
 STUBBED = [
     name
     for name in COMMANDS
-    if name not in ("cron", "poll", "list", "show", "status", "logs", "export", "prune")
+    if name not in ("cron", "poll", "list", "show", "status", "logs", "export", "prune", "edit")
 ]
 
 # One valid invocation per command (a flag from every row of the interface table).

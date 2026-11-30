@@ -725,7 +725,14 @@ def _execute_interactive(call: Call) -> Result:
         previous = None
     try:
         try:
-            proc = _popen(list(call.argv), env=dict(call.env), cwd=call.cwd, shell=False)
+            # With a piped stdout (a --json envelope) the editor's output goes to stderr instead.
+            proc = _popen(
+                list(call.argv),
+                env=dict(call.env),
+                cwd=call.cwd,
+                shell=False,
+                stdout=None if os.isatty(1) else 2,
+            )
         except OSError as exc:
             return _spawn_failure(call, exc)
         proc.wait()

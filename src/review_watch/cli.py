@@ -38,6 +38,7 @@ from . import __version__
 from .command import CommandResult, Context, Handler
 from .config import load_config
 from .cron import cron_command
+from .edit import edit_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .export import export_command
 from .poll import poll_command
@@ -437,8 +438,8 @@ HANDLERS["list"] = list_command
 HANDLERS["show"] = show_command
 HANDLERS["status"] = status_command
 HANDLERS["logs"] = logs_command
+HANDLERS["edit"] = edit_command
 # Registration: one line per command, added by the issue that owns it (import above, line here).
-#   HANDLERS["edit"] = edit_command        # TODO(#30)
 #   HANDLERS["accept"] = accept_command    # TODO(#31)
 #   HANDLERS["reject"] = reject_command    # TODO(#32)
 #   HANDLERS["rerun"] = rerun_command      # TODO(#32)
