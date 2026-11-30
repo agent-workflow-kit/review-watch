@@ -5,7 +5,7 @@ that triggered. The tier is the maximum over independent rules. Every ambiguity 
 higher tier: an unknown, malformed or contradictory fact is tier 3 (``input_missing``), never a
 quiet default. Model output (``model_risk``) can only raise the tier.
 
-The hard rules (``hardrules``, #19) import this module; fact binding (``TODO(#33)``) builds the
+The hard rules (``hardrules``, #19) import this module; fact binding (``bind``) builds the
 facts from forgectl's answers. Nothing here reads a host, a file or the clock.
 """
 
