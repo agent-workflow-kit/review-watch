@@ -16,7 +16,7 @@ Layer 3 (workflow). Finds the PRs that ask you to review them by name, runs a re
 | gatectl | A (optional) | `check` (`--actor`, `--timeout` in seconds), `outcome`, `stats`; without it nothing is ever automatic |
 | jobsctl | A (optional) | `add` (`--unique-key review:<round id>:<attempt>`, `--max-retries 0`, `--kill-grace`, `--cwd`), `capacity`, `show <job id>` (`show --unique-key` only to recover a job whose id was not stored), `resolve`, `cancel`; without it, `poll` runs `review-run run --no-wait --json` itself under an internal cap (no review process is detached) |
 
-pr-watch is not a dependency (D-9). Third parties: none directly; `$VISUAL` or `$EDITOR` for `edit`. The package's own dependencies are `pyyaml` (the stdlib cannot read YAML) and `pydantic` (config validation), as the design guide prescribes, plus `textual` as an optional extra (`review-watch[tui]`, imported only by `browse`; without it `browse` exits 12 `tool_missing`); everything else is the standard library (`argparse`, `sqlite3`, `subprocess`, `json`, `os`, `shlex`). Path globs use a small segment matcher in `pathmatch`, not `fnmatch` ([Path matching](interface.md#path-matching)). The dev-only dependencies `jsonschema` (the draft 2020-12 reference implementation; tests validate every `--json` output, hook payload and record against `schemas/`, and check the shipped schemas and `config.example.yaml` against the models) and `types-pyyaml` (pyright stubs) are never imported by the package.
+pr-watch is not a dependency (D-9). Third parties: none directly; `$VISUAL` or `$EDITOR` for `edit`. The package's own dependencies are `pyyaml` (the stdlib cannot read YAML) and `pydantic` (config validation), as the design guide prescribes, plus `textual` (at least 3.1, for `App.notify(markup=)`) as an optional extra (`review-watch[tui]`, imported only by `browse`; without it `browse` exits 12 `tool_missing`; it is also a dev dependency (at least 6, for the pilot tests); the stdlib `curses` was not chosen because the accept dialog must scroll, filter and suspend reliably and be testable with a headless pilot); everything else is the standard library (`argparse`, `sqlite3`, `subprocess`, `json`, `os`, `shlex`). Path globs use a small segment matcher in `pathmatch`, not `fnmatch` ([Path matching](interface.md#path-matching)). The dev-only dependencies `jsonschema` (the draft 2020-12 reference implementation; tests validate every `--json` output, hook payload and record against `schemas/`, and check the shipped schemas and `config.example.yaml` against the models) and `types-pyyaml` (pyright stubs) are never imported by the package.
 
 ## Decisions
 
@@ -208,7 +208,8 @@ No third-party behavior is wrapped directly: git-host behavior is forgectl's, an
 | `cron` | the cron block writer and parser |
 | `audit`, `log` | `audit.jsonl` and `log.jsonl` writers |
 | `sanitize` | the one output sanitizer |
-| `tui` | the optional Textual browser |
+| `tui` | `browse`: start checks, the backend (every action is one command through `cli.invoke`) and the result file; never imports `textual` |
+| `tuiapp` | the Textual application (imports `textual`; only `tui` imports it); untrusted text only as sanitized plain `Content` |
 | `gateway` | every subprocess call (forgectl, review-run, pr-comment, gatectl, jobsctl, the editor, crontab) with its fixed timeout, so tests can substitute fakes; it also owns the `jobs.pass_env` name rule (`pass_env_refusal`) that `config` imports |
 
 ## Data model

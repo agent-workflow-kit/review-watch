@@ -51,7 +51,8 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `gate` | 5 | gatectl calls, the declared input (`schemas/gate-input.json`), gate records, the poll cycle's gate step |
 | `autopost` | 5 | the automatic post and approve after a gate call (second binding, hard rules, dry run, `Poster`), and the recheck of poll's retry |
 | `outcomes` | 5 | `gatectl outcome` filed per gate record after a human action, once per decision id |
-| `tui` | 6 | the optional Textual browser |
+| `tui` | 6 | `browse`: the checks and exit codes before the browser, the backend (every action is one command through `cli.invoke`), the result file; never imports `textual` |
+| `tuiapp` | 6 | the Textual application: screens, dialogs and keys; untrusted text only as sanitized plain `Content` |
 | `cli` | 0 to 6 | subcommands, exit codes, `--json`, the error envelope |
 
 ## Stage 0: foundation

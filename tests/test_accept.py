@@ -1341,15 +1341,12 @@ def test_a_stale_round_re_entering_posting_clears_the_old_post_error(w: PEnv) ->
     assert w.row()["post_error"] is None
 
 
-# item 6: --hook on accept is refused until #36
+# item 6: --hook on accept (delivery is tested in test_flag_hooks.py)
 
 
-def test_a_hook_flag_on_accept_is_a_usage_error_and_nothing_is_posted(w: PEnv) -> None:
-    code, out, _ = w.cli("accept", w.rid, "--hook", "post-post=true", "--actor", HUMAN, "--json")
-    assert code == 2
-    body = json.loads(out)["error"]
-    assert body["code"] == "usage" and "#36" in body["message"]
-    assert not w.review_calls() and w.row()["state"] == "drafted"
+def test_a_hook_flag_on_accept_is_taken_and_the_post_happens(w: PEnv) -> None:
+    code, _ = w.accept("--yes", "--hook", "post-post=true")
+    assert code == 0 and w.row()["state"] == "posted"
 
 
 def test_a_configured_hook_still_reaches_the_outbox_on_accept(w: PEnv) -> None:

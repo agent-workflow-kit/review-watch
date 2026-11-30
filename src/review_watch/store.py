@@ -38,6 +38,7 @@ import struct
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -757,6 +758,22 @@ class OutboxEvent:
     seq: int = 0  # the table's row order; pass it as ``after`` to read the next page
 
 
+# Event ids queued by this context while a ``capture_outbox`` block is open (per-invocation
+# ``--hook`` delivery: only the rows a command queued itself may reach its flag hooks).
+_OUTBOX_SINK: ContextVar[list[str] | None] = ContextVar("rw_outbox_sink", default=None)
+
+
+@contextmanager
+def capture_outbox() -> Iterator[list[str]]:
+    """Collect the ``event_id`` of every outbox row this context queues inside the block."""
+    sink: list[str] = []
+    token = _OUTBOX_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _OUTBOX_SINK.reset(token)
+
+
 # --- the store ----------------------------------------------------------------------------
 
 
@@ -1383,6 +1400,9 @@ class Store:
                 _OUTBOX_INSERT,
                 (stamp, item_id, round_id, hook, encoded, hook, object_id, seq, event_id),
             )
+        sink = _OUTBOX_SINK.get()
+        if sink is not None:
+            sink.append(event_id)
         return event_id
 
     @staticmethod

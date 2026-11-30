@@ -98,10 +98,8 @@ _PR_NUMBER: Final = re.compile(r"[1-9][0-9]{0,17}")
 _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 # review-run's refusals of ``resume`` that pass through as exit 20 (anything else is a failure).
 _RESUME_REFUSALS: Final = frozenset({"live", "lower_refused", "not_escalated"})
-# Flags of ``--hook`` that these commands can honour: only ``pre-round`` entries run (``rerun`` and
-# a ``resume`` of a held round); a post hook reaches the outbox through the configuration.
-# TODO(#36): deliver per-invocation post hooks of these commands (the TUI and ``--hook`` are #36).
-_FLAG_HOOKS: Final = frozenset({"pre-round"})
+# ``--hook``: a ``pre-round`` entry runs here (``rerun`` and a ``resume`` of a held round); every
+# post hook entry is delivered after the command by ``hooks.with_flag_hooks`` (see cli.py).
 
 
 # --- shared helpers ---------------------------------------------------------------------------
@@ -114,16 +112,6 @@ def _require_human(ctx: Context) -> None:
             f"{ctx.command} is human-only: run it on a terminal or pass --actor human:<name>",
             reason="human_required",
         )
-
-
-def _check_hook_flags(ctx: Context, *, allowed: frozenset[str]) -> None:
-    for name, _cmd in ctx.hooks:
-        if name not in allowed:
-            raise usage_error(
-                f"--hook {safe_line(name, 32)} is not supported by {ctx.command} yet (todo(#36)): "
-                "hooks reach it through the outbox and the configuration",
-                reason="usage",
-            )
 
 
 def _hook_set(ctx: Context) -> hooks.HookSet:
@@ -380,7 +368,6 @@ def _read_reason(ctx: Context) -> str | None:
 
 def reject_command(ctx: Context) -> CommandResult:
     args = ctx.args
-    _check_hook_flags(ctx, allowed=frozenset())
     reason = _read_reason(ctx)  # usage (2) comes before the human-only check (13)
     with Store.open() as store:
         round_id, item_id = _target(store, args.id)
@@ -684,7 +671,6 @@ def _plan_rerun(ctx: Context, store: Store, item_id: str) -> _RerunPlan:
 
 def rerun_command(ctx: Context) -> CommandResult:
     args = ctx.args
-    _check_hook_flags(ctx, allowed=_FLAG_HOOKS)
     if "#" in args.id:
         raise usage_error("rerun takes an item id, not a round id", reason="usage")
     with Store.open() as store:
@@ -809,7 +795,6 @@ def _resume_target(store: Store, round_id: str | None, item_id: str) -> RoundRow
 
 def resume_command(ctx: Context) -> CommandResult:
     args = ctx.args
-    _check_hook_flags(ctx, allowed=_FLAG_HOOKS)
     with Store.open() as store:
         round_id, item_id = _target(store, args.id)
         _require_human(ctx)
@@ -818,7 +803,8 @@ def resume_command(ctx: Context) -> CommandResult:
             finalize_round(ctx, row.id)
             row = _resume_target(store, round_id, item_id)
         kind = _kind_of(row)
-        if ctx.hooks and kind != "pre_round":  # only a held round runs hooks; never silently drop
+        if kind != "pre_round" and any(name == "pre-round" for name, _ in ctx.hooks):
+            # only a held round runs pre-round hooks; never silently drop one
             raise usage_error(
                 "--hook applies to a held (pre-round) resume only", reason="usage", kind=kind
             )

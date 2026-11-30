@@ -1293,7 +1293,7 @@ class Poster:
         del change
         item = self.items.get(cur.item_id)
         rnd = self.rounds.get(cur.id)
-        # TODO(#36): add the invocation's ``--hook`` entries to this enqueue.
+        # The invocation's ``--hook`` entries reach this row through ``hooks.with_flag_hooks``.
         # The post landed: a hook that cannot be queued must never undo its bookkeeping.
         queued = self._best_effort(
             lambda: hooks.enqueue_post_post(
@@ -1582,15 +1582,6 @@ def _dry_doc(reply: Reply) -> Mapping[str, Any]:
 def accept_command(ctx: Context) -> CommandResult:
     args = ctx.args
     _check_override(ctx)
-    # TODO(#36): deliver per-invocation ``--hook`` entries of ``accept`` (the TUI and ``--hook``
-    # belong to #36). Until then they would be dropped silently, so they are refused; hooks from
-    # the configuration are delivered by the outbox.
-    if ctx.hooks:
-        raise usage_error(
-            "--hook is not supported by accept yet (todo(#36)): hooks reach accept through the "
-            "outbox and the configuration",
-            reason="usage",
-        )
     with Store.open() as store:
         round_id = _resolve(store, args.id)
         if not ctx.actor.startswith("human:"):
