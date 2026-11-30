@@ -1376,6 +1376,8 @@ def test_a_memory_for_another_head_is_not_honored(tmp_path: Path, fake_tools: To
         {"head_sha": SHA, "at": True, "mark": 1},
         {"head_sha": SHA, "at": float("nan"), "mark": 1},
         {"head_sha": SHA, "at": float("inf"), "mark": 1},
+        {"head_sha": SHA, "at": 10**400, "mark": 1},  # beyond float range
+        {"head_sha": SHA, "at": -(10**400), "mark": 1},
         {"head_sha": SHA, "at": 2_000_000.0, "mark": 1},  # the future: a clock that went back
         {"head_sha": SHA, "at": 1_000_000.0, "mark": "1"},
         {"head_sha": SHA, "at": 1_000_000.0, "mark": True},
@@ -1420,3 +1422,51 @@ def test_an_edited_or_reanchored_round_stores_no_memory(
     w = World(tmp_path, fake_tools, **{flag: 1})  # pyright: ignore[reportArgumentType]
     w.step(backoff=HOUR, epoch=Epoch())
     assert memory(w) is None and w.row()["records"]["auto_blocked_by"] == [flag]
+
+
+def test_a_transition_during_the_binding_voids_the_memory(
+    tmp_path: Path, fake_tools: Toolbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The mark is taken before the reads: an event written while binding is newer than it.
+    w = blocked_world(tmp_path, fake_tools)
+    real = gate.GateStep._hard
+
+    def hard(self: Any, *args: Any, **kw: Any) -> Any:
+        out = real(self, *args, **kw)
+        self.store.append_event(
+            w.item, "round_state",
+            {"round": w.round, "from": "drafted", "to": "drafted", "reason": "during"},
+            round_id=w.round,
+        )  # fmt: skip
+        return out
+
+    clock = Epoch()
+    with monkeypatch.context() as m:
+        m.setattr(gate.GateStep, "_hard", hard)
+        w.step(backoff=HOUR, epoch=clock)
+    before = len(w.forge_reads())
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > before
+
+
+def test_a_memory_written_while_waiting_for_the_lease_stops_the_reads(
+    tmp_path: Path, fake_tools: Toolbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    real = gate.GateStep._hold
+
+    def hold(self: Any, lease: Any) -> Any:
+        with Store.open() as store:  # another poller bound the round before we got the lease
+            mark = int(store.conn.execute(
+                "SELECT MAX(id) FROM events WHERE round_id = ? AND kind = 'round_state'",
+                (w.round,),
+            ).fetchone()[0])  # fmt: skip
+        records = {gate.BACKOFF_KEY: {"head_sha": SHA, "at": clock.now, "mark": mark}}
+        w.sql("UPDATE rounds SET gate_records = ? WHERE id = ?", json.dumps(records), w.round)
+        return real(self, lease)
+
+    with monkeypatch.context() as m:
+        m.setattr(gate.GateStep, "_hold", hold)
+        report = w.step(backoff=HOUR, epoch=clock)
+    assert w.forge_reads() == [] and report.deferred == {"bind_backoff": 1}

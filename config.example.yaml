@@ -135,7 +135,7 @@ limits:
 
 poll:
   max_snapshots: 30        # snapshots per host and cycle
-  recheck_interval: 1h     # how often unchanged items without a live round are re-read, and blocked drafts re-bound
+  recheck_interval: 1h     # how often unchanged items without a live round are re-read, and blocked drafts re-bound (0 disables)
   deadline: 20m            # whole-cycle deadline, 5m to 2h; the cycle starts nothing new after it
   failure_alert_after: 3   # consecutive failing cycles before post-attention fires for a host
 

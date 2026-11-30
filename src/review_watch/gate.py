@@ -549,6 +549,9 @@ class GateStep:
             row = self._load(round_id)
             if row is None:
                 return
+            if self._backed_off(row):  # another poller bound it while we waited for the lease
+                report.defer("bind_backoff")
+                return
             self._locked(held, row, repo, post_policy, approve_policy, report)
         finally:
             held.close()
@@ -575,7 +578,12 @@ class GateStep:
             or mark != self._mark(row.id)
         ):
             return False
-        age = self.epoch() - at
+        try:
+            age = self.epoch() - at
+        except OverflowError:  # an integer beyond float range: damaged, so due
+            return False
+        # TODO(#98): a listing ``updated_at`` bypass, interval growth and cheaper reads than the
+        # four-read binding are not implemented; deferred as non-blocking, owned by #98.
         return math.isfinite(age) and 0 <= age < self.backoff
 
     def _hold(self, lease: Lease) -> _Held:
@@ -656,12 +664,15 @@ class GateStep:
     ) -> None:
         post_rec = row.records.get("post_gate")
         need_post = not _final(post_rec, post_policy) and not _exhausted(post_rec, post_policy)
+        # The mark and the time are taken before the reads: a transition during the binding is
+        # newer than the mark and voids the memory (fail closed).
+        mark, at = self._mark(row.id), self.epoch()
         bound, hr = self._hard(held, row, repo, "post")
         codes = list(hr.codes)
         memory: dict[str, Any] | None = None
         if self.backoff > 0 and row.head_sha is not None and bound.failed_reads == 0:
             # Not after a failed read: that is a host in trouble, retried at the next cycle.
-            memory = {"head_sha": row.head_sha, "at": self.epoch(), "mark": self._mark(row.id)}
+            memory = {"head_sha": row.head_sha, "at": at, "mark": mark}
         input_doc: dict[str, Any] | None = None
         if not hr.blocked:
             try:
@@ -679,6 +690,8 @@ class GateStep:
             post_rec = row.records.get("post_gate")
             fresh = False  # the call took time: the approve rules need a new binding
         else:
+            # TODO(#98): a round blocked only at the approve rules is re-bound every cycle (no
+            # backoff memory); deferred as non-blocking.
             self._commit(held, row, lambda r: _blocked(r, codes, hr, post_policy))
             row = self._load(row.id) or row
             fresh = True  # the binding above is this cycle's, with nothing between
@@ -694,6 +707,7 @@ class GateStep:
         bound2, hr_post = (bound, hr) if fresh else self._hard(held, row, repo, "post")
         hr_appr = self._again(repo, "approve", bound2)
         if hr_post.blocked or hr_appr.blocked:
+            # TODO(#98): no backoff memory for an approve-blocked round (see above).
             self._commit(
                 held, row, lambda r: _blocked(r, list(hr_post.codes), hr_post, post_policy)
             )

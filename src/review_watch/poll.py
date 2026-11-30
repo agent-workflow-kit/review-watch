@@ -777,6 +777,7 @@ def _gate_step(
     repo: str | None,
     cancel: threading.Event,
     guard: Callable[[], None],
+    clocks: Clocks | None = None,
 ) -> None:
     """Bind facts and call the gates for every ``drafted`` round without a final gate record
     (``gate.GateStep``), before any round starts. Nothing posts here (TODO(#34))."""
@@ -790,6 +791,7 @@ def _gate_step(
     step = gate.GateStep(
         store=store, leases=leases, loaded=loaded, health=health, cancel=cancel, guard=guard,
         on_error=on_error, backoff=parse_duration(loaded.settings.poll.recheck_interval),
+        epoch=(clocks or Clocks()).epoch,
     )  # fmt: skip
     step.run(only=_rounds_of_repo(store, repo))
     guard()
@@ -1032,7 +1034,9 @@ def _cycle(
             lambda: _settle_closures(store, leases, settings, cancel, guard, rec, repo),
         )
         # TODO(#31): retry automatic ``posting`` rounds here (Post intent and recovery).
-        _step(rec, "gate", lambda: _gate_step(loaded, store, leases, rec, repo, cancel, guard))
+        _step(
+            rec, "gate", lambda: _gate_step(loaded, store, leases, rec, repo, cancel, guard, clocks)
+        )
         _start_step(
             loaded,
             store,
