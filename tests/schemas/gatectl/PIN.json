@@ -1,0 +1,63 @@
+{
+  "tool": "gatectl",
+  "tag": "v0.34.0",
+  "commit": "3799f062b0743cb4aa8d10a5457235e136570410",
+  "files": {
+    "defs.json": {
+      "source": "schemas/defs.json",
+      "sha256": "1ef2a58620bf96f4a894744ebbcce63a220a3f763bd88987437a71410aa93137"
+    },
+    "cli/check.json": {
+      "source": "schemas/cli/check.json",
+      "sha256": "e607bbd384ba5dd83dd132dbe7c7bfcd984ac0c3c5e26105236d7b1f47931e5c"
+    },
+    "cli/outcome.json": {
+      "source": "schemas/cli/outcome.json",
+      "sha256": "59d76c4002d27fba9ace680c28f7293e45ba120c979e05d86b9a25756a136e16"
+    },
+    "cli/stats.json": {
+      "source": "schemas/cli/stats.json",
+      "sha256": "ee2d4d5eb9d350a340ff7a312e7af01b94a41a9864fd4defff329e2557f87dbd"
+    },
+    "cli/error.json": {
+      "source": "schemas/cli/error.json",
+      "sha256": "c3bef933eb70446c5805fe51298e7f7c8fd56ffd3737b2aa2d917abd2b5cadaf"
+    },
+    "golden/check-shadow-allow.json": {
+      "source": "tests/golden/check-shadow-allow.json",
+      "sha256": "d501bb999761de4cf38b04ea994b1fbedc6af829d274d6646c0f9d4328121019"
+    },
+    "golden/check-enforced-deny.json": {
+      "source": "tests/golden/check-enforced-deny.json",
+      "sha256": "7d72c537b6a368cea25c9c1d66a3308c3e4c7d02f39602371d012f7d2a5b3ed3"
+    },
+    "golden/check-shadow-error.json": {
+      "source": "tests/golden/check-shadow-error.json",
+      "sha256": "35359b0b65e3e9176ef78f0189e517103ab41acd0e18e3e08fe554f9e718de78"
+    },
+    "golden/check-off.json": {
+      "source": "tests/golden/check-off.json",
+      "sha256": "f2e815565f31f652f8c8a69fcf213cf6bc56a36b0de2922a1a5ae841878fed1c"
+    },
+    "golden/check-not-applicable.json": {
+      "source": "tests/golden/check-not-applicable.json",
+      "sha256": "ed2387b502760689ebe8dcb9b5b94906bf09215fa21c31739a0db8d267bc3797"
+    },
+    "golden/outcome.json": {
+      "source": "tests/golden/outcome.json",
+      "sha256": "2d24066bb690c114f5861337f098738151b8ace3e1468fd45a6ad9c190c8e6c5"
+    },
+    "golden/stats.json": {
+      "source": "tests/golden/stats.json",
+      "sha256": "789c7a20450f9e10bc2fbfc26af38532189f47d5b26c89f859dd621b7044d2ad"
+    },
+    "golden/error-refused.json": {
+      "source": "tests/golden/error-refused.json",
+      "sha256": "838a5350a44ab0f394f9359eb6737746d1d7fdfd9c19c2fe6ecd8f19662980aa"
+    },
+    "golden/error-usage.json": {
+      "source": "tests/golden/error-usage.json",
+      "sha256": "b715f6742961ac2dd3d237427d3e72cf48e610db92d23aca267642f8c79dadae"
+    }
+  }
+}

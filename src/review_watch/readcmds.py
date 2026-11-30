@@ -14,7 +14,7 @@ import re
 import time
 from typing import Any, Final
 
-from . import gateway, pollstate, views
+from . import gate, gateway, pollstate, views
 from .command import CommandResult, Context
 from .discover import check_repo_filter
 from .errors import CliError, usage_error
@@ -335,12 +335,14 @@ def status_command(ctx: Context) -> CommandResult:
         last, out_of_scope, undecided = _last_poll(
             pollstate.get_json(conn, pollstate.META_LAST_POLL), pollstate.consecutive_failures(conn)
         )
+        repos = [r[0] for r in conn.execute("SELECT DISTINCT repo FROM items ORDER BY repo")]
         unmatched = pollstate.unmatched_repo_keys(
             list(settings.repos),
             list(settings.hosts),
             pollstate.get_json(conn, pollstate.META_SEEN),
             now,
         )
+    gatectl = gate.status_stats(ctx.config, repos)
     data = {
         "items": c["items"],
         "rounds": c["rounds"],
@@ -350,7 +352,7 @@ def status_command(ctx: Context) -> CommandResult:
         "last_poll": last,
         "out_of_scope": out_of_scope,
         "unmatched_repo_keys": unmatched,
-        "gatectl": "not_configured",  # TODO(#33): the stats branch (stage 5)
+        "gatectl": gatectl,
     }
     return CommandResult(data, _status_lines(data, undecided))
 
@@ -385,7 +387,18 @@ def _status_lines(data: dict[str, Any], undecided: dict[str, int]) -> list[str]:
         lines.append(f"undecided ({_s(why, 64)}): {count}")
     for key in data["unmatched_repo_keys"]:
         lines.append(f"config key matches no seen repo: {_s(key)}")
-    lines.append("gatectl: " + data["gatectl"])
+    stats = data["gatectl"]
+    if isinstance(stats, str):
+        lines.append("gatectl: " + stats)
+    else:
+        lines.append(f"gatectl: {len(stats)} policy record(s)")
+        for entry in stats:
+            rec = entry["stats"]
+            lines.append(
+                f"  {_s(entry['policy'], 64)} {_s(entry['repo'], 261)}: "
+                f"{_s(str(rec.get('recommend')), 32)}, "
+                f"upper bound {_s(str(rec.get('upper_bound')), 32)}"
+            )
     return lines
 
 

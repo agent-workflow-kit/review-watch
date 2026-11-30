@@ -16,7 +16,7 @@ One cycle (interface: Detection and the poll cycle), in this order:
    per pull request with a round in progress (``staleness.apply_pr_read``);
 7. the full cycle only (``--no-start`` is the preview and cancels, creates and submits nothing):
    settle the jobs and runs of closed rounds (``staleness.Closer``), retry automatic posts
-   (TODO(#31): the post module), gate the drafts (TODO(#33): the gate step), then start: create
+   (TODO(#31): the post module), gate the drafts (``gate.GateStep``), then start: create
    a round per wanted item (``start``), recompute ``queue_reason`` (``Rounds.release_wait``,
    ``DailyLimit.settle``) and submit the queued rounds (``Launcher.launch_queued``);
 8. persist what ``status`` and the next cycle read, alert on a host that keeps failing;
@@ -38,7 +38,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from . import discover, hooks, logsync, pollstate, snapshots, staleness
+from . import discover, gate, hooks, logsync, pollstate, snapshots, staleness
 from .command import CommandResult, Context
 from .config import LoadedConfig, Settings, parse_duration
 from .dailylimit import DailyLimit
@@ -769,6 +769,32 @@ def _finalize_step(
     return run
 
 
+def _gate_step(
+    loaded: LoadedConfig,
+    store: Store,
+    leases: Leases,
+    rec: Recorded,
+    repo: str | None,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+) -> None:
+    """Bind facts and call the gates for every ``drafted`` round without a final gate record
+    (``gate.GateStep``), before any round starts. Nothing posts here (TODO(#34))."""
+    health = rec.health
+    assert health is not None
+    guard()
+
+    def on_error(host: str | None, pr: str | None, code: str, message: str) -> None:
+        rec.errors.append(_entry(host, pr, code, message))
+
+    step = gate.GateStep(
+        store=store, leases=leases, loaded=loaded, health=health, cancel=cancel, guard=guard,
+        on_error=on_error,
+    )  # fmt: skip
+    step.run(only=_rounds_of_repo(store, repo))
+    guard()
+
+
 def _release_waits(store: Store, rounds: Rounds, guard: Callable[[], None]) -> None:
     """``queue_reason`` precedence, the part that is not the daily limit's: a ``retry_wait`` or
     ``submit_failed`` round whose ``not_before`` has passed waits for a slot again. A round that
@@ -1006,7 +1032,7 @@ def _cycle(
             lambda: _settle_closures(store, leases, settings, cancel, guard, rec, repo),
         )
         # TODO(#31): retry automatic ``posting`` rounds here (Post intent and recovery).
-        # TODO(#33): the gate step for every ``drafted`` round without a gate result here.
+        _step(rec, "gate", lambda: _gate_step(loaded, store, leases, rec, repo, cancel, guard))
         _start_step(
             loaded,
             store,
