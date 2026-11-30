@@ -696,10 +696,13 @@ class GateStep:
         assert approve_policy is not None
         # The approve gate: the approve hard rules on facts bound after the post call. The mark
         # and the time are taken before this binding's reads, as for the first one.
-        mark2, at2 = self._mark(row.id), self.epoch()
-        bound2, hr_post = (bound, hr) if fresh else self._hard(held, row, repo, "post")
+        if fresh:
+            bound2, hr_post, memory2 = bound, hr, memory
+        else:
+            mark2, at2 = self._mark(row.id), self.epoch()
+            bound2, hr_post = self._hard(held, row, repo, "post")
+            memory2 = self._memory(row, bound2, mark2, at2)
         hr_appr = self._again(repo, "approve", bound2)
-        memory2 = memory if fresh else self._memory(row, bound2, mark2, at2)
         if hr_post.blocked or hr_appr.blocked:
             self._commit(
                 held, row,

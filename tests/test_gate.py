@@ -1597,6 +1597,98 @@ def test_a_damaged_approve_memory_means_due(
     assert len(w.forge_reads()) > before
 
 
+def test_a_shadow_post_gate_round_blocked_at_the_approve_rules_is_not_bound_again(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools, gatectl=fg.scenario("shadow_allow"))
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    first = len(w.forge_reads())
+    records = w.row()["records"]
+    assert records["post_gate"]["state"] == "shadow" and "approve_gate" not in records
+    assert memory(w) is not None and len(w.checks()) == 1
+    clock.now += HOUR - 1
+    report = w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) == first and report.deferred == {"bind_backoff": 1}
+    clock.now += 1
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > first and len(w.checks()) == 1  # bound again, no second call
+
+
+def test_an_approve_input_that_turns_invalid_stores_the_memory_and_backs_off(
+    tmp_path: Path, fake_tools: Toolbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = gate.GateStep._input
+
+    def refuse_approve(self: Any, *args: Any) -> dict[str, Any]:
+        if args[-1] == "approve":
+            raise gate.GateInputInvalid("anchor")
+        return real(self, *args)
+
+    monkeypatch.setattr(gate.GateStep, "_input", refuse_approve)
+    w = World(
+        tmp_path, fake_tools, config=ENABLED + APPROVE_CONFIG,
+        forge=fix(ff.world(prs=[snap()], files={GH_PR: files_for()})),
+    )  # fmt: skip
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    first = len(w.forge_reads())
+    records = w.row()["records"]
+    assert "facts_unbound" in records["auto_blocked_by"] and "approve_gate" not in records
+    assert memory(w) is not None and [c.extra["policy"] for c in w.checks()] == [POST]
+    clock.now += HOUR - 1
+    report = w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) == first and report.deferred == {"bind_backoff": 1}
+    assert [c.extra["policy"] for c in w.checks()] == [POST]
+
+
+def test_the_second_binding_takes_its_mark_and_time_before_its_reads(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    clock = Epoch(10.0)
+    with Store.open(readonly=True) as store:
+        mark_before = int(store.conn.execute(
+            "SELECT MAX(id) FROM events WHERE round_id = ? AND kind = 'round_state'", (w.round,)
+        ).fetchone()[0])  # fmt: skip
+    real = gate.GateStep._hard
+    calls: list[str] = []
+
+    def hard(self: Any, held: Any, row: Any, repo: Any, action: Any) -> Any:
+        out = real(self, held, row, repo, action)
+        calls.append(action)
+        if len(calls) == 2:  # the binding after the post call: time passes and a transition lands
+            clock.now = 500.0
+            with Store.open() as store:
+                store.append_event(
+                    w.item, "round_state",
+                    {"round": w.round, "from": "drafted", "to": "drafted", "reason": "x"},
+                    round_id=w.round,
+                )  # fmt: skip
+        return out
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(gate.GateStep, "_hard", hard)
+        w.step(backoff=HOUR, epoch=clock)
+    assert len(calls) == 2 and len(w.checks()) == 1
+    mem = memory(w)
+    assert mem["at"] == 10.0 and mem["mark"] == mark_before
+
+
+def test_a_round_holding_backoff_memory_that_goes_into_a_gate_call_stores_none(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    assert memory(w) is not None and "post_gate" not in w.row()["records"]
+    w.forge.set_scenario(fix(ff.world(prs=[snap()], files={GH_PR: files_for()})))
+    clock.now += HOUR  # the block cleared and the interval is over: the post gate is called
+    w.step(backoff=HOUR, epoch=clock)
+    records = w.row()["records"]
+    assert gate.acts(records["post_gate"], POST) and gate.BACKOFF_KEY not in records
+
+
 # --- one whoami per host and cycle (#98) ------------------------------------------------------
 
 
@@ -1657,3 +1749,33 @@ def test_a_failed_whoami_is_never_cached(tmp_path: Path, fake_tools: Toolbox) ->
     assert second.facts.me_account_id is not None and len(cache) == 1
     assert third.facts.me_account_id == second.facts.me_account_id
     assert whoami_calls(w) == 2
+
+
+def test_each_binding_gets_its_own_hosts_identity_with_one_whoami_per_host(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    from review_watch.bind import RoundFacts, bind_facts
+
+    gl_pr = "gitlab.com/grp/sub/proj#3"
+    hosts = {
+        "github.com": ff.host(login="gh-me", id="u-gh"),
+        "gitlab.com": ff.host("gitlab", login="gl-me", id="11"),
+    }
+    prs = [snap(), ff.snapshot(gl_pr)]
+    w = World(tmp_path, fake_tools, forge=ff.world(hosts, prs))
+
+    def facts(pr: str, pr_id: str, repo: str) -> RoundFacts:
+        return RoundFacts(
+            pr=pr, pr_id=pr_id, repo=repo, round_repo=repo, anchor_head_sha=SHA,
+            anchor_base_ref="main", event="comment", edited=False, reanchored=False,
+            meta=good_meta(), model_risk="low",
+        )  # fmt: skip
+
+    cache: dict[str, Any] = {}
+    gh = facts(GH_PR, snap()["pr_id"], REPO)
+    gl = facts(gl_pr, ff.snapshot(gl_pr)["pr_id"], "gitlab.com/grp/sub/proj")
+    logins = [
+        bind_facts(["forgectl"], rf, identities=cache).facts.me_login for rf in (gh, gl, gh, gl)
+    ]
+    assert logins == ["gh-me", "gl-me", "gh-me", "gl-me"]  # each host's own answer, never shared
+    assert whoami_calls(w) == 2 and set(cache) == {"github.com", "gitlab.com"}
