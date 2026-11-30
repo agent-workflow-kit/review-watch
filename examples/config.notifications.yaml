@@ -1,0 +1,22 @@
+# Notifications: a ready one-line `text` field for each post hook, shown by an example script.
+# Copy the script to /home/you/.config/review-watch/hooks/ first, with /home/you replaced by your home (see examples/hooks/notify.sh).
+hosts:
+  - git.example.com
+
+templates:
+  post-draft: "review-watch: draft ready on {{pr}} (round {{n}}, tier {{tier}})"
+  post-attention: "review-watch: {{reason}} on {{pr}}"
+  post-post: "review-watch: review posted on {{pr}} by {{actor}}"
+
+hooks:
+  post-draft:
+    - cmd: "sh /home/you/.config/review-watch/hooks/notify.sh"
+      timeout: 30
+  post-attention:
+    - cmd: "sh /home/you/.config/review-watch/hooks/notify.sh"
+      timeout: 30
+  # A tier 3 round (CI not passing, off-limits paths, an unknown fact) waits for a human
+  # decision before any review is started.
+  pre-round:
+    - cmd: "sh /home/you/.config/review-watch/hooks/pre-round-escalate-tier3.sh"
+      timeout: 30
