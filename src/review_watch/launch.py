@@ -60,7 +60,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from . import gateway
+from . import discover, gateway
 from .config import LoadedConfig, RepoSettings, parse_duration
 from .dailylimit import DailyLimit
 from .hooks import enqueue_attention
@@ -133,6 +133,7 @@ CANCEL_PENDING_KEY: Final = _CANCEL_META
 _TOOL_LEVEL_DETAILS: Final = frozenset({
     "gateway_refused", "spawn_failed", "run_lookup_failed", "run_lookup_truncated",
     "previous_lookup_failed", "capacity_unreadable", "job_lookup_failed", "job_add_failed",
+    "version_timeout",
 })  # fmt: skip
 _MAX_HOOK_IDS: Final = 16  # decision ids kept on a round (the same cap as the CLI's)
 _OVERRIDE_ACTOR_RE: Final = re.compile(r"human:[A-Za-z0-9._@-]{1,64}")
@@ -172,6 +173,7 @@ class LaunchSettings:
     previous: bool
     recheck_seconds: float
     jobs_dir: Path
+    pr_comment_cmd: tuple[str, ...] = ("pr-comment",)
 
     @classmethod
     def from_config(cls, loaded: LoadedConfig, root: Path) -> LaunchSettings:
@@ -185,6 +187,7 @@ class LaunchSettings:
             previous=s.review.previous,
             recheck_seconds=parse_duration(s.poll.recheck_interval),
             jobs_dir=Path(root) / "jobs",
+            pr_comment_cmd=tuple(s.pr_comment_cmd),
         )
 
 
@@ -497,6 +500,7 @@ class Launcher:
             admit if admit is not None else DailyLimit.from_config(store, rounds, loaded).admit
         )
         self._interval = heartbeat_interval
+        self._probed: dict[str, bool] = {}  # tool -> its ``--version`` was supported (per cycle)
 
     # -- public ----------------------------------------------------------------------------
 
@@ -662,7 +666,7 @@ class Launcher:
 
     def _decide(self, held: _Held, row: _Row, item: ItemRow, repo: RepoSettings) -> LaunchResult:
         use_jobs = self._uses_jobsctl()
-        self._preflight(use_jobs)
+        self._preflight(held, use_jobs, repo.auto_post.enabled or repo.auto_approve.enabled)
         found = self._find_run(held, row, item)
         if found is not None:
             return self._commit_launch(held, row, item, "run_adopted", run_id=found)
@@ -690,15 +694,49 @@ class Launcher:
             return shutil.which(self.settings.jobsctl_cmd[0]) is not None
         return mode is True
 
-    def _preflight(self, use_jobs: bool) -> None:
-        # TODO(#89): also run ``review-run --version`` and ``pr-comment --version`` and compare
-        # them with the supported ranges (interface: preflight); deferred to that issue.
+    def _preflight(self, held: _Held, use_jobs: bool, automatic: bool) -> None:
         names = [self.settings.review_run_cmd[0]]
         if use_jobs:
             names.append(self.settings.jobsctl_cmd[0])
+        if automatic:
+            names.append(self.settings.pr_comment_cmd[0])
         for name in names:
             if shutil.which(name) is None:
                 raise _Blocked("tool_missing", hold=False)
+        # review-run always; pr-comment only when an automatic action may call it for this repo
+        # (interface: poll step 2). ``--version`` only: nothing is changed by the probe.
+        self._probe(held, "review-run", self.settings.review_run_cmd, gateway.review_run)
+        if automatic:
+            self._probe(held, "pr-comment", self.settings.pr_comment_cmd, gateway.pr_comment)
+
+    def _probe(
+        self,
+        held: _Held,
+        tool: str,
+        cmd: tuple[str, ...],
+        call: Callable[..., gateway.Result],
+    ) -> None:
+        """Check ``<tool> --version`` once per launcher (a cycle), the failure too: a tool that is
+        gone, fails, prints something else than ``<tool> X.Y.Z`` or is another minor than the
+        pinned one blocks every launch of the cycle (``tool_missing`` / ``tool_too_old``, never
+        a guess). A lost answer (timeout, spawn failure, cancel) decides nothing and is not
+        remembered."""
+        if tool not in self._probed:
+            res = self._call(
+                held,
+                lambda: call(cmd, ["--version"], cwd=self.settings.jobs_dir, cancel=held.cancel),
+            )
+            if res.outcome is gateway.Outcome.TIMEOUT:
+                raise _Undecided("version_timeout")
+            ok = (
+                res.outcome is gateway.Outcome.EXITED
+                and res.returncode == 0
+                and (text := discover.parse_version(tool, res.stdout)) is not None
+                and discover.supported_version(tool, text)
+            )
+            self._probed[tool] = ok
+        if not self._probed[tool]:
+            raise _Blocked("tool_too_old", hold=False)
 
     def _absolute(self, cmd: Sequence[str]) -> list[str]:
         first = cmd[0]

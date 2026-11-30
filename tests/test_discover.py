@@ -1157,6 +1157,14 @@ def test_the_pinned_version_is_the_fake_version() -> None:
     assert ".".join(map(str, discover.FORGECTL_PINNED)) == ff.VERSION
 
 
+def test_the_review_run_and_pr_comment_pins_are_the_fake_versions() -> None:
+    from tests import fakes_pr_comment as fp
+    from tests import fakes_review_run as fr
+
+    assert ".".join(map(str, discover.REVIEW_RUN_PINNED)) == fr.VERSION
+    assert ".".join(map(str, discover.PR_COMMENT_PINNED)) == fp.VERSION
+
+
 # --- the listing schemas, at their boundaries ----------------------------------------------
 
 BOUNDARY_ITEMS = [
