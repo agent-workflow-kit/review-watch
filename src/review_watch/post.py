@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -109,6 +110,34 @@ _CODES_BY_EXIT: Final[Mapping[int, frozenset[str]]] = {
 }  # fmt: skip
 ERROR_CODES: Final = frozenset().union(*_CODES_BY_EXIT.values())
 _RETRIES: Final = frozenset({"same_command", "new_key", "none"})
+_WARNING: Final = re.compile(r"[a-z][a-z0-9_]*")  # the pinned review.json item pattern, no bound
+_NOT_SENT: Final = frozenset({(False, "same_command")})
+# The ``(landed, retry)`` pairs an exit 12 may carry per code (docs: Error envelope, the table of
+# pr-comment v0.39.1). A pair the contract forbids is a malformed answer. The ``audit_failed`` and
+# ``lower_contract_mismatch`` rows hold every pair of the table's "the write's own values".
+_AFTER_WRITE: Final = frozenset(
+    {(True, "none"), (False, "same_command"), (None, "same_command"), (False, "none"),
+     (None, "none")}
+)  # fmt: skip
+PAIRS_BY_CODE: Final[Mapping[str, frozenset[tuple[bool | None, str]]]] = {
+    **dict.fromkeys(
+        (
+            "tool_missing", "audit_unavailable", "state_unsafe", "invalid_position",
+            "auth_required", "permission_denied", "rate_limited", "upstream_error",
+            "network_error", "unsupported_host_version", "wrong_host_response",
+        ),
+        _NOT_SENT,
+    ),
+    "host_rejected": frozenset({(False, "same_command"), (False, "none")}),
+    "lower_contract_mismatch": _AFTER_WRITE,
+    "audit_failed": _AFTER_WRITE,
+    "outcome_unknown": frozenset({(None, "same_command")}),
+    "outcome_partial": frozenset(
+        {(True, "same_command"), (False, "same_command"), (False, "new_key")}
+    ),
+    "quick_action_ran": frozenset({(True, "none")}),
+    "approved_stale_head": frozenset({(True, "none")}),
+}  # fmt: skip
 # The warnings a ``post_failed`` attention can name (hooks.ATTENTION ``details.code``).
 WARNING_CODES: Final = frozenset({"quick_action_ran", "approved_stale_head", "audit_failed"})
 
@@ -155,8 +184,14 @@ def _load_json(text: str) -> Any:
     def refuse(name: str) -> Any:
         raise ValueError(name)
 
+    def finite(text: str) -> float:
+        value = float(text)  # 1e999 is infinity: a malformed answer, as NaN and Infinity are
+        if not math.isfinite(value):
+            raise ValueError(text)
+        return value
+
     try:
-        return json.loads(text, parse_constant=refuse)
+        return json.loads(text, parse_constant=refuse, parse_float=finite)
     except (ValueError, RecursionError):
         return None
 
@@ -203,8 +238,8 @@ def _success_doc(doc: object, *, dry: bool, plan: str | None) -> Mapping[str, An
             for m in moved
         )
         and isinstance(warnings, list)
-        and all(isinstance(w, str) and _WORD.fullmatch(w) for w in warnings)
-        and doc.get("already_posted") in (True, False, None)
+        and all(isinstance(w, str) and _WARNING.fullmatch(w) for w in warnings)
+        and (doc.get("already_posted") is None or type(doc["already_posted"]) is bool)
     ):
         return None
     return doc
@@ -238,17 +273,23 @@ def _error_reply(result: gateway.Result, exit_code: int) -> Reply:
     if not isinstance(err, dict):
         return bad
     code, message, reason = err.get("code"), err.get("message"), err.get("reason")
-    if code not in _CODES_BY_EXIT[exit_code] or not isinstance(message, str):
+    if not isinstance(code, str) or code not in _CODES_BY_EXIT[exit_code]:
+        return bad
+    if not isinstance(message, str):
         return bad
     if reason is not None and not (isinstance(reason, str) and _WORD.fullmatch(reason)):
         return bad
     landed, retry = err.get("landed"), err.get("retry")
-    if landed not in (True, False, None) or (retry is not None and retry not in _RETRIES):
+    if not (landed is None or type(landed) is bool):
+        return bad
+    if retry is not None and not (isinstance(retry, str) and retry in _RETRIES):
         return bad
     if exit_code == 12 and ("landed" not in err or "retry" not in err or retry is None):
         return bad  # exit 12 always carries both (docs: Error envelope)
     if exit_code != 12 and (landed is not None or retry is not None):
         return bad
+    if exit_code == 12 and (landed, retry) not in PAIRS_BY_CODE[code]:
+        return bad  # a pair the pinned table forbids is not an answer to act on
     if exit_code == 20 and (reason is None or reason not in REFUSAL_REASONS):
         return bad
     details = err.get("details")
@@ -257,6 +298,11 @@ def _error_reply(result: gateway.Result, exit_code: int) -> Reply:
     hook = err.get("hook")
     escalated_by = err.get("escalated_by")
     retry_after = err.get("retry_after")
+    if isinstance(retry_after, int) and not isinstance(retry_after, bool):
+        try:
+            retry_after = float(retry_after)
+        except OverflowError:
+            return bad
     return Reply(
         result.outcome,
         exit_code,
@@ -265,9 +311,7 @@ def _error_reply(result: gateway.Result, exit_code: int) -> Reply:
         message=message,
         landed=landed,
         retry=retry,
-        retry_after=float(retry_after)
-        if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool)
-        else None,
+        retry_after=retry_after if isinstance(retry_after, float) else None,
         head_sha=head if isinstance(head, str) and _SHA40.fullmatch(head) else None,
         hook=hook if isinstance(hook, str) else None,
         escalated_by=escalated_by if escalated_by in ("pr-comment", "forgectl") else None,
@@ -663,6 +707,13 @@ def _s(value: object) -> str:
     return sanitize_text(value if isinstance(value, str) else json.dumps(value), limit=None)
 
 
+def _unanchored_id(entry: Mapping[str, Any]) -> object:
+    """The finding id of a ``reanchored_draft.unanchored`` entry: ``{finding: {id}, head_sha,
+    reason}`` (a damaged entry has no id: None)."""
+    finding = entry.get("finding")
+    return finding.get("id") if isinstance(finding, dict) else None
+
+
 def plan_lines(
     doc: Mapping[str, Any], *, round_id: str, approve: bool, origin: str, actor: str, head: str,
     reanchor_to: str | None,
@@ -717,7 +768,7 @@ def plan_lines(
             lines.append(
                 "unanchored findings: "
                 + ", ".join(
-                    f"{_s(u.get('id'))} ({_s(u.get('reason'))})"
+                    f"{_s(_unanchored_id(u))} ({_s(u.get('reason'))})"
                     for u in unanchored
                     if isinstance(u, dict)
                 )
@@ -893,11 +944,15 @@ class Poster:
         store = self.store
         intent = self._start(plan, held)
         first = intent.attempts == 1
-        rev = _latest_revision(store, plan.round_id, intent.revision)
-        if rev.sha256 != intent.revision_sha256:
-            raise CliError("refused", "the revision changed", reason="revision_changed")
-        row = Row.load(store, plan.round_id)
+        # Everything from here to the spawn can fail without the child having run: the intent is
+        # stored, so every such failure goes through ``_abandon`` (never a stranded ``posting``).
+        stack = contextlib.ExitStack()
+        attempt: audit.Attempt | None = None
         try:
+            rev = _latest_revision(store, plan.round_id, intent.revision)
+            if rev.sha256 != intent.revision_sha256:
+                raise CliError("refused", "the revision changed", reason="revision_changed")
+            row = Row.load(store, plan.round_id)
             attempt = self.writer.attempt(
                 action="auto_post" if plan.automatic else "accept",
                 actor=plan.actor,
@@ -905,22 +960,26 @@ class Poster:
                 decision_id=list(plan.decision_ids) or None,
                 inputs=self._audit_inputs(row, plan, who, rev),
             )
-        except log.LogError as error:
-            self._abandon(plan, held, first)  # nothing was spawned: the write never started
-            raise error
-        self.leases.ensure_held(held.lease)  # the last look before the child is spawned
-        try:
-            with _draft_file(store.root, rev.data, rev.sha256) as path:
-                args = review_args(
-                    row.pr, path, actor=plan.actor, expected_head=plan.expected_head,
-                    approve=plan.approve, reanchor_to=plan.reanchor_to,
-                    decision_ids=plan.decision_ids, plan=plan.plan_sha256, override=who.override,
-                )  # fmt: skip
-                result = gateway.pr_comment(self.cmd, args, cwd=self.jobs, cancel=held.cancel)
-        except BaseException:
-            with contextlib.suppress(Exception):
-                attempt.finish({"status": "failed", "exit_code": None})
+            self.leases.ensure_held(held.lease)  # the last look before the child is spawned
+            path = stack.enter_context(_draft_file(store.root, rev.data, rev.sha256))
+            args = review_args(
+                row.pr, path, actor=plan.actor, expected_head=plan.expected_head,
+                approve=plan.approve, reanchor_to=plan.reanchor_to,
+                decision_ids=plan.decision_ids, plan=plan.plan_sha256, override=who.override,
+            )  # fmt: skip
+        except BaseException as error:
+            stack.close()
+            self._abandon(plan, held, first, attempt, error)
             raise
+        with stack:
+            try:
+                result = gateway.pr_comment(
+                    self.cmd, args, cwd=self.jobs, cancel=held.cancel, graceful=True
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    attempt.finish({"status": "failed", "exit_code": None})
+                raise
         reply = parse_reply(result, dry=False, plan=plan.plan_sha256)
         warnings: list[str] = []
         try:
@@ -958,12 +1017,17 @@ class Poster:
                         started_at=now,
                     )
                     if plan.mark_stale is not None:
-                        self._mark_stale(row, plan.mark_stale, held.lease, plan.reanchor_to)
+                        # transient: the same compare-and-set chain ends in ``posting``, so the
+                        # ``stale`` attention is only sent if the round really ends stale
+                        self._mark_stale(
+                            row, plan.mark_stale, held.lease, plan.reanchor_to, notify=False
+                        )
                         row = Row.load(store, plan.round_id)
                     cause = "post_started" if row.state == "drafted" else "reanchored"
                     self.rounds.transition(
                         plan.round_id, "posting", cause, expect_state=row.state,
-                        expect_rev=row.rev, updates={"post_intent": intent.text()},
+                        expect_rev=row.rev,
+                        updates={"post_intent": intent.text(), "post_error": None},
                         lease=held.lease,
                     )  # fmt: skip
                     return intent
@@ -1014,13 +1078,16 @@ class Poster:
             if (row.head_sha, row.base_ref) != (plan.expect_head_sha, plan.expect_base_ref):
                 raise RoundBusy("the round's anchor changed", details={"state": row.state})
 
-    def _mark_stale(self, row: Row, reason: str, lease: Lease, head: str | None = None) -> None:
+    def _mark_stale(
+        self, row: Row, reason: str, lease: Lease, head: str | None = None, *, notify: bool = True
+    ) -> None:
         cause = "head_moved" if reason == "stale_head" else "base_moved"
         self.rounds.transition(
             row.id, "stale", cause, expect_state="drafted", expect_rev=row.rev,
             updates={"stale_reason": reason, "stale_head_sha": head}, lease=lease,
         )  # fmt: skip
-        enqueue_stale_once(self.store, row.id, reason)
+        if notify:
+            enqueue_stale_once(self.store, row.id, reason)
 
     def mark_stale(self, row: Row, reason: str, head: str | None) -> None:
         """A drafted round whose live head or base moved becomes ``stale`` (best effort: a held
@@ -1060,10 +1127,22 @@ class Poster:
         finally:
             self.leases.release(lease)
 
-    def _abandon(self, plan: Plan, held: _Held, first: bool) -> None:
-        """The audit attempt could not be written, so the child was never spawned: a first
-        attempt goes back (nothing landed); a later one keeps its intent and the wait."""
-        if not first:
+    def _abandon(
+        self,
+        plan: Plan,
+        held: _Held,
+        first: bool,
+        attempt: audit.Attempt | None,
+        error: BaseException,
+    ) -> None:
+        """The child was never spawned (a failure after the intent was stored and before the
+        call): the audit attempt, if one was opened, is finished as failed. A first attempt then
+        goes back (nothing landed); a later one keeps its intent and the wait. A lost lease writes
+        no state (the round is not ours any more)."""
+        if attempt is not None:
+            with contextlib.suppress(Exception):
+                attempt.finish({"status": "failed", "exit_code": None})
+        if not first or isinstance(error, LeaseLost):
             return
         with contextlib.suppress(StoreError):
             row = Row.load(self.store, plan.round_id)
@@ -1080,6 +1159,9 @@ class Poster:
                     row.id, to, cause, expect_state="posting", expect_rev=row.rev,
                     updates=updates, lease=held.lease,
                 )  # fmt: skip
+                if to == "stale":  # the round really is stale now (the start did not notify)
+                    with contextlib.suppress(StoreError):
+                        enqueue_stale_once(self.store, row.id, "stale_head")
 
     # -- audit ------------------------------------------------------------------------------
 
@@ -1146,7 +1228,15 @@ class Poster:
                 elif verdict.kind == "back":
                     self._back(plan, held, cur, intent, reply, verdict, now)
                 else:
-                    kept = replace(intent, uncertain=True)
+                    # A call review-watch itself ended (timeout, output cap) may leave a write
+                    # that lands later: the 630 s wait counts from the end of the call then.
+                    killed = reply.outcome in (
+                        gateway.Outcome.TIMEOUT, gateway.Outcome.OUTPUT_TOO_LARGE,
+                    )  # fmt: skip
+                    kept = replace(
+                        intent, uncertain=True,
+                        call_started_at=now if killed else intent.call_started_at,
+                    )  # fmt: skip
                     self.leases.commit_round(
                         cur.id, expected_rev=cur.rev, expected_state="posting",
                         updates={
@@ -1178,7 +1268,10 @@ class Poster:
             "plan_sha256": intent.plan_sha256 or plan.plan_sha256,
             "warnings": warnings,
         }
-        updates: dict[str, str | int | None] = {"post_result": json.dumps(result)}
+        updates: dict[str, str | int | None] = {
+            "post_result": json.dumps(result),
+            "post_error": None,
+        }
         notes: list[str] = []
         reanchored = intent.reanchor_to is not None
         if reanchored:
@@ -1194,6 +1287,7 @@ class Poster:
         del change
         item = self.items.get(cur.item_id)
         rnd = self.rounds.get(cur.id)
+        # TODO(#36): add the invocation's ``--hook`` entries to this enqueue.
         # The post landed: a hook that cannot be queued must never undo its bookkeeping.
         queued = self._best_effort(
             lambda: hooks.enqueue_post_post(
@@ -1434,11 +1528,15 @@ def _page(root: Path, text: str) -> bool:
     except (StoreError, OSError):
         return False
     try:
-        with os.fdopen(fd, "w", encoding="ascii") as handle:
-            handle.write(text)
+        # UTF-8 is safe here: the sanitizer leaves no control, bidirectional or invisible
+        # character (idempotent on the already sanitized plan), and a lone surrogate is marked.
+        safe = sanitize_text(text, limit=None, multiline=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(safe)
         result = gateway.editor(words, path)
-        return result.outcome is gateway.Outcome.EXITED
-    except (gateway.GatewayRefusal, OSError, UnicodeEncodeError):
+        # Only a pager that ran and exited 0 showed the plan; anything else falls back to print.
+        return result.outcome is gateway.Outcome.EXITED and result.returncode == 0
+    except (gateway.GatewayRefusal, OSError, UnicodeError):
         return False
     finally:
         with contextlib.suppress(OSError):
@@ -1449,6 +1547,10 @@ def _confirm(ctx: Context, root: Path, lines: Sequence[str], *, always: bool) ->
     """Ask once on a terminal. Without a terminal, or without ``--yes`` when not ``always``,
     exit 13. ``always`` ignores ``--yes`` (completing an approve intent)."""
     if not always and ctx.args.yes:
+        # ``--yes`` skips only the question: the plan is still printed (never paged), so a
+        # transcript shows what was posted. ``--json`` and ``--quiet`` print nothing here.
+        if not ctx.json and not ctx.quiet:
+            ctx.out.raw_stderr("\n".join(lines) + "\n")
         return
     if not ctx.stdin_tty:
         raise CliError(
@@ -1474,6 +1576,15 @@ def _dry_doc(reply: Reply) -> Mapping[str, Any]:
 def accept_command(ctx: Context) -> CommandResult:
     args = ctx.args
     _check_override(ctx)
+    # TODO(#36): deliver per-invocation ``--hook`` entries of ``accept`` (the TUI and ``--hook``
+    # belong to #36). Until then they would be dropped silently, so they are refused; hooks from
+    # the configuration are delivered by the outbox.
+    if ctx.hooks:
+        raise usage_error(
+            "--hook is not supported by accept yet (todo(#36)): hooks reach accept through the "
+            "outbox and the configuration",
+            reason="usage",
+        )
     with Store.open() as store:
         round_id = _resolve(store, args.id)
         if not ctx.actor.startswith("human:"):

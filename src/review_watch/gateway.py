@@ -59,6 +59,11 @@ _TICK = 0.05  # seconds between checks of the leader, the deadline and the cance
 _EXIT_GRACE = 1.0  # seconds to drain pipes after the leader exited (survivors may hold them)
 MAX_TIMEOUT = 86400.0  # the longest timeout a call may ask for
 _REAP_WAIT = 10.0  # seconds to wait for a killed leader to be reaped
+# A ``graceful`` call is first sent SIGTERM (to the leader only) and gets this long to end before
+# its group is killed: pr-comment forwards the signal to forgectl, waits for it (up to its own 5 s
+# between SIGTERM and SIGKILL) and exits 12 ``outcome_unknown`` (pr-comment v0.39.1, Process
+# control and Signals).
+TERM_GRACE = 10.0
 
 # Fixed timeouts in seconds (interface: Timeouts and leases).
 TIMEOUT_FORGECTL = 120.0
@@ -211,6 +216,7 @@ class Call:
     cwd: str | None = None
     max_stdout: int = MAX_STDOUT
     interactive: bool = False  # inherits the terminal, no capture, no timeout, no new session
+    graceful: bool = False  # a timeout or cancel sends SIGTERM to the leader before the group kill
     cancel: threading.Event | None = field(default=None, compare=False, repr=False)
 
 
@@ -557,6 +563,20 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _terminate_then_kill(proc: subprocess.Popen[bytes]) -> None:
+    """SIGTERM to the leader only, a bounded wait for it to end by itself, then the group kill.
+
+    For a tool that forwards the signal to its own child and reports (pr-comment): a SIGKILL
+    would leave that child, which may be in the middle of a write, running on its own.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=TERM_GRACE)
+    if proc.returncode is None:
+        _kill_group(proc)
+
+
 def _reap(proc: subprocess.Popen[bytes]) -> None:
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=_REAP_WAIT)
@@ -695,7 +715,10 @@ def _execute_captured(call: Call) -> Result:
         out, err, err_truncated, failure = _communicate(proc, call, deadline)
     except BaseException:
         if proc.returncode is None:
-            _kill_group(proc)
+            if call.graceful:
+                _terminate_then_kill(proc)
+            else:
+                _kill_group(proc)
             _reap(proc)
         raise
     finally:
@@ -704,7 +727,10 @@ def _execute_captured(call: Call) -> Result:
                 with contextlib.suppress(OSError):
                     pipe.close()
     if failure is not None and proc.returncode is None:
-        _kill_group(proc)
+        if call.graceful:
+            _terminate_then_kill(proc)
+        else:
+            _kill_group(proc)
         _reap(proc)
     return Result(
         call.argv,
@@ -774,6 +800,7 @@ def _call(
     interactive: bool = False,
     allow: frozenset[str] = frozenset(),
     cancel: threading.Event | None = None,
+    graceful: bool = False,
 ) -> Result:
     items = check_argv(argv, allow=allow)
     if timeout is None and not interactive:
@@ -787,6 +814,7 @@ def _call(
             cwd=_check_cwd(cwd),
             max_stdout=_check_max_stdout(max_stdout),
             interactive=interactive,
+            graceful=graceful,
             cancel=cancel,
         )
     )
@@ -829,12 +857,16 @@ def _tool(
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
     cancel: threading.Event | None = None,
+    graceful: bool = False,
 ) -> Result:
     if not cmd:
         raise GatewayRefusal("tool command is empty")
     if isinstance(args, (str, bytes)):
         raise GatewayRefusal("args must be a list of strings")
-    return _call([*cmd, *args], stdin=stdin, timeout=timeout, env=env, cwd=cwd, cancel=cancel)
+    return _call(
+        [*cmd, *args], stdin=stdin, timeout=timeout, env=env, cwd=cwd, cancel=cancel,
+        graceful=graceful,
+    )  # fmt: skip
 
 
 def _word(args: Sequence[str], index: int = 0) -> str:
@@ -903,15 +935,18 @@ def pr_comment(
     stdin: str | bytes | None = None,
     cwd: str | os.PathLike[str] | None = None,
     cancel: threading.Event | None = None,
+    graceful: bool = False,
 ) -> Result:
-    """Run pr-comment: draft check 300 s, review 600 s."""
+    """Run pr-comment: draft check 300 s, review 600 s. ``graceful``: a timeout or cancel sends
+    SIGTERM to pr-comment first and kills its group only after ``TERM_GRACE`` seconds (the
+    default kills at once)."""
     if _word(args) == "draft" and _word(args, 1) == "check":
         timeout = TIMEOUT_PR_COMMENT_CHECK
     elif _word(args) == "review":
         timeout = TIMEOUT_PR_COMMENT_REVIEW
     else:
         raise GatewayRefusal("pr-comment: only 'draft check' and 'review' have a fixed timeout")
-    return _tool(cmd, args, timeout, stdin=stdin, cwd=cwd, cancel=cancel)
+    return _tool(cmd, args, timeout, stdin=stdin, cwd=cwd, cancel=cancel, graceful=graceful)
 
 
 def _timeout_arg(args: Sequence[str]) -> str | None:

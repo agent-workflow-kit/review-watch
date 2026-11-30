@@ -494,12 +494,30 @@ def test_moved_unanchored_and_neutralized_are_listed() -> None:
         neutralized_lines=2,
         markers_removed=1,
         warnings=["body_thread_unresolved"],
-        reanchored_draft={"unanchored": [{"id": "f3", "reason": "file_removed"}]},
+        reanchored_draft={
+            "unanchored": [
+                {
+                    "finding": {"id": "f3", "path": "a.py"},
+                    "head_sha": HEAD,
+                    "reason": "file_removed",
+                }
+            ]
+        },
     )
     text = "\n".join(view(doc))
     assert "f2 (changed)" in text and "f3 (file_removed)" in text
     assert "neutralized: 2 line(s), 1 marker(s), 1 mention(s) (bob)" in text
     assert "warnings: body_thread_unresolved" in text
+
+
+def test_a_malformed_unanchored_entry_does_not_break_the_view() -> None:
+    doc = dry_doc(
+        "x",
+        reanchored_draft={
+            "unanchored": [None, {"finding": "f1", "reason": "x"}, {"reason": "r"}, {"finding": {}}]
+        },
+    )
+    assert view(doc)
 
 
 def test_a_hostile_non_string_field_does_not_break_the_view() -> None:
@@ -508,3 +526,114 @@ def test_a_hostile_non_string_field_does_not_break_the_view() -> None:
     doc["plan"]["bodies"].append("not a dict")
     doc["moved"] = [None, {"id": 1, "reason": ["a"]}]
     assert view(doc)
+
+
+# --- round 1 review: parse_reply robustness ----------------------------------------------------
+
+
+def raw_error(exit_code: int, **err: Any) -> Result:
+    return exited(exit_code, {"error": {"message": "m", **err}})
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        raw_error(12, code="rate_limited", landed=False, retry=["same_command"]),
+        raw_error(12, code="rate_limited", landed=False, retry={"a": 1}),
+        raw_error(12, code=["rate_limited"], landed=False, retry="same_command"),
+        raw_error(2, code={"x": 1}),
+        raw_error(20, code="refused", reason=["stale_head"]),
+        raw_error(12, code="rate_limited", landed=[], retry="same_command"),
+        raw_error(12, code="rate_limited", landed=False, retry="same_command", retry_after=10**400),
+        # booleans only: 1 and 0 are not true and false
+        raw_error(12, code="rate_limited", landed=0, retry="same_command"),
+        raw_error(12, code="quick_action_ran", landed=1, retry="none"),
+        exited(0, ok_doc(already_posted=1)),
+        exited(0, ok_doc(already_posted=0)),
+        exited(0, '{"error": {"code": "rate_limited", "message": "m", "retry_after": 1e999}}'),
+    ],
+)
+def test_a_hostile_error_envelope_is_a_lost_answer_not_a_crash(result: Result) -> None:
+    r = reply(result)
+    assert r.malformed and not r.ok
+    for first in (True, False):
+        assert post.classify(r, first_call=first).kind == "stays"
+
+
+def test_a_warning_is_judged_by_the_pinned_pattern_not_a_length() -> None:
+    long_code = "a" + "b" * 100
+    r = reply(exited(0, ok_doc(warnings=[long_code])))
+    assert r.ok and r.doc is not None and r.doc["warnings"] == [long_code]
+    assert reply(exited(0, ok_doc(warnings=["Bad"]))).malformed
+
+
+@pytest.mark.parametrize("text", ["Infinity", "-Infinity", "NaN", "1e999", "-1e999"])
+def test_a_non_finite_number_in_a_dry_run_is_a_malformed_answer(text: str) -> None:
+    plan = '{"plan_sha256": "' + PLAN + '", "bodies": [{"role": "b", "text": "x", "bytes": '
+    plan += text + "}]}"
+    body = '{"dry_run": true, "plan_sha256": "' + PLAN + '", "plan": ' + plan + "}"
+    assert reply(exited(0, body), dry=True).malformed
+
+
+# --- round 1 review: the (landed, retry) pair of an exit 12 ------------------------------------
+
+_ALLOWED = [
+    ("tool_missing", False, "same_command"),
+    ("network_error", False, "same_command"),
+    ("host_rejected", False, "same_command"),
+    ("host_rejected", False, "none"),
+    ("lower_contract_mismatch", False, "same_command"),
+    ("audit_failed", True, "none"),
+    ("audit_failed", False, "same_command"),
+    ("audit_failed", None, "same_command"),
+    ("audit_failed", False, "none"),
+    ("audit_failed", None, "none"),
+    ("outcome_unknown", None, "same_command"),
+    ("outcome_partial", True, "same_command"),
+    ("outcome_partial", False, "same_command"),
+    ("outcome_partial", False, "new_key"),
+    ("quick_action_ran", True, "none"),
+    ("approved_stale_head", True, "none"),
+]
+_FORBIDDEN = [
+    ("outcome_unknown", False, "same_command"),
+    ("outcome_unknown", True, "none"),
+    ("outcome_unknown", None, "none"),
+    ("tool_missing", True, "none"),
+    ("network_error", True, "none"),
+    ("network_error", None, "same_command"),
+    ("rate_limited", False, "none"),
+    ("rate_limited", False, "new_key"),
+    ("host_rejected", True, "none"),
+    ("host_rejected", False, "new_key"),
+    ("quick_action_ran", False, "same_command"),
+    ("quick_action_ran", True, "same_command"),
+    ("approved_stale_head", None, "none"),
+    ("outcome_partial", None, "same_command"),
+    ("outcome_partial", True, "none"),
+    ("audit_failed", True, "same_command"),
+    ("lower_contract_mismatch", True, "new_key"),
+]
+
+
+@pytest.mark.parametrize(("code", "landed", "retry"), _ALLOWED)
+def test_a_pair_the_contract_allows_is_read(code: str, landed: Any, retry: str) -> None:
+    r = reply(failure(12, code, landed=landed, retry=retry))
+    assert not r.malformed and r.code == code
+
+
+@pytest.mark.parametrize(("code", "landed", "retry"), _FORBIDDEN)
+def test_a_pair_the_contract_forbids_is_a_lost_answer(code: str, landed: Any, retry: str) -> None:
+    r = reply(failure(12, code, landed=landed, retry=retry))
+    assert r.malformed
+    for first in (True, False):
+        assert post.classify(r, first_call=first).kind == "stays"
+
+
+def test_a_first_call_outcome_unknown_with_landed_false_is_not_definitive() -> None:
+    r = reply(failure(12, "outcome_unknown", landed=False, retry="same_command"))
+    assert post.classify(r, first_call=True).kind == "stays"
+
+
+def test_every_documented_code_has_an_allowed_pair() -> None:
+    assert set(post.PAIRS_BY_CODE) == set(post._CODES_BY_EXIT[12])  # pyright: ignore

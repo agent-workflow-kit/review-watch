@@ -1120,6 +1120,82 @@ def test_already_set_cancel_never_starts_the_child(
     assert not marker.exists()
 
 
+# R9b: a graceful call (pr-comment's cancel and timeout) is asked to end before it is killed.
+
+_TERM_CODE = (
+    "import pathlib, signal, sys, time\n"
+    "term = pathlib.Path(sys.argv[1] + '.term')\n"
+    "def handler(*_):\n"
+    "    term.write_text('seen')\n"
+    "    {reaction}\n"
+    "signal.signal(signal.SIGTERM, handler)\n"
+    "pathlib.Path(sys.argv[1]).write_text('ready')\n"
+    "time.sleep(60)\n"
+)
+
+
+def _graceful(tmp_path: Path, reaction: str, *, timeout: float = 60) -> tuple[gateway.Result, Path]:
+    ready = tmp_path / "ready"
+    event = threading.Event()
+
+    def trip() -> None:
+        wait_for_file(ready)
+        event.set()
+
+    t = threading.Thread(target=trip)
+    t.start()
+    r = gateway.pr_comment(
+        [PY, "-c", _TERM_CODE.format(reaction=reaction), str(ready)],
+        ["review"],
+        cancel=event,
+        graceful=True,
+    )
+    t.join(10)
+    return r, ready
+
+
+def test_a_graceful_cancel_sends_sigterm_first_and_lets_the_child_report(tmp_path: Path) -> None:
+    r, ready = _graceful(tmp_path, "sys.exit(12)")
+    assert r.outcome is Outcome.CANCELLED
+    assert r.returncode == 12  # it ended by itself, not by SIGKILL
+    assert Path(str(ready) + ".term").read_text() == "seen"
+
+
+def test_a_graceful_cancel_kills_a_child_that_ignores_sigterm_after_the_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gateway, "TERM_GRACE", 0.5)
+    start = time.monotonic()
+    r, ready = _graceful(tmp_path, "pass")
+    assert r.outcome is Outcome.CANCELLED and r.returncode == -signal.SIGKILL
+    assert Path(str(ready) + ".term").read_text() == "seen"
+    assert time.monotonic() - start < 20
+
+
+def test_a_non_graceful_cancel_still_kills_at_once(tmp_path: Path) -> None:
+    ready = tmp_path / "ready"
+    event = threading.Event()
+    t = threading.Thread(target=lambda: (wait_for_file(ready), event.set()))
+    t.start()
+    r = gateway.pr_comment(
+        [PY, "-c", _TERM_CODE.format(reaction="sys.exit(12)"), str(ready)], ["review"], cancel=event
+    )
+    t.join(10)
+    assert r.outcome is Outcome.CANCELLED and r.returncode == -signal.SIGKILL
+    assert not Path(str(ready) + ".term").exists()
+
+
+def test_a_graceful_timeout_is_asked_to_end_first_too(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr(gateway, "TIMEOUT_PR_COMMENT_REVIEW", 1.0)
+    ready = tmp_path / "ready"
+    r = gateway.pr_comment(
+        [PY, "-c", _TERM_CODE.format(reaction="sys.exit(12)"), str(ready)],
+        ["review"],
+        graceful=True,
+    )
+    assert r.outcome is Outcome.TIMEOUT and r.returncode == 12
+
+
 # R11: validation.
 
 
