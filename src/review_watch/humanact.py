@@ -404,7 +404,19 @@ def reject_command(ctx: Context) -> CommandResult:
             raise
         # The ending is committed: from here the outcome is ``ok``. A cancel that fails stays
         # recorded for ``poll``'s settlement and shows as a warning.
-        settled = _settle(ctx, store, ended)
+        try:
+            settled = _settle(ctx, store, ended)
+        except BaseException:  # an interrupt: the audit still gets its outcome, then it propagates
+            _finish(
+                attempt,
+                {
+                    "status": "ok" if ended is not None else "noop",
+                    "exit_code": 0,
+                    "run_canceled": False,
+                    "job_resolved": False,
+                },
+            )
+            raise
         warnings = _settlement_warnings(ended, settled)
         warnings += _finish(
             attempt,

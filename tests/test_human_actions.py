@@ -902,6 +902,30 @@ def test_a_cancel_that_raises_after_the_commit_is_audited_ok_and_stays_pending(
     assert w.rid in pending
 
 
+def test_an_interrupt_during_the_settle_still_completes_the_audit(
+    w: PEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch.staleness import Closer
+
+    running_with_run(w)
+
+    def interrupt(self: Any, round_id: str) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Closer, "settle_round", interrupt)
+    code, _out, _err = w.cli("reject", w.rid, "--actor", HUMAN, "--yes", "--json")
+    assert code == 130  # the interrupt propagated to main's handler, not swallowed as ok
+    assert state_of(w)[1] == "rejected"
+    assert w.audit()[-1]["result"]["status"] == "ok"
+    with Store.open(w.root) as s:
+        pending = json.loads(
+            s.conn.execute(
+                "SELECT value FROM meta WHERE key = 'closure_cancel_pending'"
+            ).fetchone()[0]
+        )
+    assert w.rid in pending
+
+
 def test_a_damaged_post_intent_waits_from_the_round_update_then_allows_reject(w: PEnv) -> None:
     set_round(w, "posting", post_intent="not json", updated_at=OLD)
     code, body = act(w, "reject", w.rid)
