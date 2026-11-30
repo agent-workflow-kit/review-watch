@@ -82,6 +82,13 @@ VALID = {
 }
 
 
+@pytest.fixture(autouse=True)
+def browse_is_the_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These frame tests use ``browse`` as the stub command: it needs a terminal and the extra in
+    real life (tests/test_tui.py); here only the frame is under test."""
+    monkeypatch.setitem(cli.HANDLERS, "browse", cli.not_implemented)
+
+
 @pytest.fixture
 def config_file(tmp_path: Path) -> Path:
     path = tmp_path / "config.yaml"

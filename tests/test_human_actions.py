@@ -469,9 +469,10 @@ def test_a_pr_closed_round_cannot_be_rejected_any_more(w: PEnv) -> None:
     assert (code, err(body)) == (20, ("refused", "item_closed"))
 
 
-def test_a_per_invocation_hook_is_refused_by_reject(w: PEnv) -> None:
+def test_a_per_invocation_post_hook_is_taken_by_reject(w: PEnv) -> None:
     code, body = act(w, "reject", w.rid, "--hook", "post-attention=true")
-    assert code == 2 and state_of(w)[1] == "drafted"
+    assert code == 0, body
+    assert state_of(w)[1] == "rejected"
 
 
 # --- rerun ------------------------------------------------------------------------------------

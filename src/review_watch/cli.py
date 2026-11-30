@@ -36,11 +36,12 @@ from typing import Any, Final, NoReturn
 
 from . import __version__
 from .command import CommandResult, Context, Handler
-from .config import load_config
+from .config import LoadedConfig, load_config
 from .cron import cron_command
 from .edit import edit_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .export import export_command
+from .hooks import with_flag_hooks
 from .humanact import reject_command, rerun_command, resume_command
 from .poll import poll_command
 from .post import accept_command
@@ -49,6 +50,7 @@ from .readcmds import list_command, logs_command, show_command, status_command
 from .render import PROG, Output
 from .sanitize import is_valid_id
 from .store import MAX_LIST_LIMIT
+from .tui import browse_command
 
 DESCRIPTION = "Run reviews on incoming review requests unattended, as drafts you accept."
 SIGTERM_EXIT = 143
@@ -441,14 +443,14 @@ HANDLERS["show"] = show_command
 HANDLERS["status"] = status_command
 HANDLERS["logs"] = logs_command
 HANDLERS["edit"] = edit_command
-HANDLERS["accept"] = accept_command
+HANDLERS["accept"] = with_flag_hooks(accept_command, pre_round=False)
 # Registration: one line per command, added by the issue that owns it (import above, line here).
-HANDLERS["reject"] = reject_command
-HANDLERS["rerun"] = rerun_command
-HANDLERS["resume"] = resume_command
+HANDLERS["reject"] = with_flag_hooks(reject_command, pre_round=False)
+HANDLERS["rerun"] = with_flag_hooks(rerun_command, pre_round=True)
+HANDLERS["resume"] = with_flag_hooks(resume_command, pre_round=True)
 HANDLERS["export"] = export_command
 HANDLERS["prune"] = prune_command
-#   HANDLERS["browse"] = browse_command    # TODO(#36)
+HANDLERS["browse"] = browse_command
 # The store's errors are already mapped (errors.py). Handlers open the store themselves.
 # poll: the full cycle and its --no-start preview (poll.py).
 
@@ -582,6 +584,26 @@ def _fail_with(out: Output, exc: BaseException) -> int:
         with contextlib.suppress(Exception):
             out.debug(f"internal error at {safe_line(_where(exc.__traceback__), 256)}")
     return err.exit_code
+
+
+def invoke(argv: Sequence[str], config: LoadedConfig, out: Output) -> CommandResult:
+    """Run one command in this process with its own parse, flag rules and handler (the TUI's way
+    in: the same code path as the command line, with the already loaded ``config``).
+
+    Raises :class:`CliError` (or what the handler raises); never prints the result itself.
+    """
+    try:
+        args = build_parser(out).parse_args(list(argv))
+    except _Usage as problem:
+        raise usage_error(str(problem)) from None
+    except _Exit:
+        raise usage_error("not a runnable command") from None
+    out.configure(json_mode=args.json, quiet=args.quiet, verbose=args.verbose)
+    _check_flag_rules(args)
+    result = HANDLERS[args.command](_context(args, config, out))
+    if not isinstance(result, CommandResult):
+        raise TypeError("a handler must return a CommandResult")
+    return result
 
 
 def _run(argv: list[str], out: Output) -> int:

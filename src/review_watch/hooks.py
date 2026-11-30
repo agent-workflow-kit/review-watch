@@ -70,13 +70,15 @@ import re
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from . import gateway, noticetext
+from .command import CommandResult, Context, Handler
+from .errors import usage_error
 from .items import ItemRow, Items
 from .leases import HEARTBEAT_SECONDS, Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
 from .log import LogWriter
@@ -87,6 +89,7 @@ from .store import (
     Store,
     StoreError,
     StoreInputError,
+    capture_outbox,
     check_ts,
     format_utc,
 )
@@ -936,6 +939,7 @@ class OutboxDeliverer:
         monotonic: Callable[[], float] = time.monotonic,
         scan: int = 500,
         templates: Mapping[str, str] | None = None,
+        only: Collection[str] | None = None,
     ) -> None:
         if not (_is_int(batch, 1, 1000) and _is_int(max_attempts, 1, 100) and _is_int(scan, 1)):
             raise StoreInputError("batch, max_attempts and scan must be positive integers")
@@ -952,6 +956,7 @@ class OutboxDeliverer:
         self.deadline = deadline
         self.monotonic = monotonic
         self.scan = scan
+        self.only = None if only is None else frozenset(only)  # event ids; None: every row
         self.cancel = threading.Event()
         try:
             self.templates = {
@@ -1072,6 +1077,8 @@ class OutboxDeliverer:
             now = _parse_stamp(self.store.now())
             taken = 0
             for row in self._rows():
+                if self.only is not None and row.event_id not in self.only:
+                    continue
                 if taken >= self.batch or self.cancel.is_set():
                     break
                 if self.deadline is not None and self.monotonic() - started >= self.deadline:
@@ -1217,3 +1224,75 @@ class OutboxDeliverer:
         self.store.mark_outbox_delivered(row.event_id)
         self.recorder.warning("hook_" + code, row.hook)
         report.dead += 1
+
+
+# --- per-invocation ``--hook`` entries -------------------------------------------------------
+
+_FLAG_WARNING_LOCKED: Final = "flag_hooks_not_run"
+_FLAG_WARNING_FAILED: Final = "flag_hooks_failed"
+
+
+def deliver_invocation(ctx: Context, event_ids: Sequence[str]) -> list[str]:
+    """Deliver the outbox rows one command queued to the configured hooks and its ``--hook``
+    entries, synchronously, before the command returns; returns warning codes (never raises).
+
+    Only ``event_ids`` are touched (rows other processes queued are left to ``poll``). A flag
+    entry exists for this call only: when the pass cannot take the outbox lease (``poll`` is
+    delivering) or the command dies first, the rows stay queued and ``poll`` delivers them to
+    the configured hooks alone (at least once; the flag entries are not retried).
+    """
+    if not event_ids:
+        return []
+    try:
+        hook_set = build_hook_set(ctx.config.settings.hooks, ctx.hooks)
+        with Store.open() as store:
+            deliverer = OutboxDeliverer(
+                store,
+                Leases(store),
+                hook_set,
+                recorder=HookRecorder(store, LogWriter(store.root)),
+                templates=ctx.config.settings.templates.by_hook(),
+                only=event_ids,
+            )
+            report = deliverer.run()
+    except Exception:  # a notification must never change what the command did
+        return [_FLAG_WARNING_FAILED]
+    return [_FLAG_WARNING_LOCKED] if report.locked else []
+
+
+def with_flag_hooks(handler: Handler, *, pre_round: bool) -> Handler:
+    """Wrap a human action so its ``--hook`` entries are delivered (interface: global flags).
+
+    ``pre-round`` entries are the handler's own business (``pre_round``: it runs them; otherwise
+    the name is refused so it is never silently dropped). Every other name is delivered for the
+    rows the command queued, also when the command then fails (a stale head still queues its
+    ``post-attention``). The command's exit code never depends on a hook.
+    """
+
+    def run(ctx: Context) -> CommandResult:
+        names = {name for name, _ in ctx.hooks}
+        for _name, text in ctx.hooks:  # a bad entry is a usage error before anything changes
+            try:
+                check_command(text, flag=True)
+            except HookConfigError as error:
+                raise usage_error(f"--hook: {error}", reason="usage") from error
+        if "pre-round" in names and not pre_round:
+            raise usage_error(
+                f"--hook pre-round is not used by {ctx.command}: it runs before a round exists",
+                reason="usage",
+            )
+        if not names - {"pre-round"}:
+            return handler(ctx)
+        with capture_outbox() as queued:
+            try:
+                result = handler(ctx)
+            except Exception:
+                deliver_invocation(ctx, list(queued))
+                raise
+        warnings = deliver_invocation(ctx, list(queued))
+        if not warnings:
+            return result
+        return CommandResult(result.data, [*result.lines, *(f"warning: {w}" for w in warnings)])
+
+    run.__name__ = getattr(handler, "__name__", "handler")
+    return run
