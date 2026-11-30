@@ -14,7 +14,7 @@ L3 (workflow). It works fully standalone at a terminal; Linux, WSL and macOS.
 
 ## What it does
 
-- Finds the PRs that ask you to review them by name (team-level requests are ignored) on the hosts you list, and records each request as an item. It skips draft PRs, bot-authored PRs, your own PRs, PRs you already reviewed, and PRs whose author is not a member, collaborator or trusted author (unless `start.external_authors: review`). Skipped items are kept with their reason, and a human `rerun` starts one.
+- Finds the PRs that ask you to review them by name (team-level requests are ignored) on the hosts you list, and records each request as an item. It skips draft PRs, bot-authored PRs, your own PRs, PRs you already reviewed, and PRs whose author is not a member, collaborator or trusted author (unless `start.external_authors: review`). Skipped items are kept with their reason (`draft`, `already_reviewed`, `author_external`, `author_rule` for a per-author rule, `hook_veto` for a `pre-round` veto, and the permanent `bot_author`, `bot_unknown` and `own_pr`), and a human `rerun` starts one, except the permanent skips: `rerun` refuses those with exit 20 `not_rerunnable`.
 - Starts a review for each new request through review-run (a jobsctl job, or `review-run run --no-wait` under an internal cap). `poll` never waits for a review.
 - Copies each finished review into an editable draft (`edit` keeps revisions), marks it stale when the PR head moves, and posts it through pr-comment when you `accept` (with `--reanchor` for a moved head). Every post shows pr-comment's exact plan first.
 - Computes a deterministic risk tier from PR facts; model output can only raise it.
@@ -31,7 +31,7 @@ L3 (workflow). It works fully standalone at a terminal; Linux, WSL and macOS.
 | `jobsctl` | the review job queue (optional) | 0.36.x |
 | `gatectl` | policies for automatic posting (optional; without it nothing is automatic) | 0.34.x |
 
-review-watch accepts any patch release of these minor versions. An older or newer minor is refused (exit 12, `tool_too_old`) even if it might work, because the schemas it was tested against are pinned to those minors. On Linux and WSL, review-run needs bubblewrap and socat for its sandbox. A missing required tool exits 12 with its install command. Credentials belong to forgectl; review-watch reads none.
+Only `forgectl`, `review-run` and `pr-comment` are checked at run time, and review-watch accepts any patch release of the minor listed. An older or newer minor is refused (`tool_too_old`) even if it might work, because the schemas it was tested against are pinned to those minors. A missing or too-old `forgectl` makes `poll` exit 12 (`tool_missing`, naming the tool, or `tool_too_old`). A missing or too-old `review-run` blocks the launches of that cycle, and a missing or too-old `pr-comment` blocks automatic posts (it is checked when automatic posting is on); `poll` still discovers and finalizes and exits 0. `jobsctl` and `gatectl` are not version-checked: the listed minors are the releases the tests ran against. On Linux and WSL, review-run needs bubblewrap and socat for its sandbox. Credentials belong to forgectl; review-watch reads none.
 
 ## Install
 
@@ -47,7 +47,7 @@ uv tool install 'review-watch[tui]'
 pip install 'review-watch[tui]'
 ```
 
-Without the extra, `browse` exits 12 with `tool_missing`; every other command works.
+Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first); without the extra it exits 12 with `tool_missing`; every other command works.
 
 ## Quickstart
 
@@ -102,14 +102,14 @@ Without the extra, `browse` exits 12 with `tool_missing`; every other command wo
    review-watch resume rw-abcd2345 --prompt-file answer.txt
    ```
 
-   `reject` ends the round (and rejects the item). `rerun` creates another round at the PR's current head (`--force` skips the per-PR round cap). `resume` answers an escalation: a review session that asked a question needs `--prompt-file`; a held round is released without one. `rerun` and `resume` only change state: `poll` is the only command that launches a review.
+   `reject` ends the round (and rejects the item). `rerun` creates another round at the PR's current head (`--force` skips the per-PR round cap); it refuses a bot's or your own PR (exit 20 `not_rerunnable`). `resume` answers an escalation: a review session that asked a question needs `--prompt-file`; a held round is released without one. `rerun` and `resume` only change state: `poll` is the only command that launches a review.
 7. Run `poll` on a schedule (next section).
 
 `accept`, `edit`, `reject`, `rerun` and `resume` are human-only: without a terminal they need an explicit `--actor human:<name>`, and the ones that ask for confirmation need `--yes` or a terminal (otherwise exit 13). Every command that prints data takes `--json`. `--dry-run` previews `accept`, `reject`, `rerun`, `resume`, `cron` and `prune`.
 
 ### Browse
 
-`review-watch browse` is a terminal UI over the same actions: a list of items sorted by need on the left, the selected round (tier and reasons, verdict, severity counts, gate decision, findings by file) on the right. It needs the `tui` extra (see [Install](#install)) and a terminal on stdin and stdout.
+`review-watch browse` is a terminal UI over the same actions: a list of items sorted by need on the left, the selected round (tier and reasons, verdict, severity counts, gate decision, findings by file) on the right. It needs the `tui` extra (see [Install](#install)) and a terminal on stdin and stdout (without one it exits 2 `usage`, before the extra is even looked for).
 
 | Key | Action |
 |---|---|
@@ -159,7 +159,7 @@ PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 Notes:
 
 - Cron has a minimal environment. The block carries a `PATH` (the directories of your configured sibling tools, then `~/.local/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`) and `XDG_CONFIG_HOME` and `XDG_STATE_HOME` when they are set at install time. Keep the sibling tools on that `PATH`, or set absolute `forgectl_cmd`, `review_run_cmd`, `pr_comment_cmd`, `gatectl_cmd` and `jobsctl_cmd` in the config.
-- Tokens that `gh` or `glab` need are not in cron's environment. Set `cron.env_file` to a file (absolute path, or starting with `~/`) that exports them; the cron line sources it before `poll`.
+- Tokens that `gh` or `glab` need are not in cron's environment. Set `cron.env_file` to a file (absolute path, or starting with `~/`) that exports them; the cron line sources it before `poll`. It holds secrets and is run as shell: it must be owned by you, mode 0600, and writable by nobody else.
 - Run `review-run cron install` too: review-run's `reconcile` applies the expiry of escalated runs.
 - Do not hand-edit the block. A block that was edited, nested or lacks its end line is refused, and nothing is written; fix it with `crontab -e`.
 - Run `cron install` and `cron uninstall` one at a time: crontab has no compare-and-swap.
@@ -167,7 +167,11 @@ Notes:
 
 ### An early poll from another trigger
 
-`poll` is safe to start from any trigger, because only one cycle runs at a time. A hook of another tool that fires when something changes (for example one of [pr-watch](https://github.com/agent-workflow-kit/pr-watch)'s hooks) can run `review-watch poll --quiet` to look sooner than the next cron tick. This is a recipe, not a built-in feature: review-watch does not know who calls it, and the hook runs in the other tool's environment (a clean one, for pr-watch), so give it an absolute path to `review-watch` and make sure the variables it needs (`HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`) reach it. Keep the cron entry; the early poll only shortens the wait.
+`poll` is safe to start from any trigger, because only one cycle runs at a time. A hook of another tool that fires when something changes (for example one of [pr-watch](https://github.com/agent-workflow-kit/pr-watch)'s hooks) can run `review-watch poll --quiet` to look sooner than the next cron tick. This is a recipe, not a built-in feature: review-watch does not know who calls it.
+
+pr-watch's hooks run in a clean environment: `PATH`, `HOME`, `LANG`, `TERM`, `XDG_*`, `PR_WATCH_*` and the names in its `env_allow` list. Forge tokens are not there, so the hook command must source the same env file itself and use absolute paths, for example `sh -c '. /home/you/.config/review-watch/env && exec /home/you/.local/bin/review-watch poll --quiet'`. Never put tokens in pr-watch's `env_allow`.
+
+Know the limits, from pr-watch's interface (0.34): a hook's timeout is 1 to 600 seconds (default 30; a `--hook` entry is fixed at 30), and at the timeout pr-watch sends SIGTERM to the hook's process group and SIGKILL 5 seconds later. That is far below review-watch's "`poll.deadline` plus 30 minutes" rule, so a pr-watch hook can kill a poll in the middle of a cycle. Leases make that safe (the next poll picks up), but the work is wasted. Set `timeout: 600` and `async: true`, and do not rely on the early poll finishing a long cycle. An `async` hook also holds pr-watch's own poll until its hook pool drains. Keep the cron entry: it does the real work, and the early poll only shortens the wait. A dedicated 1.x command (issue #41) will replace this recipe.
 
 ## Configuration
 
@@ -190,7 +194,7 @@ Four hooks, run with `sh -c`, the JSON payload on stdin, and a 30 second default
 | `post-attention` | something needs a human; one hook with a `reason`: `escalated`, `stale`, `failed`, `round_limit`, `daily_limit`, `poll_failed`, `submit_failed`, `post_failed` | no |
 | `post-post` | a review was posted | no |
 
-Payloads carry ids, shas, counts and enums, never PR text, titles, draft bodies or model text. Post hooks are delivered at least once: deduplicate by `event_id`. A hook's failure never changes a command's exit code, and a failed delivery is retried with backoff. The schemas are in [`schemas/hooks/`](schemas/hooks/). A `post-attention` payload looks like this:
+Payloads carry ids, shas, counts and enums, never PR text, titles, draft bodies or model text. Post hooks are delivered at least once: deduplicate by `event_id`. A post hook's failure never changes a command's exit code, and a failed delivery is retried with backoff. The schemas are in [`schemas/hooks/`](schemas/hooks/). A `post-attention` payload looks like this:
 
 <!-- check: hook post-attention -->
 
@@ -263,22 +267,22 @@ templates:
 
 hooks:
   post-draft:
-    - cmd: "sh ~/.config/review-watch/hooks/notify.sh"
+    - cmd: "sh /home/you/.config/review-watch/hooks/notify.sh"
       timeout: 30
   post-attention:
-    - cmd: "sh ~/.config/review-watch/hooks/notify.sh"
+    - cmd: "sh /home/you/.config/review-watch/hooks/notify.sh"
       timeout: 30
   pre-round:
-    - cmd: "sh ~/.config/review-watch/hooks/pre-round-escalate-tier3.sh"
+    - cmd: "sh /home/you/.config/review-watch/hooks/pre-round-escalate-tier3.sh"
       timeout: 30
 ```
 
-The two scripts are in [`examples/hooks/`](examples/hooks/): [`notify.sh`](examples/hooks/notify.sh) shows the `text` field with `notify-send` (or prints it to stderr), and [`pre-round-escalate-tier3.sh`](examples/hooks/pre-round-escalate-tier3.sh) exits 13 for tier 3. They are examples: read them before you use them. They need `jq`, and they are exercised by the test suite with a fake `notify-send`.
+Replace `/home/you` with your home directory: a hook command is run by `sh -c`, and the interface does not promise that `~` expands. The two scripts are in [`examples/hooks/`](examples/hooks/): [`notify.sh`](examples/hooks/notify.sh) shows the `text` field with `notify-send` (or prints it to stderr), and [`pre-round-escalate-tier3.sh`](examples/hooks/pre-round-escalate-tier3.sh) exits 13 for tier 3. They are examples: read them before you use them. They need `jq`, and they are exercised by the test suite with a fake `notify-send`.
 
 A hook command may not name `tmux`, `crontab`, `ssh-add` or `launchctl` in command position, and a command word that is a bare variable expansion (`"$@"`, `$X`) is refused. To add a hook for a single call, use `--hook <name>=<cmd>` (`poll`, `accept`, `reject`, `rerun`, `resume`; before or after the command): it runs once, in that call only, synchronously, for the rows that call queued, together with the configured entries:
 
 ```sh
-review-watch accept rw-abcd2345 --hook post-post='sh ~/.config/review-watch/hooks/notify.sh'
+review-watch accept rw-abcd2345 --hook post-post='sh /home/you/.config/review-watch/hooks/notify.sh'
 ```
 
 ## Risk tiers
@@ -315,7 +319,7 @@ The safety model has three independent layers, and every one must say yes:
 
 Automatic approval is stricter still, and is off unless you also set `auto_approve.enabled`. It needs the PR author's `<host>:<account id>` in the global `auto_approve.trusted_author_ids`, every changed path to match the repo's `auto_approve.paths` (anchored globs, each containing a `/`; empty means never), a review verdict of `approve` with no blocker or major findings, tier 0, and enforced `allow` from both the post and the approve gate.
 
-**pr-comment must allow it too.** An approving action by an automatic actor is refused by pr-comment unless its own config sets `allow_auto_approve: true` for the repo (global or `repos.<id>`; the default is `false`, and it cannot be set from the environment). review-watch adds `--approve` only when both gates are enforced `allow`; with `allow_auto_approve` still `false`, pr-comment's dry run exits 20, so that automatic post does not happen at all: nothing is posted or approved, the draft waits for you, and one `auto_post_dry_run_failed` warning is logged. If automatic approval never seems to trigger, check this setting first. Set it deliberately, per repo, in pr-comment's config:
+**pr-comment must allow it too.** An approving action by an automatic actor is refused by pr-comment unless its own config sets `allow_auto_approve: true` for the repo (global or `repos.<id>`; the default is `false`, and it cannot be set from the environment). review-watch adds `--approve` only when both gates are enforced `allow`; with `allow_auto_approve` still `false`, pr-comment's dry run exits 20 (`auto_approve_disabled`), so that automatic post does not happen at all: nothing is posted or approved, the draft waits for you, and one `auto_post_dry_run_failed` warning is logged. If automatic approval never seems to trigger, check this setting first. Set it deliberately, per repo, in pr-comment's config:
 
 ```yaml
 # ~/.config/pr-comment/config.yaml (pr-comment's file, not review-watch's)
@@ -371,7 +375,7 @@ Start with `review-watch status` (counts, the last poll, rounds waiting and why)
 
 The full table and the error reasons are in [`docs/interface.md`](docs/interface.md#exit-codes).
 
-- **Nothing happens on `poll`.** `hosts` must name the hosts to watch, and forgectl must be logged in to them. `poll --no-start` and `status` show what was discovered and why items were skipped (`draft`, `already_reviewed`, `own_pr`, `bot_author`, `author_external`, and others). Skipped items appear in `list` only with `--all`.
+- **Nothing happens on `poll`.** `hosts` must name the hosts to watch, and forgectl must be logged in to them. `poll --no-start` and `status` show what was discovered and why items were skipped (`draft`, `already_reviewed`, `own_pr`, `bot_author`, `author_rule`, `author_external`, `hook_veto`, and others). Skipped items appear in `list` only with `--all`.
 - **A review is started but nothing is drafted.** `show <id>` prints the round's state, run id and failure. A round that asked a question is `escalated`: answer with `resume <id> --prompt-file F`.
 - **`accept` exits 13.** There is no terminal and no `--yes`. Run it in a terminal, or pass `--yes --actor human:<name>` after reading `--dry-run`.
 - **`accept` exits 20 `stale_head`.** The PR moved after the draft. Use `accept --reanchor`, or `rerun`.

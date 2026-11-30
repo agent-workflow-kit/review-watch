@@ -118,20 +118,47 @@ def test_readme_cron_block_is_what_cron_install_writes() -> None:
 # --- shell blocks parse with the real parser -------------------------------------------
 
 
-def command_lines() -> list[list[str]]:
+_PLACEHOLDER = re.compile(r"<[a-z-]+>")
+_ABS_CALL = re.compile(r"(?<=\s)/[\w./-]*/review-watch\s+([^'\"`\n]+)")
+
+
+def _argv(line: str) -> list[str]:
+    return shlex.split(_PLACEHOLDER.sub("rw-abcd2345", line))
+
+
+def shell_command_lines() -> list[list[str]]:
+    """`review-watch ...` lines of the sh blocks (a backslash continuation joins its lines)."""
     out: list[list[str]] = []
     for block in shell_blocks():
-        for raw in block.splitlines():
-            line = raw.strip()
+        for line in block.replace("\\\n", " ").splitlines():
+            line = line.strip()
             if line.startswith("review-watch "):
-                out.append(shlex.split(line)[1:])
+                out.append(_argv(line)[1:])
     return out
 
 
+def inline_command_lines(readme: str = README) -> list[list[str]]:
+    """Inline code spans that start with `review-watch `, and absolute-path calls in any span."""
+    stripped = _FENCE.sub("", readme)
+    out: list[list[str]] = []
+    for span in re.findall(r"`([^`\n]+)`", stripped):
+        if span.startswith("review-watch ") and not span.startswith("review-watch["):
+            out.append(_argv(span)[1:])
+        else:
+            out.extend(_argv(m[1].strip()) for m in _ABS_CALL.finditer(" " + span))
+    return out
+
+
+def command_lines() -> list[list[str]]:
+    return shell_command_lines() + inline_command_lines()
+
+
 def test_every_readme_command_parses() -> None:
-    lines = command_lines()
-    assert len(lines) >= 20
-    for argv in lines:
+    # the floors are the counts at the time of writing; a dropped extraction (a regex that
+    # stops matching) shows up as a smaller count
+    assert len(shell_command_lines()) >= 22
+    assert len(inline_command_lines()) >= 6
+    for argv in command_lines():
         parser = build_parser(Output(io.StringIO(), io.StringIO(), {}))
         try:
             parser.parse_args(argv)
@@ -139,6 +166,20 @@ def test_every_readme_command_parses() -> None:
             raise AssertionError(
                 f"README command does not parse: review-watch {argv}: {exc}"
             ) from exc
+
+
+def test_a_continued_line_and_an_absolute_call_are_extracted() -> None:
+    assert _argv("review-watch accept rw-x --dry-run") == [
+        "review-watch",
+        "accept",
+        "rw-x",
+        "--dry-run",
+    ]
+    text = "run `sh -c '. /e && exec /home/you/bin/review-watch poll --quiet'` now"
+    assert inline_command_lines(text) == [["poll", "--quiet"]]
+    assert inline_command_lines("`review-watch logs <id> --run`") == [
+        ["logs", "rw-abcd2345", "--run"]
+    ]
 
 
 def test_a_wrong_flag_would_be_caught() -> None:
@@ -150,11 +191,6 @@ def test_a_wrong_flag_would_be_caught() -> None:
 def test_every_command_has_an_example_in_a_shell_block() -> None:
     used = {next(w for w in argv if not w.startswith("-")) for argv in command_lines()}
     assert set(COMMANDS) <= used, set(COMMANDS) - used
-
-
-def test_readme_lists_every_command_in_the_commands_table() -> None:
-    for name in COMMANDS:
-        assert f"review-watch {name}" in README, name
 
 
 # --- pins, exit codes, keys ------------------------------------------------------------
@@ -176,13 +212,71 @@ def test_pinned_sibling_versions_match_the_pins() -> None:
         assert version == f"{major}.{minor}", tool
 
 
-def test_readme_exit_codes_are_in_the_interface() -> None:
-    interface = dict(re.findall(r"^\| (\d+) \| (.+?) \|$", INTERFACE, re.MULTILINE))
-    section = README.split("## Troubleshooting", 1)[1].split("The full table", 1)[0]
-    readme = re.findall(r"^\| (\d+) \| ([^|]+) \|", section, re.MULTILINE)
-    assert {code for code, _ in readme} == {"0", "2", "10", "11", "12", "13", "20", "21"}
-    for code, _ in readme:
+_REASON = re.compile(r"^(?:[a-z]+(?:_[a-z]+)+|pre-round)$")
+
+
+def interface_exit_rows() -> dict[str, str]:
+    section = INTERFACE.split("## Exit codes", 1)[1].split("## Output by exit code", 1)[0]
+    rows: dict[str, str] = {}
+    for code, text in re.findall(r"^\| (\d+) \| (.+?) \|$", section, re.MULTILINE):
+        rows.setdefault(code, text)  # the first table; later tables key on a code too
+    return rows
+
+
+def readme_exit_rows(readme: str = README) -> dict[str, tuple[str, str]]:
+    section = readme.split("## Troubleshooting", 1)[1].split("The full table", 1)[0]
+    rows = re.findall(r"^\| (\d+) \| ([^|]+) \| ([^|]+) \|$", section, re.MULTILINE)
+    return {code: (meaning, cause) for code, meaning, cause in rows}
+
+
+def check_exit_rows(readme: str) -> None:
+    interface = interface_exit_rows()
+    # the exit 20 reasons are listed in a paragraph of their own, not in the table row
+    refusals = INTERFACE.split("Refusal reasons (exit 20):", 1)[1].split("\n", 1)[0]
+    rows = readme_exit_rows(readme)
+    assert set(rows) == {"0", "2", "10", "11", "12", "13", "20", "21"}
+    for code, (meaning, cause) in rows.items():
         assert code in interface, code
+        normative = interface[code] + (refusals if code == "20" else "")
+        # the meaning's first word names the same condition as the interface row
+        assert meaning.split()[0].strip("`") == interface[code].split()[0].strip("`"), (
+            code,
+            meaning,
+        )
+        tokens = [x for x in re.findall(r"`([^`]+)`", meaning + " " + cause) if _REASON.match(x)]
+        for token in tokens:
+            assert f"`{token}`" in normative, (code, token)
+    # the reasons a reader acts on are under the right code
+    assert "`tool_missing`" in rows["12"][1] and "`tool_too_old`" in rows["12"][1]
+    assert "`stale_head`" in rows["20"][1]
+
+
+def test_readme_exit_codes_are_in_the_interface() -> None:
+    check_exit_rows(README)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (
+            "| 12 | failed for a reportable reason | `tool_missing`",
+            "| 13 | failed for a reportable reason | `tool_missing`",
+        ),
+        (
+            "| 20 | refused, with a `reason` | `stale_head`",
+            "| 20 | refused, with a `reason` | `stale_headx`",
+        ),
+        ("| 13 | needs a human |", "| 13 | refused |"),
+        (
+            "`state_unsafe`, `all_hosts_failed` |",
+            "`state_unsafe`, `all_hosts_failed`, `no_such_reason` |",
+        ),
+    ],
+)
+def test_a_drifting_exit_row_would_be_caught(old: str, new: str) -> None:
+    assert old in README
+    with pytest.raises(AssertionError):
+        check_exit_rows(README.replace(old, new))
 
 
 def test_browse_keys_match_the_interface() -> None:
@@ -218,20 +312,198 @@ def test_install_documents_the_tui_extra() -> None:
 
 
 def test_the_allow_auto_approve_gotcha_is_documented() -> None:
-    assert "allow_auto_approve" in README
-    assert "auto_post_dry_run_failed" in README
-    assert "allow_auto_approve" in INTERFACE  # the claim has a normative source
+    para = next(
+        p for p in README.split("\n\n") if p.startswith("**pr-comment must allow it too.**")
+    )
+    claims = [
+        "allow_auto_approve",
+        "auto_post_dry_run_failed",
+        "auto_approve_disabled",
+        "exits 20",
+        "both gates are enforced `allow`",
+    ]
+    for claim in claims:
+        assert claim in para, claim
+    # each claim has a normative source in the interface
+    for source in (
+        "`allow_auto_approve: true`",
+        "`auto_post_dry_run_failed`",
+        "`auto_approve_disabled`",
+        "If only the post gate allowed, the review is posted without `--approve`",
+        "one `pr-comment review --dry-run`",
+    ):
+        assert source in INTERFACE, source
+
+
+# --- prose facts: hooks, reasons, defaults, keys ---------------------------------------
+
+
+def _ticks(text: str) -> set[str]:
+    return set(re.findall(r"`([^`\n]+)`", _FENCE.sub("", text)))
+
+
+def _table_first_column(markdown: str, heading: str) -> set[str]:
+    section = markdown.split(heading, 1)[1]
+    section = re.split(r"^#{1,3} ", section, maxsplit=1, flags=re.MULTILINE)[0]
+    return set(re.findall(r"^\| `([a-z_-]+)` \|", section, re.MULTILINE))
+
+
+def check_hook_names(readme: str) -> None:
+    section = readme.split("## Hooks and notifications", 1)[1].split("### Notification", 1)[0]
+    names = set(re.findall(r"^\| `([a-z-]+)` \|", section, re.MULTILINE))
+    stems = {q.stem for q in (ROOT / "schemas" / "hooks").glob("*.json")}
+    assert "post-attention" in names
+    assert names == stems
+    assert "`--hook <name>=<cmd>`" in readme
+
+
+def check_attention_reasons(readme: str) -> None:
+    row = next(r for r in readme.splitlines() if r.startswith("| `post-attention` |"))
+    readme_reasons = _ticks(row.split("`reason`:", 1)[1])
+    interface = _table_first_column(INTERFACE, "### Attention reasons")
+    assert "escalated" in readme_reasons
+    assert readme_reasons == interface
+
+
+def check_skip_reasons(readme: str) -> None:
+    interface = _table_first_column(INTERFACE, "### Skip rules")
+    # the README names reasons in the first bullet, the rerun note and the troubleshooting bullet
+    bullet = next(b for b in readme.split("\n") if b.startswith("- **Nothing happens on `poll`.**"))
+    named = {x for x in _ticks(bullet) if _REASON.match(x) or x in interface}
+    named &= interface | {"draft"}
+    assert {"own_pr", "bot_author", "author_external", "author_rule", "hook_veto"} <= named
+    assert named <= interface
+    for reason in ("bot_author", "bot_unknown", "own_pr"):  # the permanent skips
+        assert f"`{reason}`" in readme
+        assert reason in interface
+
+
+_DURATION = {"m": 60, "d": 86400}
+
+
+def _days(text: str) -> int:
+    return int(text.rstrip("d"))
+
+
+def schema_default(*path: str) -> Any:
+    node: Any = CONFIG_SCHEMA
+    for key in path:
+        node = node["properties"][key]
+    return node["default"]
+
+
+def check_defaults(readme: str) -> None:
+    assert re.search(r"`max_rounds` reviews per PR \(default (\d+)\)", readme)
+    found = {
+        "max_rounds": re.search(r"`max_rounds` reviews per PR \(default (\d+)\)", readme),
+        "rounds_per_day": re.search(
+            r"`limits.rounds_per_day` reviews started per day \(default (\d+)\)", readme
+        ),
+        "closed": re.search(r"`retention.closed` \(default (\d+) days\)", readme),
+        "log": re.search(r"`retention.log`, default (\d+) days\)", readme),
+        "deadline": re.search(r"`poll.deadline` \(default (\d+) minutes\)", readme),
+        "hook": re.search(r"and a (\d+) second default timeout", readme),
+    }
+    assert all(found.values()), [k for k, v in found.items() if not v]
+    got = {k: int(v[1]) for k, v in found.items() if v}
+    assert got["max_rounds"] == schema_default("max_rounds")
+    assert got["rounds_per_day"] == schema_default("limits", "rounds_per_day")
+    assert got["closed"] == _days(schema_default("retention", "closed"))
+    assert got["log"] == _days(schema_default("retention", "log"))
+    assert got["deadline"] * 60 == int(schema_default("poll", "deadline").rstrip("m")) * 60
+    assert f"{got['hook']}-second default timeout" in INTERFACE
+    assert f"default {got['hook']})" in (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+
+
+def _per_repo_schema() -> dict[str, Any]:
+    repos = CONFIG_SCHEMA["properties"]["repos"]
+    return repos.get("additionalProperties") or next(iter(repos["patternProperties"].values()))
+
+
+def config_key_resolves(key: str) -> bool:
+    for root in (CONFIG_SCHEMA, _per_repo_schema()):
+        node: Any = root
+        for part in key.split("."):
+            if "properties" not in node or part not in node["properties"]:
+                break
+            node = node["properties"][part]
+        else:
+            return True
+    return False
+
+
+def check_config_keys(readme: str) -> None:
+    top = set(CONFIG_SCHEMA["properties"])
+    keys = {k for k in _ticks(readme) if re.fullmatch(r"[a-z_]+(?:\.[a-z_]+)+", k)}
+    keys = {k for k in keys if k.split(".")[0] in top}
+    assert "auto_post.enabled" in keys
+    assert len(keys) >= 8
+    missing = sorted(k for k in keys if not config_key_resolves(k))
+    assert not missing, missing
+
+
+def test_hook_names_match_the_schemas() -> None:
+    check_hook_names(README)
+
+
+def test_attention_reasons_match_the_interface() -> None:
+    check_attention_reasons(README)
+
+
+def test_skip_reasons_match_the_interface() -> None:
+    check_skip_reasons(README)
+
+
+def test_documented_defaults_match_the_schema() -> None:
+    check_defaults(README)
+
+
+def test_config_keys_named_in_prose_exist_in_the_schema() -> None:
+    check_config_keys(README)
+
+
+@pytest.mark.parametrize(
+    ("check", "old", "new"),
+    [
+        (check_hook_names, "| `post-draft` | a draft", "| `post-drafted` | a draft"),
+        (check_attention_reasons, "`daily_limit`, `poll_failed`", "`daily_cap`, `poll_failed`"),
+        (check_attention_reasons, "`post_failed` |", "`post_failed`, `extra` |"),
+        (check_skip_reasons, "`hook_veto`, and others", "`hook_vet`, and others"),
+        (check_defaults, "(default 90 days)", "(default 30 days)"),
+        (
+            check_defaults,
+            "`max_rounds` reviews per PR (default 3)",
+            "`max_rounds` reviews per PR (default 4)",
+        ),
+        (check_defaults, "a 30 second default timeout", "a 60 second default timeout"),
+        (check_config_keys, "`limits.rounds_per_day`", "`limits.rounds_a_day`"),
+    ],
+)
+def test_prose_drift_would_be_caught(check: Any, old: str, new: str) -> None:
+    assert old in README, old
+    with pytest.raises(AssertionError):
+        check(README.replace(old, new))
 
 
 # --- links -----------------------------------------------------------------------------
 
 
 def slugs(markdown: str) -> set[str]:
-    out = set()
-    for m in re.finditer(r"^#{1,6} (.+?)\s*$", markdown, re.MULTILINE):
+    """GitHub's anchors: headings outside code fences; a repeated heading gets -1, -2, ..."""
+    body = _FENCE.sub("", markdown)
+    out: set[str] = set()
+    seen: dict[str, int] = {}
+    for m in re.finditer(r"^#{1,6} (.+?)\s*$", body, re.MULTILINE):
         s = re.sub(r"[^\w\- ]", "", m[1].lower().replace("`", "")).replace(" ", "-")
-        out.add(s)
+        n = seen.get(s, 0)
+        seen[s] = n + 1
+        out.add(s if n == 0 else f"{s}-{n}")
     return out
+
+
+def test_slugs_follow_the_github_rules() -> None:
+    text = "# A b\n\n```sh\n# not a heading\n```\n\n## `C` d\n\n## A b\n\n## A b\n"
+    assert slugs(text) == {"a-b", "c-d", "a-b-1", "a-b-2"}
 
 
 def test_relative_links_and_anchors_resolve() -> None:
@@ -311,7 +583,12 @@ def test_example_hook_scripts_have_valid_shell_syntax(script: Path) -> None:
     subprocess.run([sh, "-n", str(script)], check=True, timeout=15)  # noqa: S603
 
 
-needs_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="the example scripts need jq")
+# A missing jq skips these locally, but never in CI (GitHub's ubuntu runners ship jq): there the
+# scripts run, `run_script` asserts jq is found, and a missing jq fails instead of skipping.
+needs_jq = pytest.mark.skipif(
+    shutil.which("jq") is None and not os.environ.get("CI"),
+    reason="the example scripts need jq",
+)
 
 
 def run_script(
