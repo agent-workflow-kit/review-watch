@@ -10,11 +10,12 @@ with an automatic action enabled that has no final gate record for a policy, the
 3. when the post gate allowed (``enforced`` or ``shadow``, with a decision id), binds again and, if
    the approve hard rules pass, calls the approve gate.
 
-Nothing here posts or approves (``TODO(#34)``: the automatic post, the second binding before the
-dry run and the ``drafted -> posting`` compare-and-set; ``TODO(#31)``: accept). :func:`acts` reads
-a record: only ``enforced``, ``allow``, with a ``decision_id`` and no warning and no error acts. It
-is necessary but not sufficient: a later step (#34) must also re-run the hard rules at post time,
-require an empty ``auto_blocked_by``, the same head and an unedited draft.
+Nothing here posts or approves: the automatic post that follows a gate call is
+``autopost.AutoStep`` (issue #34), which hooks in through :meth:`GateStep._after_gate`.
+:func:`acts` reads a record: only ``enforced``, ``allow``, with a ``decision_id`` and no warning
+and no error acts. It is necessary but not sufficient: ``autopost`` re-runs the hard rules at post
+time on a fresh binding, requires an empty ``auto_blocked_by``, the same head and an unedited
+draft.
 
 Safety, in the order a crash can bite:
 
@@ -104,6 +105,10 @@ _FINGERPRINT: Final = re.compile(r"sha256:[0-9a-f]{64}")
 # head, the wall-clock time of the binding and the round's last ``round_state`` event id (any
 # transition, such as stale and back, voids it).
 BACKOFF_KEY: Final = "bind_backoff"
+# The tier the post gate was called with (an int), written in the same compare-and-set as the post
+# record and never by the approve call or a block: the automatic post compares the facts it binds
+# later against this, not against the stored round ``tier`` (which the approve gate may raise).
+GATE_TIER_KEY: Final = "post_gate_tier"
 _UNPINNED_TIER_CODES: Final = frozenset({"head_moved_since_draft", "facts_unbound"})
 
 _DRAFTED: Final = (
@@ -138,8 +143,8 @@ class GateInputInvalid(ValueError):
 def acts(record: Mapping[str, Any] | None, policy: str) -> bool:
     """The gate answer that lets an automatic action go on: ``enforced``, ``allow``, a
     ``decision_id`` and no warning and no error (Gate results), given by the policy now
-    configured. Necessary but not sufficient: the post step (#34) must also re-run the hard
-    rules at post time, require an empty ``auto_blocked_by``, the same head and an unedited
+    configured. Necessary but not sufficient: the post step (``autopost``) also re-runs the hard
+    rules at post time, requires an empty ``auto_blocked_by``, the same head and an unedited
     draft."""
     return (
         isinstance(record, Mapping)
@@ -437,6 +442,11 @@ class GateReport:
     errors: int = 0
     skipped: int = 0
     deferred: dict[str, int] = field(default_factory=dict)
+    # Rounds whose post gate was called (and answered or failed) in this cycle, in order: the
+    # only rounds the automatic post considers (a crash after the answer is never retried).
+    gated: list[str] = field(default_factory=list)
+    # What the automatic step did per round this cycle: ``{outcome: count}`` (autopost).
+    auto: dict[str, int] = field(default_factory=dict)
 
     def defer(self, why: str) -> None:
         self.deferred[why] = self.deferred.get(why, 0) + 1
@@ -476,6 +486,7 @@ class GateStep:
             self.guard()
             try:
                 self._one(round_id, report)
+                self._after_gate(round_id, report)
             except CliError as error:  # forgectl or gatectl vanished: the rest would fail alike
                 self.on_error(None, None, error.code, error.message)
                 report.defer("tool_error")
@@ -488,6 +499,10 @@ class GateStep:
                 report.defer("store_error")
                 self.on_error(None, None, "store_error", "the store failed on a gate step")
         return report
+
+    def _after_gate(self, round_id: str, report: GateReport) -> None:
+        """Called right after a round's gate step, with its lease released. Nothing here: the
+        automatic post (``autopost.AutoStep``) overrides it."""
 
     # -- one round ----------------------------------------------------------------------------
 
@@ -613,30 +628,10 @@ class GateStep:
         )  # fmt: skip
 
     def _event(self, row: _Row) -> str | None:
-        found = self.store.conn.execute(_REVISION_ONE, (row.id,)).fetchone()
-        if found is None or found[0] is None:
-            return None
-        try:
-            doc = json.loads(bytes(found[0]).decode("utf-8"))
-        except (ValueError, RecursionError):
-            return None
-        event = doc.get("event") if isinstance(doc, dict) else None
-        return event if isinstance(event, str) and event in EVENTS else None
+        return read_event(self.store, row.id)
 
     def _round_repo(self, row: _Row) -> str | None:
-        """The item's repo when the round was created: a rename since then shows in the events."""
-        made = self.store.conn.execute(_CREATION, (row.id,)).fetchone()
-        if made is None:
-            return None  # cannot tell: repo_changed
-        renamed = self.store.conn.execute(_RENAME_AFTER, (row.item_id, made[0])).fetchone()
-        if renamed is None:
-            return row.repo
-        try:
-            data = json.loads(renamed[0])
-        except ValueError:
-            return None
-        previous = data.get("previous_repo") if isinstance(data, dict) else None
-        return previous if isinstance(previous, str) else None
+        return read_round_repo(self.store, row.id, row.item_id, row.repo)
 
     def _hard(
         self, held: _Held, row: _Row, repo: RepoSettings, action: Action
@@ -722,6 +717,13 @@ class GateStep:
             return
         self._call(held, row, approve_policy, "approve_gate", doc, hr_appr, post_policy, report)
 
+    def _record_block(
+        self, held: _Held, row: _Row, codes: Sequence[str], hr: HardRuleResult, post_policy: str
+    ) -> _Row:
+        """Store ``auto_blocked_by`` (and the bound tier, unless the binding is not the draft's
+        own) in one compare-and-set under the lease."""
+        return self._commit(held, row, lambda r: _blocked(r, list(codes), hr, post_policy))
+
     def _again(self, repo: RepoSettings, action: Action, bound: Bound) -> HardRuleResult:
         s = self.loaded.settings
         cfg = HardRuleConfig.from_settings(
@@ -783,6 +785,8 @@ class GateStep:
             reply = parse_check(result, policy, row.repo)
         duration = int((self.clock() - started) * 1000)
         report.called += 1
+        if slot == "post_gate":
+            report.gated.append(row.id)
         at = self.store.now()
         if reply.record is None:
             report.errors += 1
@@ -874,6 +878,35 @@ class GateStep:
 # --- pure helpers --------------------------------------------------------------------------------
 
 
+def read_event(store: Store, round_id: str) -> str | None:
+    """The ``event`` of revision 1 (review-run's draft); None when it is missing or unknown."""
+    found = store.conn.execute(_REVISION_ONE, (round_id,)).fetchone()
+    if found is None or found[0] is None:
+        return None
+    try:
+        doc = json.loads(bytes(found[0]).decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    event = doc.get("event") if isinstance(doc, dict) else None
+    return event if isinstance(event, str) and event in EVENTS else None
+
+
+def read_round_repo(store: Store, round_id: str, item_id: str, repo: str) -> str | None:
+    """The item's repo when the round was created: a rename since then shows in the events."""
+    made = store.conn.execute(_CREATION, (round_id,)).fetchone()
+    if made is None:
+        return None  # cannot tell: repo_changed
+    renamed = store.conn.execute(_RENAME_AFTER, (item_id, made[0])).fetchone()
+    if renamed is None:
+        return repo
+    try:
+        data = json.loads(renamed[0])
+    except ValueError:
+        return None
+    previous = data.get("previous_repo") if isinstance(data, dict) else None
+    return previous if isinstance(previous, str) else None
+
+
 def _eligible_for_approve(post_rec: object, post_policy: str) -> bool:
     """The post gate allowed, in ``enforced`` or ``shadow`` (a shadow gate builds a track record)
     and recorded a decision. ``off`` and ``not_applicable`` are not an allow."""
@@ -930,6 +963,8 @@ def _set_record(
 ) -> None:
     records[slot] = rec
     records.pop(BACKOFF_KEY, None)
+    if slot == "post_gate":
+        records[GATE_TIER_KEY] = hr.tier.tier
     final = canonical_codes({*hr.codes, *_gate_codes(records, post_policy)})
     records["auto_blocked_by"] = list(final)
     _apply_tier(records, hr, final)
@@ -1013,8 +1048,12 @@ def status_stats(
     return out
 
 
+Abandon = _Abandon  # the round moved under the step: the autopost step drops its work too
+
 __all__ = [
     "ACTOR",
+    "Abandon",
+    "GATE_TIER_KEY",
     "GateInputInvalid",
     "GateReport",
     "GateStep",
@@ -1024,6 +1063,8 @@ __all__ = [
     "build_input",
     "check_args",
     "parse_check",
+    "read_event",
+    "read_round_repo",
     "status_stats",
     "timeout_seconds",
 ]

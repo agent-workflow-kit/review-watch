@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from . import audit, discover, gateway, hooks, views
+from . import audit, discover, gateway, hooks, outcomes, views
 from .command import CommandResult, Context
 from .errors import (
     REFUSAL_REASONS,
@@ -418,8 +418,31 @@ def reject_command(ctx: Context) -> CommandResult:
             warnings.append("reason_not_stored")
         return _reject_result(
             store, ctx, target, plan, dry=False, changed=ended is not None, ended=ended,
-            settled=settled, warnings=warnings,
+            settled=settled, warnings=warnings, filed=_file_reject_outcomes(ctx, store, ended),
         )  # fmt: skip
+
+
+def _file_reject_outcomes(ctx: Context, store: Store, ended: _Ended | None) -> list[dict[str, Any]]:
+    """The gate outcomes of the round this call ended (Gate outcomes). Only the call that ended
+    the round files them, so a repeated ``reject`` files nothing; a tool's trouble is logged by
+    ``file_outcomes`` and never fails the reject."""
+    if ended is None or ended.round_id is None or ended.round_change is None:
+        return []
+    try:
+        found = store.conn.execute(
+            "SELECT edited FROM rounds WHERE id = ?", (ended.round_id,)
+        ).fetchone()
+        if found is None:
+            return []
+        return [
+            f.doc()
+            for f in outcomes.file_outcomes(
+                store, ctx.config, ended.round_id, actor=ctx.actor, action="reject",
+                edited=bool(found[0]), actor_source=_actor_source(ctx), stdin_tty=ctx.stdin_tty,
+            )
+        ]  # fmt: skip
+    except Exception:  # the reject already happened: nothing here fails it
+        return []
 
 
 @dataclass(frozen=True)
@@ -520,6 +543,7 @@ def _reject_result(
     ended: _Ended | None = None,
     settled: Any = None,
     warnings: Sequence[str] = (),
+    filed: Sequence[dict[str, Any]] = (),
 ) -> CommandResult:
     round_id = plan.round.id if plan.round is not None else None
     if not dry:  # what the locked operation actually ended
@@ -532,8 +556,7 @@ def _reject_result(
         "run_canceled": bool(settled and settled.run_canceled),
         "job_resolved": bool(settled and settled.job_resolved),
         "job_canceled": bool(settled and settled.job_canceled),
-        # TODO(#34): file the gate outcomes of the round's gate records here (Gate outcomes).
-        "outcomes": [],
+        "outcomes": list(filed),
         "warnings": list(dict.fromkeys(warnings)),
         "dry_run": dry,
         "changed": changed,

@@ -44,7 +44,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from . import audit, discover, gateway, hooks, log, views
+from . import audit, discover, gateway, hooks, log, outcomes, views
 from .command import CommandResult, Context
 from .config import LoadedConfig
 from .errors import REFUSAL_REASONS, CliError, safe_line, usage_error
@@ -625,6 +625,11 @@ def _latest_revision(store: Store, round_id: str, n: int | None = None) -> Revis
     if chosen is None:
         raise RefNotFound(f"no revision {n} of round {round_id}")
     return Revisions(chosen.n, chosen.sha256, store.get_revision(round_id, chosen.n))
+
+
+def latest_revision(store: Store, round_id: str, n: int | None = None) -> Revisions:
+    """The stored revision ``n`` (the latest by default) with its bytes and sha256."""
+    return _latest_revision(store, round_id, n)
 
 
 @contextlib.contextmanager
@@ -1662,7 +1667,7 @@ def _post_fresh(ctx: Context, store: Store, poster: Poster, row: Row) -> Command
         expect_base_ref=row.base_ref,
         mark_stale="stale_head" if moved_head and row.state == "drafted" else None,
     )  # fmt: skip
-    return _result(ctx, store, row, poster.attempt(plan, _who(ctx)))
+    return _result(ctx, store, row, poster.attempt(plan, _who(ctx)), file_outcomes=True)
 
 
 def _complete(ctx: Context, store: Store, poster: Poster, row: Row) -> CommandResult:
@@ -1748,18 +1753,33 @@ def _complete(ctx: Context, store: Store, poster: Poster, row: Row) -> CommandRe
     return _result(ctx, store, row, poster.attempt(plan, _who(ctx)))
 
 
-def _result(ctx: Context, store: Store, row: Row, done: Done) -> CommandResult:
+def _result(
+    ctx: Context, store: Store, row: Row, done: Done, *, file_outcomes: bool = False
+) -> CommandResult:
+    """``file_outcomes``: a human's fresh ``accept`` files the gate outcomes (Gate outcomes); the
+    completion of an interrupted post files none (the human did not decide the draft's post)."""
+    who = _who(ctx)
     if done.verdict.kind != "posted":
         state = Row.load(store, row.id).state
         raise reply_error(done.reply, state=state)
+    filed: list[dict[str, Any]] = []
+    if file_outcomes and not done.reanchored and not row.reanchored:
+        # after the post: the human action already happened, so a tool's trouble only logs
+        filed = [
+            f.doc()
+            for f in outcomes.file_outcomes(
+                store, ctx.config, row.id, actor=ctx.actor, action="accept", edited=row.edited,
+                approve=bool(ctx.args.approve),
+                actor_source=who.actor_source, stdin_tty=who.stdin_tty,
+            )
+        ]  # fmt: skip
     obj = views.round_by_n(store.conn, row.item_id, row.n)
-    # TODO(#34): file the gate outcomes of the round's gate records here (Gate outcomes).
     data = {
         "round": obj,
         "post": done.post,
         "automatic": False,
         "reanchored": done.reanchored,
-        "outcomes": [],
+        "outcomes": filed,
     }
     post = done.post or {}
     lines = [
@@ -1788,9 +1808,8 @@ _POSTING_ROUNDS: Final = (
 
 
 def fail_closed_recheck(row: Row, intent: Intent) -> bool:
-    """Fact binding and the hard rules for an automatic retry belong to the automatic flow;
-    until it exists nothing is retried unseen."""
-    # TODO(#34): bind the facts to the intent's head and run the hard rules here.
+    """The default recheck of ``poll_posting``: nothing is retried unseen. ``poll`` passes
+    ``autopost.make_recheck`` (fact binding at the intent's head and the hard rules)."""
     return False
 
 

@@ -16,9 +16,10 @@ One cycle (interface: Detection and the poll cycle), in this order:
    per pull request with a round in progress (``staleness.apply_pr_read``);
 7. the full cycle only (``--no-start`` is the preview and cancels, creates and submits nothing):
    settle the jobs and runs of closed rounds (``staleness.Closer``), retry automatic posts
-   (``post.poll_posting``), gate the drafts (``gate.GateStep``), then start: create
-   a round per wanted item (``start``), recompute ``queue_reason`` (``Rounds.release_wait``,
-   ``DailyLimit.settle``) and submit the queued rounds (``Launcher.launch_queued``);
+   (``post.poll_posting``), gate the drafts and post the allowed ones (``autopost.AutoStep``),
+   then start: create a round per wanted item (``start``), recompute ``queue_reason``
+   (``Rounds.release_wait``, ``DailyLimit.settle``) and submit the queued rounds
+   (``Launcher.launch_queued``);
 8. persist what ``status`` and the next cycle read, alert on a host that keeps failing;
 9. the full cycle only: ``reconcile_attention`` and one ``OutboxDeliverer`` pass (the hooks);
 10. copy the item events into ``log.jsonl`` (``logsync``) and write the cycle record.
@@ -38,7 +39,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from . import discover, gate, hooks, logsync, pollstate, post, snapshots, staleness
+from . import autopost, discover, hooks, logsync, pollstate, post, snapshots, staleness
 from .command import CommandResult, Context
 from .config import LoadedConfig, Settings, parse_duration
 from .dailylimit import DailyLimit
@@ -780,7 +781,8 @@ def _gate_step(
     clocks: Clocks | None = None,
 ) -> None:
     """Bind facts and call the gates for every ``drafted`` round without a final gate record
-    (``gate.GateStep``), before any round starts. Nothing posts here (TODO(#34))."""
+    (``gate.GateStep``), before any round starts. A round whose post gate was called in this
+    cycle and allowed is then posted automatically (``autopost.AutoStep``, fail closed)."""
     health = rec.health
     assert health is not None
     guard()
@@ -788,7 +790,7 @@ def _gate_step(
     def on_error(host: str | None, pr: str | None, code: str, message: str) -> None:
         rec.errors.append(_entry(host, pr, code, message))
 
-    step = gate.GateStep(
+    step = autopost.AutoStep(
         store=store, leases=leases, loaded=loaded, health=health, cancel=cancel, guard=guard,
         on_error=on_error, backoff=parse_duration(loaded.settings.poll.recheck_interval),
         epoch=(clocks or Clocks()).epoch,
@@ -1036,7 +1038,17 @@ def _cycle(
         _step(
             rec,
             "posting",
-            lambda: post.poll_posting(loaded, store, leases, repo=repo, guard=guard, cancel=cancel),
+            lambda: post.poll_posting(
+                loaded,
+                store,
+                leases,
+                repo=repo,
+                guard=guard,
+                cancel=cancel,
+                recheck=autopost.make_recheck(
+                    store, loaded, rec.health or discover.CycleHealth(), cancel
+                ),
+            ),
         )
         _step(
             rec, "gate", lambda: _gate_step(loaded, store, leases, rec, repo, cancel, guard, clocks)
