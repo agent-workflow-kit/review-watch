@@ -16,7 +16,7 @@ One cycle (interface: Detection and the poll cycle), in this order:
    per pull request with a round in progress (``staleness.apply_pr_read``);
 7. the full cycle only (``--no-start`` is the preview and cancels, creates and submits nothing):
    settle the jobs and runs of closed rounds (``staleness.Closer``), retry automatic posts
-   (TODO(#31): the post module), gate the drafts (``gate.GateStep``), then start: create
+   (``post.poll_posting``), gate the drafts (``gate.GateStep``), then start: create
    a round per wanted item (``start``), recompute ``queue_reason`` (``Rounds.release_wait``,
    ``DailyLimit.settle``) and submit the queued rounds (``Launcher.launch_queued``);
 8. persist what ``status`` and the next cycle read, alert on a host that keeps failing;
@@ -38,7 +38,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from . import discover, gate, hooks, logsync, pollstate, snapshots, staleness
+from . import discover, gate, hooks, logsync, pollstate, post, snapshots, staleness
 from .command import CommandResult, Context
 from .config import LoadedConfig, Settings, parse_duration
 from .dailylimit import DailyLimit
@@ -1033,7 +1033,11 @@ def _cycle(
             "closure",
             lambda: _settle_closures(store, leases, settings, cancel, guard, rec, repo),
         )
-        # TODO(#31): retry automatic ``posting`` rounds here (Post intent and recovery).
+        _step(
+            rec,
+            "posting",
+            lambda: post.poll_posting(loaded, store, leases, repo=repo, guard=guard, cancel=cancel),
+        )
         _step(
             rec, "gate", lambda: _gate_step(loaded, store, leases, rec, repo, cancel, guard, clocks)
         )

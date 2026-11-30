@@ -42,6 +42,7 @@ from .edit import edit_command
 from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_error
 from .export import export_command
 from .poll import poll_command
+from .post import accept_command
 from .prune import prune_command
 from .readcmds import list_command, logs_command, show_command, status_command
 from .render import PROG, Output
@@ -439,8 +440,8 @@ HANDLERS["show"] = show_command
 HANDLERS["status"] = status_command
 HANDLERS["logs"] = logs_command
 HANDLERS["edit"] = edit_command
+HANDLERS["accept"] = accept_command
 # Registration: one line per command, added by the issue that owns it (import above, line here).
-#   HANDLERS["accept"] = accept_command    # TODO(#31)
 #   HANDLERS["reject"] = reject_command    # TODO(#32)
 #   HANDLERS["rerun"] = rerun_command      # TODO(#32)
 #   HANDLERS["resume"] = resume_command    # TODO(#32)
