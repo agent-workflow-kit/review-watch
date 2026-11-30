@@ -1230,6 +1230,7 @@ class Poster:
                 else:
                     # A call review-watch itself ended (timeout, output cap) may leave a write
                     # that lands later: the 630 s wait counts from the end of the call then.
+                    # (Only if this commit holds the lease: a lost lease stores nothing.)
                     killed = reply.outcome in (
                         gateway.Outcome.TIMEOUT, gateway.Outcome.OUTPUT_TOO_LARGE,
                     )  # fmt: skip
