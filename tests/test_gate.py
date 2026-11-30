@@ -1470,3 +1470,190 @@ def test_a_memory_written_while_waiting_for_the_lease_stops_the_reads(
         m.setattr(gate.GateStep, "_hold", hold)
         report = w.step(backoff=HOUR, epoch=clock)
     assert w.forge_reads() == [] and report.deferred == {"bind_backoff": 1}
+
+
+# --- backing off an approve-blocked round (#98) -----------------------------------------------
+
+
+def approve_blocked_world(tmp_path: Path, tools: Toolbox, **kw: Any) -> World:
+    """The post gate allows; the approve rules block (a path outside ``auto_approve.paths``)."""
+    files = {GH_PR: files_for(paths=("docs/readme.md",))}
+    return World(
+        tmp_path, tools, config=ENABLED + APPROVE_CONFIG,
+        forge=fix(ff.world(prs=[snap()], files=files)), **kw,
+    )  # fmt: skip
+
+
+def test_an_approve_blocked_round_is_not_bound_again_within_the_interval(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    first = len(w.forge_reads())
+    assert gate.acts(w.row()["records"]["post_gate"], POST) and memory(w) is not None
+    assert "approve_gate" not in w.row()["records"] and len(w.checks()) == 1
+    clock.now += HOUR - 1
+    report = w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) == first and report.deferred == {"bind_backoff": 1}
+    clock.now += 1
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > first and len(w.checks()) == 1  # bound again, no second call
+
+
+def test_the_approve_memory_comes_from_the_binding_after_the_post_call(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    clock = Epoch(10.0)
+    real = gate.GateStep._call
+
+    def call(self: Any, *args: Any, **kw: Any) -> Any:
+        clock.now = 50.0  # the gate call took time
+        return real(self, *args, **kw)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(gate.GateStep, "_call", call)
+        w.step(backoff=HOUR, epoch=clock)
+    mem = memory(w)
+    assert mem["at"] == 50.0 and mem["head_sha"] == SHA
+
+
+def test_a_final_post_gate_round_blocked_at_the_approve_rules_writes_one_rev(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    with Store.open() as store:  # a transition voids the memory; the post record stays final
+        store.append_event(
+            w.item, "round_state",
+            {"round": w.round, "from": "stale", "to": "drafted", "reason": "anchor_restored"},
+            round_id=w.round,
+        )  # fmt: skip
+    rev = w.row()["rev"]
+    w.step(backoff=HOUR, epoch=clock)
+    assert memory(w) is not None and w.row()["rev"] == rev + 1
+    assert len(w.checks()) == 1
+
+
+def test_the_approve_memory_is_dropped_when_the_approve_gate_is_called(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    w.forge.set_scenario(fix(ff.world(prs=[snap()], files={GH_PR: files_for()})))
+    w.step(backoff=HOUR, epoch=clock)
+    assert [c.extra["policy"] for c in w.checks()] == [POST]  # inside the interval
+    clock.now += HOUR
+    w.step(backoff=HOUR, epoch=clock)
+    assert [c.extra["policy"] for c in w.checks()] == [POST, APPROVE]
+    assert memory(w) is None
+
+
+def test_an_approve_block_after_a_failed_read_stores_no_memory(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    files = {GH_PR: files_for()}
+    faults = [ff.fault(command="files", nth=2, error=ff.error("upstream_error"))]
+    w = World(
+        tmp_path, fake_tools, config=ENABLED + APPROVE_CONFIG,
+        forge=fix(ff.world(prs=[snap()], files=files, faults=faults)),
+    )  # fmt: skip
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)  # the second binding (after the post call) fails
+    assert "approve_gate" not in w.row()["records"] and memory(w) is None
+    before = len(w.forge_reads())
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > before
+
+
+def test_an_approve_blocked_round_is_bound_every_cycle_without_a_backoff(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    w.step()
+    first = len(w.forge_reads())
+    w.step()
+    assert len(w.forge_reads()) > first
+    assert memory(w) is None
+
+
+@pytest.mark.parametrize(
+    "damage", ["junk", {"head_sha": H2, "at": 1_000_000.0, "mark": 1}, {"at": float("nan")}]
+)
+def test_a_damaged_approve_memory_means_due(
+    tmp_path: Path, fake_tools: Toolbox, damage: Any
+) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    clock = Epoch()
+    w.step(backoff=HOUR, epoch=clock)
+    before = len(w.forge_reads())
+    records = w.row()["records"]
+    records[gate.BACKOFF_KEY] = damage
+    w.sql("UPDATE rounds SET gate_records = ? WHERE id = ?", json.dumps(records), w.round)
+    w.step(backoff=HOUR, epoch=clock)
+    assert len(w.forge_reads()) > before
+
+
+# --- one whoami per host and cycle (#98) ------------------------------------------------------
+
+
+def whoami_calls(w: World) -> int:
+    return w.forge_reads().count("whoami")
+
+
+def test_the_two_bindings_of_one_gate_step_read_whoami_once(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    w = approve_world(tmp_path, fake_tools)
+    w.step()
+    assert len(w.checks()) == 2 and whoami_calls(w) == 1
+    assert w.forge_reads().count("show") == 2  # the other reads stay fresh
+
+
+def test_a_new_gate_step_reads_whoami_again(tmp_path: Path, fake_tools: Toolbox) -> None:
+    w = approve_blocked_world(tmp_path, fake_tools)
+    w.step()
+    w.step()  # backoff 0: bound again
+    assert whoami_calls(w) == 2  # one per step: the first has two bindings, the second one
+
+
+def _round_facts() -> Any:
+    from review_watch.bind import RoundFacts
+
+    return RoundFacts(
+        pr=GH_PR, pr_id=snap()["pr_id"], repo=REPO, round_repo=REPO, anchor_head_sha=SHA,
+        anchor_base_ref="main", event="comment", edited=False, reanchored=False,
+        meta=good_meta(), model_risk="low",
+    )  # fmt: skip
+
+
+def test_bind_facts_without_a_cache_reads_whoami_every_time(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    from review_watch.bind import bind_facts
+
+    w = World(tmp_path, fake_tools)
+    bind_facts(["forgectl"], _round_facts())
+    bind_facts(["forgectl"], _round_facts())
+    assert whoami_calls(w) == 2
+
+
+def test_a_failed_whoami_is_never_cached(tmp_path: Path, fake_tools: Toolbox) -> None:
+    from review_watch.bind import bind_facts
+
+    faults = [ff.fault(command="whoami", nth=1, error=ff.error("auth_required"))]
+    w = World(
+        tmp_path, fake_tools,
+        forge=fix(ff.world(prs=[snap()], files={GH_PR: files_for()}, faults=faults)),
+    )  # fmt: skip
+    cache: dict[str, Any] = {}
+    first = bind_facts(["forgectl"], _round_facts(), identities=cache)
+    assert first.failed_reads >= 1 and cache == {}
+    second = bind_facts(["forgectl"], _round_facts(), identities=cache)
+    third = bind_facts(["forgectl"], _round_facts(), identities=cache)
+    assert second.facts.me_account_id is not None and len(cache) == 1
+    assert third.facts.me_account_id == second.facts.me_account_id
+    assert whoami_calls(w) == 2
