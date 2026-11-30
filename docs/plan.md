@@ -46,6 +46,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `cron` | 3 | the cron block writer and parser |
 | `edit` | 4 | `edit`: revisions with hashes, the editor round trip, identity-field refusals, the compare-and-set store step |
 | `post` | 4 | accept, the post intent and its recovery, re-anchoring, pr-comment calls |
+| `humanact` | 4 | `reject`, `rerun` and `resume`: the human actions on a round, built on `rounds`, `staleness` (the cancel), `finalize` (the held job) and `hooks` |
 | `bind` | 5 | fact binding: four fresh forgectl reads bound to the draft's anchor head, as the hard rules' facts |
 | `gate` | 5 | gatectl calls, the declared input (`schemas/gate-input.json`), gate records, the poll cycle's gate step |
 | `autopost` | 5 | the automatic post and approve after a gate call (second binding, hard rules, dry run, `Poster`), and the recheck of poll's retry |

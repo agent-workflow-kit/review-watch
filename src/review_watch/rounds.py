@@ -315,6 +315,7 @@ class RoundRow:
     closed_reason: str | None
     created_at: str
     updated_at: str
+    escalation_kind: str | None = None
 
     @property
     def terminal(self) -> bool:
@@ -446,7 +447,7 @@ _TERMINAL_SQL: Final = "('posted', 'failed', 'rejected', 'closed')"
 _COLS: Final = (
     "SELECT id, item_id, n, state, queue_reason, rev, trigger, head_sha, base_ref, tier,"
     " tier_reasons, run_id, job_id, attempt, session_launched, limit_exempt, escalations,"
-    " hook_decision_ids, closed_reason, created_at, updated_at FROM rounds"
+    " hook_decision_ids, closed_reason, created_at, updated_at, escalation_kind FROM rounds"
 )
 _BY_ID: Final = _COLS + " WHERE id = ?"
 _OF_ITEM: Final = _COLS + " WHERE item_id = ? ORDER BY n"
@@ -577,6 +578,7 @@ def _row(values: Sequence[Any]) -> RoundRow:
         closed_reason=values[18],
         created_at=values[19],
         updated_at=values[20],
+        escalation_kind=values[21],
     )
 
 
@@ -824,6 +826,66 @@ class Rounds:
             )
         return RoundChange(round_id, row.item_id, expect_state, to, cause, new_rev, item_change)
 
+    def reject(
+        self,
+        round_id: str,
+        *,
+        expect_state: str,
+        expect_rev: int,
+        reason: str | None = None,
+        item: ItemRow | None = None,
+        lease: Lease | None = None,
+    ) -> RoundChange:
+        """End a non-terminal round as ``rejected`` (cause ``reject``) and, when ``item`` is given
+        (the human rejected the item), move that item to ``rejected`` in the same transaction:
+        the round first, then the item, as the item writer requires. A round that may own a live
+        job or run (``queued``, ``running``, ``escalated``) is recorded for the closure
+        settlement in the same transaction, so a crash before the cancel loses nothing. A
+        ``posting`` round gets ``post_unconfirmed`` from the transition itself.
+
+        ``expect_state`` and ``expect_rev`` are what the caller read (:class:`CasLost`; the item's
+        own state and ``rev`` are compared the same way, :class:`ItemCasLost`)."""
+        if item is not None and not round_id.startswith(item.id + "#"):
+            raise StoreInputError("the round does not belong to the item")
+        if reason is not None and (not isinstance(reason, str) or len(reason.encode()) > 1024):
+            raise StoreInputError("the reject reason is at most 1 KiB of text")
+        updates: dict[str, str | int | None] = {} if reason is None else {"reject_reason": reason}
+        with self.store.transaction():
+            change = self.transition(
+                round_id, "rejected", "reject", expect_state=expect_state,
+                expect_rev=expect_rev, updates=updates, lease=lease,
+            )  # fmt: skip
+            item_change: Change | None = None
+            if item is not None:
+                item_change = self.items.transition(
+                    item.id, "rejected", "reject", expect_state=item.state, expect_rev=item.rev
+                )
+            if expect_state in ("queued", "running", "escalated"):
+                self.items.note_closure(round_id)
+        return replace(change, item_change=item_change)
+
+    def release_hold(
+        self, round_id: str, *, expect_rev: int, lease: Lease | None = None
+    ) -> RoundRow:
+        """``resume`` of a ``held`` round (a ``pre-round`` escalation) whose hooks all allowed:
+        ``queue_reason`` goes from ``held`` to ``waiting_slot``, a change of the column inside
+        ``queued`` (no state event); the cycle's recompute may then switch it to ``daily_limit``.
+        Nothing else changes. :class:`CasLost` when ``expect_rev`` is stale or the round is not
+        ``queued``; :class:`IllegalRoundTransition` when it is not ``held``."""
+        with self.store.transaction():
+            row = self.get(round_id)
+            if row.state != "queued" or row.queue_reason != "held":
+                raise IllegalRoundTransition(
+                    f"round {round_id} is not a held round",
+                    details={"from": row.state, "to": "queued", "cause": "release_hold"},
+                )
+            self.leases.commit_round(
+                round_id, expected_rev=expect_rev, expected_state="queued",
+                updates={"queue_reason": "waiting_slot"}, lease=lease,
+            )  # fmt: skip
+            self._settle(round_id, row.updated_at)
+            return self.get(round_id)
+
     def set_queue_reason(
         self, round_id: str, reason: str, *, expect_rev: int, lease: Lease | None = None
     ) -> RoundRow | None:
@@ -982,12 +1044,12 @@ class Rounds:
         """The item side of a round transition, inside the same transaction.
 
         Only ``posted`` moves the item here. Other ends of a round leave the item to their owner:
-        todo(#32): ``reject`` ends the round and moves the item (``rejected``) in one
-        transaction, and ``resume`` releases a ``held`` round (``queue_reason: held`` to
-        ``waiting_slot``, a change of the column inside ``queued``, which no writer has yet);
-        ``pr_closed`` and ``pr_merged`` arrive through :meth:`Items.close_pr` (#24), which
-        closes the item and its rounds together, so this writer is not the path for them;
-        the daily limit recomputes ``queue_reason`` with :meth:`set_queue_reason` (#25).
+        :meth:`reject` ends the round and moves the item (``rejected``) in one transaction, and
+        :meth:`release_hold` releases a ``held`` round (``queue_reason: held`` to
+        ``waiting_slot``, a change of the column inside ``queued``); ``pr_closed`` and
+        ``pr_merged`` arrive through :meth:`Items.close_pr` (#24), which closes the item and its
+        rounds together, so this writer is not the path for them; the daily limit recomputes
+        ``queue_reason`` with :meth:`set_queue_reason` (#25).
         """
         if to != "posted":
             return None
