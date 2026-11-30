@@ -38,7 +38,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from . import discover, hooks, logsync, pollstate, snapshots, staleness
+from . import discover, hooks, logsync, pollstate, post, snapshots, staleness
 from .command import CommandResult, Context
 from .config import LoadedConfig, Settings, parse_duration
 from .dailylimit import DailyLimit
@@ -1005,7 +1005,11 @@ def _cycle(
             "closure",
             lambda: _settle_closures(store, leases, settings, cancel, guard, rec, repo),
         )
-        # TODO(#31): retry automatic ``posting`` rounds here (Post intent and recovery).
+        _step(
+            rec,
+            "posting",
+            lambda: post.poll_posting(loaded, store, leases, repo=repo, guard=guard, cancel=cancel),
+        )
         # TODO(#33): the gate step for every ``drafted`` round without a gate result here.
         _start_step(
             loaded,

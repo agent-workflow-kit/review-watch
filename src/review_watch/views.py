@@ -264,6 +264,11 @@ def next_actions(
     latest = item["latest_round"]
     if rnd is not None and latest is not None and rnd["id"] != latest["id"]:
         return []
+    if rnd is not None and rnd["state"] == "posting":
+        # ``retry: new_key``: the same key cannot complete the post; a new draft is ``rerun``.
+        error = rnd.get("post_error")
+        retry = error.get("retry") if isinstance(error, dict) else None
+        return ["reject"] if retry == "new_key" else ["accept", "reject"]
     if rnd is not None and rnd["state"] not in TERMINAL_ROUNDS:
         by_state: dict[str, list[str]] = {
             "drafted": ["accept", "edit", "reject"],
