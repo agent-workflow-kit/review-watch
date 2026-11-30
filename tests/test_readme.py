@@ -378,9 +378,6 @@ def check_skip_reasons(readme: str) -> None:
         assert reason in interface
 
 
-_DURATION = {"m": 60, "d": 86400}
-
-
 def _days(text: str) -> int:
     return int(text.rstrip("d"))
 
@@ -393,7 +390,6 @@ def schema_default(*path: str) -> Any:
 
 
 def check_defaults(readme: str) -> None:
-    assert re.search(r"`max_rounds` reviews per PR \(default (\d+)\)", readme)
     found = {
         "max_rounds": re.search(r"`max_rounds` reviews per PR \(default (\d+)\)", readme),
         "rounds_per_day": re.search(
@@ -410,7 +406,7 @@ def check_defaults(readme: str) -> None:
     assert got["rounds_per_day"] == schema_default("limits", "rounds_per_day")
     assert got["closed"] == _days(schema_default("retention", "closed"))
     assert got["log"] == _days(schema_default("retention", "log"))
-    assert got["deadline"] * 60 == int(schema_default("poll", "deadline").rstrip("m")) * 60
+    assert got["deadline"] == int(schema_default("poll", "deadline").rstrip("m"))
     assert f"{got['hook']}-second default timeout" in INTERFACE
     assert f"default {got['hook']})" in (ROOT / "config.example.yaml").read_text(encoding="utf-8")
 
