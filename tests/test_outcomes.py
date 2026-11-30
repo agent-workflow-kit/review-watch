@@ -510,6 +510,38 @@ def test_each_filing_is_one_audit_pair_and_one_log_event(make: Callable[..., AEn
     assert all("error" not in e for e in events)
 
 
+def outcome_inputs(w: AEnv) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``inputs`` of the accept pair and of the first ``gate_outcome`` pair."""
+    records = w.p.audit()
+    accept = next(r for r in records if r["action"] == "accept" and r["phase"] == "attempted")
+    out = next(r for r in records if r["action"] == "gate_outcome" and r["phase"] == "attempted")
+    return accept["inputs"], out["inputs"]
+
+
+def test_the_outcome_audit_pair_carries_the_real_actor_source_for_actor(
+    make: Callable[..., AEnv],
+) -> None:
+    w = gated(make)
+    w.p.accept("--yes")  # with ``--actor human:me``
+    accept, out = outcome_inputs(w)
+    assert accept["actor_source"] == "flag" and out["actor_source"] == "flag"
+    assert out["stdin_tty"] is accept["stdin_tty"]
+
+
+def test_the_outcome_audit_pair_carries_the_callers_source_and_tty(
+    make: Callable[..., AEnv],
+) -> None:
+    w = gated(make)  # a default (TTY) actor cannot be driven from a test: call the seam
+    with Store.open(w.p.root) as store:
+        outcomes.file_outcomes(
+            store, w.p.f.loaded, w.p.rid, actor="human:me", action="accept", edited=False,
+            actor_source="tty", stdin_tty=True,
+        )  # fmt: skip
+    out = next(r for r in w.p.audit() if r["action"] == "gate_outcome")
+    assert out["inputs"]["actor_source"] == "tty" and out["inputs"]["stdin_tty"] is True
+    assert_valid(out, "audit")
+
+
 def test_a_filing_that_cannot_be_audited_is_not_made(
     make: Callable[..., AEnv], monkeypatch: pytest.MonkeyPatch
 ) -> None:

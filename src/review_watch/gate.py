@@ -105,6 +105,10 @@ _FINGERPRINT: Final = re.compile(r"sha256:[0-9a-f]{64}")
 # head, the wall-clock time of the binding and the round's last ``round_state`` event id (any
 # transition, such as stale and back, voids it).
 BACKOFF_KEY: Final = "bind_backoff"
+# The tier the post gate was called with (an int), written in the same compare-and-set as the post
+# record and never by the approve call or a block: the automatic post compares the facts it binds
+# later against this, not against the stored round ``tier`` (which the approve gate may raise).
+GATE_TIER_KEY: Final = "post_gate_tier"
 _UNPINNED_TIER_CODES: Final = frozenset({"head_moved_since_draft", "facts_unbound"})
 
 _DRAFTED: Final = (
@@ -959,6 +963,8 @@ def _set_record(
 ) -> None:
     records[slot] = rec
     records.pop(BACKOFF_KEY, None)
+    if slot == "post_gate":
+        records[GATE_TIER_KEY] = hr.tier.tier
     final = canonical_codes({*hr.codes, *_gate_codes(records, post_policy)})
     records["auto_blocked_by"] = list(final)
     _apply_tier(records, hr, final)
@@ -1047,6 +1053,7 @@ Abandon = _Abandon  # the round moved under the step: the autopost step drops it
 __all__ = [
     "ACTOR",
     "Abandon",
+    "GATE_TIER_KEY",
     "GateInputInvalid",
     "GateReport",
     "GateStep",

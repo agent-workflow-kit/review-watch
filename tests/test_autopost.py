@@ -97,6 +97,15 @@ def untouched(w: AEnv, *, state: str = "drafted") -> None:
     assert not any(r["action"] == "auto_post" for r in w.p.audit())
 
 
+def warnings(w: AEnv) -> list[dict[str, Any]]:
+    """The ``warning`` log events of the store (what the automatic step writes for a failure)."""
+    with Store.open(w.p.root) as store:
+        rows = store.conn.execute(
+            "SELECT data, level FROM events WHERE kind = 'warning' ORDER BY id"
+        ).fetchall()
+    return [json.loads(r[0]) | {"level": r[1]} for r in rows]
+
+
 # --- the post -----------------------------------------------------------------------------------
 
 
@@ -439,6 +448,40 @@ def test_a_higher_tier_than_the_gate_saw_posts_nothing(
     untouched(w)
 
 
+def raise_tier_after_the_post_gate(w: AEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The world goes to tier 1 right after the first (post) gate call: the approve gate then
+    runs on the raised tier and used to overwrite the tier the post gate saw."""
+    five = tuple(f"src/m{i}.py" for i in range(5))
+    calls = {"n": 0}
+
+    def once() -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            w.set_world(paths=five)
+
+    after_gate(monkeypatch, once)
+
+
+def test_a_higher_tier_after_the_post_gate_with_the_approve_gate_enabled_posts_nothing(
+    make: Callable[..., AEnv], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = make_approving(make)
+    raise_tier_after_the_post_gate(w, monkeypatch)
+    w.step()
+    assert w.p.review_calls() == []
+    assert "facts_unbound" in w.records()["auto_blocked_by"]
+    untouched(w)
+
+
+def test_the_tier_the_post_gate_saw_is_stored_and_the_approve_call_keeps_it(
+    make: Callable[..., AEnv], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = make_approving(make)
+    raise_tier_after_the_post_gate(w, monkeypatch)
+    w.step()
+    assert w.records()["post_gate_tier"] == 0
+
+
 def test_a_new_off_limits_path_during_the_gate_call_posts_nothing(
     make: Callable[..., AEnv], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -642,8 +685,8 @@ def test_a_missing_pr_comment_leaves_the_draft_without_an_error(
     w = make()
     fake_tools.remove("pr-comment")
     report = w.step()
-    assert report.auto == {"dry_run_failed": 1} and w.errors == []
-    assert w.state() == "drafted"
+    assert report.auto == {"tool_unavailable": 1} and w.errors == []
+    assert w.state() == "drafted" and warnings(w) == []
 
 
 def test_a_refusal_of_the_first_write_goes_back_and_fires_post_failed_once(
@@ -658,6 +701,92 @@ def test_a_refusal_of_the_first_write_goes_back_and_fires_post_failed_once(
     assert len(failed_attention(w)) == 1
     w.step()  # no second automatic attempt, no second gate call
     assert len(w.p.writes()) == 1 and len(w.checks()) == 1 and len(failed_attention(w)) == 1
+
+
+def test_a_failed_dry_run_writes_one_warning_with_the_code_and_exit_only(
+    make: Callable[..., AEnv],
+) -> None:
+    refusal = fpc.fault(
+        command="review", mode="dry_run", error=fpc.error("refused", reason="stale_head")
+    )
+    w = make(pc_faults=(refusal,))
+    report = w.step()
+    assert report.auto == {"dry_run_failed": 1} and w.errors == []
+    (event,) = warnings(w)
+    assert event["level"] == "warn" and event["code"] == "auto_post_dry_run_failed"
+    assert event["key"] == "exit_20:refused" and event["round"] == w.p.rid
+    assert_valid(event | {"ts": OLD, "event": "warning"}, "log")  # no raw text anywhere
+
+
+def test_a_dry_run_with_a_lost_answer_writes_one_warning(make: Callable[..., AEnv]) -> None:
+    junk = fpc.fault(command="review", mode="dry_run", raw={"stdout": "{not json", "exit": 0})
+    w = make(pc_faults=(junk,))
+    w.step()
+    (event,) = warnings(w)
+    assert event["code"] == "auto_post_dry_run_failed" and event["key"] == "malformed"
+
+
+def test_a_tool_error_writes_one_warning_and_the_error_entry(
+    make: Callable[..., AEnv], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch.errors import CliError
+
+    def boom(self: autopost.AutoStep, round_id: str) -> str:
+        raise CliError("failed", "something broke")
+
+    w = make()
+    monkeypatch.setattr(autopost.AutoStep, "_auto", boom)
+    report = w.step()
+    assert report.auto == {"tool_error": 1} and len(w.errors) == 1
+    (event,) = warnings(w)
+    assert event["code"] == "auto_post_tool_error" and event["key"] == "failed"
+
+
+def test_an_os_error_in_the_automatic_step_is_a_tool_error_and_the_step_goes_on(
+    make: Callable[..., AEnv], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = make()
+
+    def flaky(self: autopost.AutoStep, round_id: str) -> str:
+        if round_id == "first":
+            raise OSError(28, "No space left on device")
+        return "posted"
+
+    monkeypatch.setattr(autopost.AutoStep, "_auto", flaky)
+    with Store.open(w.p.root) as store:
+        step = autopost.AutoStep(
+            store=store, leases=Leases(store), loaded=w.p.f.loaded, health=w.health,
+            cancel=threading.Event(), guard=lambda: None, on_error=lambda *a: w.errors.append(a),
+        )  # fmt: skip
+        report = autopost.gate.GateReport(gated=["first", w.p.rid])
+        step._after_gate("first", report)  # pyright: ignore[reportPrivateUsage]
+        step._after_gate(w.p.rid, report)  # pyright: ignore[reportPrivateUsage]
+    assert report.auto == {"tool_error": 1, "posted": 1}
+
+
+def test_an_os_error_while_posting_leaves_the_draft_and_does_not_raise(
+    make: Callable[..., AEnv], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*args: Any, **kwargs: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    w = make()
+    monkeypatch.setattr(post, "ensure_jobs_dir", full)
+    report = w.step()
+    assert report.auto.get("tool_error", 0) + report.auto.get("dry_run_failed", 0) == 1
+    untouched(w)
+
+
+def test_a_too_old_pr_comment_blocks_every_automatic_post_without_a_dry_run(
+    make: Callable[..., AEnv],
+) -> None:
+    w = make()
+    w.p.set_pc(fpc.world([fpc.pr_state(PR1, head_sha=H1)], version="9.9.9"))
+    report = w.step()
+    assert report.auto == {"tool_unavailable": 1} and w.errors == []
+    assert w.p.review_calls() == [] and w.p.dry_runs() == []
+    untouched(w)
+    assert w.records().get("auto_blocked_by") == []  # nothing stored: the launch step reports
 
 
 @pytest.mark.parametrize("name", ["quick_action_ran", "approved_stale_head", "audit_failed_posted"])
@@ -731,6 +860,25 @@ def test_poll_retries_an_interrupted_automatic_post_after_the_recheck(
     assert first[:i] == again[:i] and first[i + 1 :] == again[i + 1 :]  # the same command
     assert [r["phase"] for r in w.p.audit()] == ["attempted", "outcome"] * 2
     assert {r["action"] for r in w.p.audit()} == {"auto_post"}
+
+
+def test_the_retry_compares_the_tier_the_post_gate_saw_not_the_stored_one(
+    make: Callable[..., AEnv],
+) -> None:
+    w = interrupted(make)
+    # the approve gate (or a block) raised the stored tier; the world is at that tier now too
+    w.sql("UPDATE rounds SET tier = 1 WHERE id = ?", w.p.rid)
+    w.set_world(paths=tuple(f"src/m{i}.py" for i in range(5)))
+    assert retry(w) == {w.p.rid: "waiting"} and len(w.p.writes()) == 1
+
+
+def test_cli_poll_retries_an_interrupted_automatic_post(make: Callable[..., AEnv]) -> None:
+    w = interrupted(make)
+    before = len(w.forge_reads())
+    code, out, _ = w.p.cli("poll", "--json")
+    assert code == 0, out
+    assert w.state() == "posted" and len(w.p.writes()) == 2
+    assert len(w.forge_reads()) > before  # forgectl was read again for the recheck
 
 
 RECHECK_BLOCKS: list[tuple[str, Callable[[AEnv], None]]] = [

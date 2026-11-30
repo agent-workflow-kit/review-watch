@@ -33,16 +33,17 @@ flags, the gate records and decision ids unchanged.
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 from . import gate, gateway, post
 from .audit import AuditWriter
 from .bind import RoundFacts, bind_facts
 from .config import LoadedConfig, RepoSettings
-from .discover import CycleHealth
+from .discover import CycleHealth, parse_version, supported_version
 from .errors import CliError
 from .hardrules import HardRuleConfig, HardRuleResult, check_hard_rules
 from .leases import CasLost, LeaseHeld, LeaseLost, round_lease_name
@@ -50,6 +51,7 @@ from .rounds import RoundBusy
 from .store import Store, StoreError
 
 _RISKS: Final = ("low", "medium", "high")
+_KEY: Final = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _FACTS: Final = (
     "SELECT r.head_sha, r.base_ref, r.meta, r.edited, r.reanchored, i.pr, i.pr_id, i.repo,"
     " r.item_id FROM rounds r JOIN items i ON i.id = r.item_id WHERE r.id = ?"
@@ -92,6 +94,15 @@ def hard_rule_config(loaded: LoadedConfig, repo: RepoSettings) -> HardRuleConfig
 def actor_for(policy: str) -> str:
     """The actor of an automatic post: ``auto:<post policy>`` (docs: Automatic actions)."""
     return f"auto:{policy}"
+
+
+def _gate_tier(records: Mapping[str, Any]) -> int | None:
+    """The tier the post gate was called with (``gate.GATE_TIER_KEY``); None when it is missing
+    or not a small integer (fail closed)."""
+    tier = records.get(gate.GATE_TIER_KEY)
+    if isinstance(tier, bool) or not isinstance(tier, int) or not 0 <= tier <= 3:
+        return None
+    return tier
 
 
 def decision_ids(
@@ -142,7 +153,7 @@ def _recheck(
         return False
     if row.edited or row.reanchored or row.revision != 1:
         return False
-    if row.head_sha is None or row.base_ref is None or row.tier is None or row.tier >= 3:
+    if row.head_sha is None or row.base_ref is None or (row.tier is not None and row.tier >= 3):
         return False
     if health.expired() or health.skipped(row.pr.partition("/")[0]):
         return False
@@ -153,6 +164,9 @@ def _recheck(
         return False
     records = _obj(row.gate_records)
     if records is None:
+        return False
+    gate_tier = _gate_tier(records)
+    if gate_tier is None or gate_tier >= 3:
         return False
     post_rec = records.get("post_gate")
     if not gate.acts(post_rec, repo.auto_post.policy) or not isinstance(post_rec, dict):
@@ -174,8 +188,18 @@ def _recheck(
         bound.facts, hard_rule_config(loaded, repo), "approve" if intent.approve else "post"
     )
     # the facts are the draft's own (head, base, CI, files) and the tier is no higher than the
-    # one the gate decided on
-    return not result.blocked and result.tier.tier <= row.tier
+    # one the post gate was called with (not the stored round tier, which the approve gate raises)
+    return not result.blocked and result.tier.tier <= gate_tier
+
+
+def _reply_key(reply: post.Reply) -> str:
+    """The ``warning`` key of a failed dry run: pr-comment's exit code and error code (a member
+    of its documented vocabulary), nothing else."""
+    if reply.exit_code is None:
+        return "lost"
+    if reply.malformed or reply.code is None:
+        return "malformed" if reply.malformed else f"exit_{reply.exit_code}"
+    return f"exit_{reply.exit_code}:{reply.code}"
 
 
 # --- the step -----------------------------------------------------------------------------------
@@ -187,6 +211,7 @@ class AutoStep(gate.GateStep):
 
     writer: AuditWriter | None = None
     post_interval: float | None = None  # the Poster's heartbeat interval (tests)
+    _pc_ok: bool | None = field(default=None, init=False, repr=False)  # the cycle's probe
 
     def _after_gate(self, round_id: str, report: gate.GateReport) -> None:
         if round_id not in report.gated:
@@ -203,10 +228,53 @@ class AutoStep(gate.GateStep):
             else:
                 outcome = "tool_error"
                 self.on_error(None, None, error.code, error.message)
+                self._warn(round_id, "auto_post_tool_error", error.code)
         except StoreError:
             outcome = "store_error"
             self.on_error(None, None, "store_error", "the store failed on an automatic post")
+        except OSError:  # a full disk, an audit or draft file: this round only, the rest go on
+            outcome = "tool_error"
+            self._warn(round_id, "auto_post_tool_error", "io_error")
         report.auto[outcome] = report.auto.get(outcome, 0) + 1
+
+    def _warn(self, round_id: str, code: str, key: str) -> None:
+        """One ``warn`` log event (the ``warning`` event: a code and a key, never raw text) for an
+        automatic post that failed in a way the human cannot see otherwise. Best effort."""
+        try:
+            found = self.store.conn.execute(
+                "SELECT r.item_id, i.pr FROM rounds r JOIN items i ON i.id = r.item_id"
+                " WHERE r.id = ?",
+                (round_id,),
+            ).fetchone()
+            if found is None:
+                return
+            data = {"code": code, "key": key if _KEY.fullmatch(key) else "unknown",
+                    "round": round_id, "pr": found[1]}  # fmt: skip
+            self.store.append_event(found[0], "warning", data, round_id=round_id, level="warn")
+        except (StoreError, OSError):
+            pass
+
+    def _pr_comment_usable(self) -> bool:
+        """``pr-comment --version`` once per cycle, the failure too (the launch step probes the
+        same tool later and reports it). A missing, failing, unreadable, lost or unsupported
+        answer is False: no automatic post, no state change."""
+        if self._pc_ok is None:
+            cmd = tuple(self.loaded.settings.pr_comment_cmd)
+            try:
+                res = gateway.pr_comment(
+                    cmd, ["--version"], cwd=self.store.root / "jobs", cancel=self.cancel
+                )
+            except (gateway.GatewayRefusal, OSError):
+                return False  # decided nothing: not remembered
+            if res.outcome in (gateway.Outcome.TIMEOUT, gateway.Outcome.CANCELLED):
+                return False  # a lost answer decides nothing: not remembered
+            text = (
+                parse_version("pr-comment", res.stdout)
+                if res.outcome is gateway.Outcome.EXITED and res.returncode == 0
+                else None
+            )
+            self._pc_ok = text is not None and supported_version("pr-comment", text)
+        return self._pc_ok
 
     def _auto(self, round_id: str) -> str:
         row = self._load(round_id)
@@ -224,7 +292,8 @@ class AutoStep(gate.GateStep):
             return "not_allowed"
         if row.edited or row.reanchored:
             return "not_pristine"
-        if row.records.get("auto_blocked_by") != [] or row.tier is None:
+        gate_tier = _gate_tier(row.records)
+        if row.records.get("auto_blocked_by") != [] or gate_tier is None:
             return "blocked"
         prow = post.Row.load(self.store, round_id)
         if prow.state != "drafted" or prow.revision != 1 or row.head_sha is None:
@@ -232,6 +301,9 @@ class AutoStep(gate.GateStep):
         stop = self._stop(row.pr, row.repo)
         if stop is not None:
             return stop
+
+        if not self._pr_comment_usable():
+            return "tool_unavailable"  # the launch step reports a missing or too old tool
 
         # step 4: the second binding, immediately before the dry run
         facts = round_facts(self.store, round_id)
@@ -246,7 +318,7 @@ class AutoStep(gate.GateStep):
             return "cancelled"
         hr = check_hard_rules(bound.facts, cfg, "post")
         codes = list(hr.codes)
-        if not hr.blocked and hr.tier.tier > row.tier:
+        if not hr.blocked and hr.tier.tier > gate_tier:
             codes.append("facts_unbound")  # the gate decided on a lower tier than the facts now
         if codes:
             self._block(round_id, codes, hr, post_policy)
@@ -274,10 +346,14 @@ class AutoStep(gate.GateStep):
                 reanchor_to=None, decision_ids=ids,
             )  # fmt: skip
         except (gateway.GatewayRefusal, OSError):
+            self._warn(round_id, "auto_post_dry_run_failed", "unavailable")
             return "dry_run_failed"
         self.guard()
         if reply.doc is None:
-            return "dry_run_failed"  # a refusal, a failure or a lost answer: the human decides
+            # a refusal, a failure or a lost answer: the human decides; a missing tool is silent
+            if reply.outcome is not gateway.Outcome.NOT_FOUND:
+                self._warn(round_id, "auto_post_dry_run_failed", _reply_key(reply))
+            return "dry_run_failed"
         stop = self._stop(row.pr, row.repo)
         if stop is not None:
             return stop

@@ -1767,6 +1767,7 @@ def _result(
 ) -> CommandResult:
     """``file_outcomes``: a human's fresh ``accept`` files the gate outcomes (Gate outcomes); the
     completion of an interrupted post files none (the human did not decide the draft's post)."""
+    who = _who(ctx)
     if done.verdict.kind != "posted":
         state = Row.load(store, row.id).state
         raise reply_error(done.reply, state=state)
@@ -1778,6 +1779,7 @@ def _result(
             for f in outcomes.file_outcomes(
                 store, ctx.config, row.id, actor=ctx.actor, action="accept", edited=row.edited,
                 approve=bool(ctx.args.approve),
+                actor_source=who.actor_source, stdin_tty=who.stdin_tty,
             )
         ]  # fmt: skip
     obj = views.round_by_n(store.conn, row.item_id, row.n)

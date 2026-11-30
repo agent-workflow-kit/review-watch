@@ -23,8 +23,10 @@ Nothing is filed for the approve gate of an edited round or for an ``accept`` wi
 Safety:
 
 * **Once per decision id.** A record whose ``outcome`` is set is never filed again; the field is
-  stored only after gatectl answered (a lost answer is re-filed by the next call, which gatectl
-  accepts: ``changed: false`` is success).
+  stored only after gatectl answered. A lost answer leaves the field unset, but nothing re-files
+  it: the round is already terminal and the filing runs once, right after the human action (a
+  later call, such as a replay, would find gatectl answering ``changed: false``, which counts as
+  success).
 * **Never blocks the action.** The human action already happened. gatectl missing, failing,
   answering off-contract or hanging is logged (``gate_outcome`` event with ``error``) and the
   outcome stays unfiled; nothing here raises for a tool's trouble.
@@ -160,6 +162,8 @@ def file_outcomes(
     edited: bool,
     approve: bool = False,
     writer: audit.AuditWriter | None = None,
+    actor_source: str = "default",
+    stdin_tty: bool = False,
 ) -> list[Filed]:
     """File every outcome the table asks for after a human ``action`` on the round. Returns the
     ones gatectl accepted, in order (post first). Never raises for a tool's or a record's
@@ -184,7 +188,10 @@ def file_outcomes(
         outcome = outcome_for(slot, rec, action=action, edited=edited, approve=approve)
         if outcome is None or not isinstance(rec, dict):
             continue
-        done = _file_one(store, loaded, writer, round_id, item[0], item[1], rec, outcome, actor)
+        done = _file_one(
+            store, loaded, writer, round_id, item[0], item[1], rec, outcome, actor,
+            {"actor_source": actor_source, "stdin_tty": stdin_tty},
+        )  # fmt: skip
         if done is not None:
             filed.append(done)
             _store(store, round_id, slot, done)
@@ -201,6 +208,7 @@ def _file_one(
     record: Mapping[str, Any],
     outcome: str,
     actor: str,
+    who: Mapping[str, Any],
 ) -> Filed | None:
     decision_id = str(record["decision_id"])
     try:
@@ -211,7 +219,7 @@ def _file_one(
     try:
         attempt = writer.attempt(
             action="gate_outcome", actor=actor, target=pr, decision_id=decision_id,
-            inputs={"round": round_id, "actor_source": "default", "stdin_tty": False},
+            inputs={"round": round_id, **who},
         )  # fmt: skip
     except (StoreError, OSError, ValueError):
         # Not audited, so not filed: the audit record announces every external action.
