@@ -16,7 +16,7 @@ One cycle (interface: Detection and the poll cycle), in this order:
    per pull request with a round in progress (``staleness.apply_pr_read``);
 7. the full cycle only (``--no-start`` is the preview and cancels, creates and submits nothing):
    settle the jobs and runs of closed rounds (``staleness.Closer``), retry automatic posts
-   (TODO(#31): the post module), gate the drafts (``gate.GateStep``), then start: create
+   (``post.poll_posting``), gate the drafts (``gate.GateStep``), then start: create
    a round per wanted item (``start``), recompute ``queue_reason`` (``Rounds.release_wait``,
    ``DailyLimit.settle``) and submit the queued rounds (``Launcher.launch_queued``);
 8. persist what ``status`` and the next cycle read, alert on a host that keeps failing;
