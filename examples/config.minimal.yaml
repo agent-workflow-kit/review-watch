@@ -1,0 +1,4 @@
+# The smallest working review-watch config: one host, everything else at its default.
+# Copy to ~/.config/review-watch/config.yaml. `hosts` is the only required key.
+hosts:
+  - git.example.com

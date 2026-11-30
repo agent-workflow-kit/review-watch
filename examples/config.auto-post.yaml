@@ -1,0 +1,14 @@
+# Automatic posting for ONE repository, behind a gatectl policy. Read the README section
+# "Automatic posting" first. Everything is off unless named here. Start with the gatectl
+# policy in shadow state: a shadow answer never posts, it only builds a track record.
+hosts:
+  - git.example.com
+
+max_post_tier: 1       # tier 0 and 1 only; tier 3 is never automatic whatever you set
+max_approve_tier: 0
+
+repos:
+  git.example.com/team/service:
+    auto_post:
+      enabled: true
+      policy: review-post
