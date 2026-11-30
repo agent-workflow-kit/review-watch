@@ -32,7 +32,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `views`, `readcmds` | 1 | the read side: stored items and rounds as the documented result objects, and `list`, `show` and `status` (read-only) |
 | `pathmatch` | 0 | the one path matcher and glob validator (`config` and `tiers` import it) |
 | `tiers` | 2 | deterministic tiers and the tier facts (paths via `pathmatch`) |
-| `hardrules` | 2 | the hard rules and their rule codes: pure facts in, failing codes out (builds on `tiers`; fact binding, which reads forgectl and feeds it, is `bind` (#33), and the automatic post and approve flow belongs to #34) |
+| `hardrules` | 2 | the hard rules and their rule codes: pure facts in, failing codes out (builds on `tiers`; fact binding, which reads forgectl and feeds it, is `bind` (#33), and the automatic post and approve flow is `autopost` (#34)) |
 | `rounds` | 3 | round creation, the state machine and its compare-and-set transitions, the round cap, the `pre-round` seam (on `items` and `leases`); the daily limit, retries and staleness are added by their own issues |
 | `launch` | 3 | jobsctl submission, inline `review-run run --no-wait` starts, capacity |
 | `start` | 3 | the start step of the cycle: which items get a round, the creation facts and tier, `Rounds.create` with the hook and the attentions |
@@ -48,6 +48,8 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Is
 | `post` | 4 | accept, the post intent and its recovery, re-anchoring, pr-comment calls |
 | `bind` | 5 | fact binding: four fresh forgectl reads bound to the draft's anchor head, as the hard rules' facts |
 | `gate` | 5 | gatectl calls, the declared input (`schemas/gate-input.json`), gate records, the poll cycle's gate step |
+| `autopost` | 5 | the automatic post and approve after a gate call (second binding, hard rules, dry run, `Poster`), and the recheck of poll's retry |
+| `outcomes` | 5 | `gatectl outcome` filed per gate record after a human action, once per decision id |
 | `tui` | 6 | the optional Textual browser |
 | `cli` | 0 to 6 | subcommands, exit codes, `--json`, the error envelope |
 
