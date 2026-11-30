@@ -548,17 +548,26 @@ class Finalizer:
         finally:
             held.close()
 
-    def resolve_job(self, job_id: str, as_: str, *, cancel: threading.Event | None = None) -> bool:
+    def resolve_job(
+        self,
+        job_id: str,
+        as_: str,
+        *,
+        cancel: threading.Event | None = None,
+        actor: str = ACTOR,
+    ) -> bool:
         """``jobsctl resolve <job> --as <as_>`` for a held job (a round that ends: closure,
         reject; #24 and the human actions). True when the job is resolved, already was, is no
-        longer held or is gone; False when jobsctl could not say (retry later). The caller holds
+        longer held because it ended, or is gone; False when jobsctl could not say (retry later)
+        or the job is no longer held but still alive (released by hand: ``queued``, ``starting``,
+        ``running``). ``actor`` is who resolves it (the human for a human action). The caller holds
         the round's lease and has checked it."""
         if as_ not in ("done", "failed", "canceled") or not is_valid_id("job_id", job_id):
             return False
         try:
             res = gateway.jobsctl(
                 self.settings.jobsctl_cmd,
-                ["resolve", job_id, "--as", as_, "--json", "--actor", ACTOR],
+                ["resolve", job_id, "--as", as_, "--json", "--actor", actor],
                 cwd=self.settings.jobs_dir,
                 cancel=cancel,
             )
@@ -571,7 +580,11 @@ class Finalizer:
         if res.returncode == 20:
             doc = _json_doc(res.stdout)
             error = doc.get("error") if doc is not None else None
-            return isinstance(error, dict) and error.get("reason") == "not_held"
+            if not isinstance(error, dict) or error.get("reason") != "not_held":
+                return False
+            details = error.get("details")
+            status = details.get("status") if isinstance(details, dict) else None
+            return status in ("done", "failed", "canceled")
         return False
 
     # -- the step --------------------------------------------------------------------------

@@ -265,3 +265,25 @@ def test_resolve_job_is_a_reusable_step_for_closure(tmp_path: Path, fake_tools: 
     assert e.fin.resolve_job(JOB, "canceled") is True  # already resolved: success
     assert e.fin.resolve_job("not a job", "done") is False
     assert e.fin.resolve_job(JOB, "bogus") is False
+
+
+def test_resolve_job_accepts_not_held_only_for_a_terminal_job(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_fenv(
+        tmp_path, fake_tools, rr=fr.world(),
+        jc=fj.world([fj.job(JOB, status="queued")]),
+    )  # fmt: skip
+    assert e.fin.resolve_job(JOB, "canceled") is False  # released by hand: still alive
+    (tmp_path / "two").mkdir()
+    e2 = make_fenv(
+        tmp_path / "two", fake_tools, rr=fr.world(), jc=fj.world([fj.job(JOB, status="running")])
+    )
+    assert e2.fin.resolve_job(JOB, "canceled") is False
+
+
+def test_resolve_job_sends_the_given_actor(tmp_path: Path, fake_tools: Toolbox) -> None:
+    e = make_fenv(tmp_path, fake_tools, rr=fr.world(), jc=held_world())
+    assert e.fin.resolve_job(JOB, "canceled", actor="human:me") is True
+    [call] = calls(e, "resolve")
+    assert call.argv[call.argv.index("--actor") + 1] == "human:me"

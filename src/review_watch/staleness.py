@@ -95,6 +95,7 @@ _ROUND_PR_SQL: Final = "SELECT i.pr FROM rounds r JOIN items i ON i.id = r.item_
 _RUN_LIVE: Final = frozenset({"running", "escalated"})
 _JOB_ENDED: Final = frozenset({"done", "failed", "canceled"})
 _JOB_QUEUED: Final = frozenset({"queued", "starting"})
+_ENDED: Final = frozenset({"closed", "rejected"})  # the rounds whose jobs and runs are settled
 _BUSY: Final = (CasLost, LeaseHeld, LeaseLost, ItemCasLost, IllegalRoundTransition)
 
 
@@ -240,6 +241,11 @@ class Settlement:
     round_id: str
     status: str
     detail: str | None = None
+    # What this settlement itself did (``reject`` reports them): a live run cancelled, a held job
+    # resolved ``canceled``, a queued or starting job cancelled.
+    run_canceled: bool = False
+    job_resolved: bool = False
+    job_canceled: bool = False
 
 
 class _Pending(Exception):
@@ -277,11 +283,13 @@ class Closer:
         settings: LaunchSettings,
         *,
         heartbeat_interval: float | None = None,
+        actor: str = ACTOR,
     ) -> None:
         self.store = store
         self.leases = leases
         self.settings = settings
         self._interval = heartbeat_interval
+        self.actor = actor  # the ``--actor`` of every cancel and resolve (``reject``: the human)
 
     # -- public ----------------------------------------------------------------------------
 
@@ -356,8 +364,8 @@ class Closer:
 
     def _load(self, round_id: str) -> _Row | None:
         found = self.store.conn.execute(_ROUND_SQL, (round_id,)).fetchone()
-        if found is None or found[3] != "closed":
-            return None  # never cancel for a round that is not closed
+        if found is None or found[3] not in _ENDED:
+            return None  # never cancel for a round that is neither closed nor rejected
         owner = self.store.conn.execute(_ROUND_PR_SQL, (round_id,)).fetchone()
         if owner is None:
             return None
@@ -370,13 +378,19 @@ class Closer:
             return Settlement(round_id, "dropped", "not_closed")
         job_ids = self._job_ids(row, lease, cancel)
         jobs = [self._job(j, lease, cancel) for j in job_ids]
-        runs_live = self._runs(row, lease, cancel)
+        runs_live, run_canceled = self._runs(row, lease, cancel)
         for state in jobs:
             if state == "running" and not runs_live:
                 # a running job with no run yet: its run appears later and is cancelled then
                 raise _Pending("job_running_no_run")
         self._forget(round_id, lease)
-        return Settlement(round_id, "settled")
+        return Settlement(
+            round_id,
+            "settled",
+            run_canceled=run_canceled,
+            job_resolved="resolved" in jobs,
+            job_canceled="canceled" in jobs,
+        )
 
     def _forget(self, round_id: str, lease: Lease) -> None:
         with self.store.transaction():
@@ -451,7 +465,9 @@ class Closer:
         return mode is True
 
     def _job(self, job_id: str, lease: Lease, cancel: threading.Event) -> str:
-        """Cancel one job; returns its last known status (``running`` means left to its run)."""
+        """Cancel one job. Returns what happened: ``canceled`` (a queued job cancelled now),
+        ``resolved`` (a held job resolved ``canceled`` now), ``ended`` (it was over already),
+        ``gone`` or ``running`` (left to its run)."""
         for _ in range(2):  # a cancel refused as ``live`` means it started: read it again
             shown = self._call(lease, cancel, "jobsctl", ["show", job_id, "--no-output", "--json"])
             if shown.returncode == 10:
@@ -461,12 +477,12 @@ class Closer:
             if not isinstance(status, str):
                 raise _Pending("job_unreadable")
             if status in _JOB_ENDED:
-                return status
+                return "ended"
             if status == "running":
                 return "running"
             if status in _JOB_QUEUED:
                 res = self._call(
-                    lease, cancel, "jobsctl", ["cancel", job_id, "--json", "--actor", ACTOR]
+                    lease, cancel, "jobsctl", ["cancel", job_id, "--json", "--actor", self.actor]
                 )
                 if res.ok or res.returncode == 10:
                     return "canceled"
@@ -478,18 +494,19 @@ class Closer:
                     lease,
                     cancel,
                     "jobsctl",
-                    ["resolve", job_id, "--as", "canceled", "--json", "--actor", ACTOR],
+                    ["resolve", job_id, "--as", "canceled", "--json", "--actor", self.actor],
                 )
                 if res.ok or res.returncode == 10:
-                    return "canceled"
+                    return "resolved"
                 if res.returncode == 20 and _refusal_reason(res.stdout) == "not_held":
                     continue
                 raise _Pending("job_resolve_failed")
             raise _Pending("job_status_unknown")
         raise _Pending("job_cancel_refused")
 
-    def _runs(self, row: _Row, lease: Lease, cancel: threading.Event) -> bool:
-        """Cancel the round's live runs; True when a live run was found (and cancelled)."""
+    def _runs(self, row: _Row, lease: Lease, cancel: threading.Event) -> tuple[bool, bool]:
+        """Cancel the round's live runs; ``(found_live, canceled)``: a live run was found (and
+        cancelled), and some ``cancel`` call landed on a run that still existed."""
         mine, number = f"rw-item={row.item_id}", f"rw-round={row.n}"
         res = self._call(
             lease, cancel, "review-run", ["list", "--label", mine, "--label", number, "--json"]
@@ -500,6 +517,7 @@ class Closer:
             raise _Pending("run_lookup_failed")
         seen: set[str] = set()
         found_live = False
+        canceled = False
         for r in runs:
             labels = r.get("labels") if isinstance(r, dict) else None
             if (
@@ -516,21 +534,22 @@ class Closer:
             state = r.get("state")
             if state in _RUN_LIVE:
                 found_live = True
-                self._cancel_run(r["run_id"], lease, cancel)
+                canceled = self._cancel_run(r["run_id"], lease, cancel) or canceled
             elif state not in ("done", "failed"):
                 raise _Pending("run_state_unknown")
         if row.run_id is not None and row.run_id not in seen and is_valid_id("run_id", row.run_id):
-            self._cancel_run(row.run_id, lease, cancel)
+            canceled = self._cancel_run(row.run_id, lease, cancel) or canceled
         if doc is not None and doc.get("truncated") is True:
             raise _Pending("run_lookup_truncated")
-        return found_live
+        return found_live, canceled
 
-    def _cancel_run(self, run_id: str, lease: Lease, cancel: threading.Event) -> None:
+    def _cancel_run(self, run_id: str, lease: Lease, cancel: threading.Event) -> bool:
+        """Cancel one run; True when the answer records this cancel request on the run."""
         res = self._call(
-            lease, cancel, "review-run", ["cancel", run_id, "--json", "--actor", ACTOR]
+            lease, cancel, "review-run", ["cancel", run_id, "--json", "--actor", self.actor]
         )
         if res.returncode == 10:  # the run is gone
-            return
+            return False
         if not res.ok:
             raise _Pending("run_cancel_failed")
         doc = _doc(res.stdout)
@@ -538,6 +557,7 @@ class Closer:
         if not isinstance(run, dict) or not _cancel_landed(run):
             # exit 0 is not proof: a runner that outlives cancel's wait leaves the run running
             raise _Pending("run_cancel_unconfirmed")
+        return run.get("cancel_requested_at") is not None
 
 
 def _cancel_landed(run: dict[str, Any]) -> bool:
