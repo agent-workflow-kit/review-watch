@@ -133,6 +133,7 @@ CANCEL_PENDING_KEY: Final = _CANCEL_META
 _TOOL_LEVEL_DETAILS: Final = frozenset({
     "gateway_refused", "spawn_failed", "run_lookup_failed", "run_lookup_truncated",
     "previous_lookup_failed", "capacity_unreadable", "job_lookup_failed", "job_add_failed",
+    "version_timeout",
 })  # fmt: skip
 _MAX_HOOK_IDS: Final = 16  # decision ids kept on a round (the same cap as the CLI's)
 _OVERRIDE_ACTOR_RE: Final = re.compile(r"human:[A-Za-z0-9._@-]{1,64}")
@@ -697,6 +698,8 @@ class Launcher:
         names = [self.settings.review_run_cmd[0]]
         if use_jobs:
             names.append(self.settings.jobsctl_cmd[0])
+        if automatic:
+            names.append(self.settings.pr_comment_cmd[0])
         for name in names:
             if shutil.which(name) is None:
                 raise _Blocked("tool_missing", hold=False)

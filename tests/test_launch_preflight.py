@@ -5,6 +5,7 @@ A tool that is missing, fails, prints anything else or is another minor blocks t
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -113,6 +114,86 @@ def test_a_timed_out_probe_decides_nothing_and_is_retried(
     assert e.launcher.launch(rid).status == "started"  # not remembered: asked again
 
 
+def probe_backend(outcome: gateway.Outcome, seen: list[gateway.Call] | None = None):
+    def backend(call: gateway.Call) -> gateway.Result:
+        if "--version" in call.argv:
+            if seen is not None:
+                seen.append(call)
+            return gateway.Result(call.argv, outcome, None)
+        return gateway._spawn(call)  # pyright: ignore[reportPrivateUsage]
+
+    return backend
+
+
+def test_a_timed_out_probe_ends_the_cycle_after_one_wait(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_env(tmp_path, fake_tools)
+    for n in (1, 2, 3):
+        e.new_round(n)
+    seen: list[gateway.Call] = []
+    with gateway.use_backend(probe_backend(gateway.Outcome.TIMEOUT, seen)):
+        report = e.launcher.launch_queued()
+    assert len(seen) == 1
+    assert [(r.status, r.detail) for r in report.results] == [("deferred", "version_timeout")]
+
+
+def test_the_probe_call_is_capped_in_time_and_output(tmp_path: Path, fake_tools: Toolbox) -> None:
+    e = make_env(tmp_path, fake_tools)
+    _, rid = e.new_round()
+    seen: list[gateway.Call] = []
+
+    def backend(call: gateway.Call) -> gateway.Result:
+        if "--version" in call.argv:
+            seen.append(call)
+        return gateway._spawn(call)  # pyright: ignore[reportPrivateUsage]
+
+    with gateway.use_backend(backend):
+        assert e.launcher.launch(rid).status == "started"
+    assert (seen[0].timeout, seen[0].max_stdout) == (
+        gateway.TIMEOUT_VERSION,
+        gateway.MAX_STDOUT_VERSION,
+    )
+
+
+def test_an_over_cap_version_output_is_cut_off_by_the_gateway(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    fr.install(fake_tools, fr.world(faults=raw("x" * 20_000)))
+    res = gateway.review_run(["review-run"], ["--version"])
+    assert res.outcome is gateway.Outcome.OUTPUT_TOO_LARGE
+    assert len(res.stdout or "") <= 2 * gateway.MAX_STDOUT_VERSION
+
+
+def test_an_over_cap_outcome_is_tool_too_old(tmp_path: Path, fake_tools: Toolbox) -> None:
+    e = make_env(tmp_path, fake_tools)
+    _, rid = e.new_round()
+    with gateway.use_backend(probe_backend(gateway.Outcome.OUTPUT_TOO_LARGE)):
+        res = e.launcher.launch(rid)
+    assert (res.status, res.detail) == ("blocked", "tool_too_old")
+
+
+def test_a_cancelled_probe_is_lease_lost_and_not_cached(
+    tmp_path: Path, fake_tools: Toolbox
+) -> None:
+    e = make_env(tmp_path, fake_tools)
+    _, rid = e.new_round()
+    seen: list[gateway.Call] = []
+    with gateway.use_backend(probe_backend(gateway.Outcome.CANCELLED, seen)):
+        res = e.launcher.launch(rid)
+    assert res.status == "lease_lost"
+    assert e.launcher.launch(rid).status == "started"  # asked again
+
+
+def test_a_spawn_failed_probe_defers_and_is_not_cached(tmp_path: Path, fake_tools: Toolbox) -> None:
+    e = make_env(tmp_path, fake_tools)
+    _, rid = e.new_round()
+    with gateway.use_backend(probe_backend(gateway.Outcome.SPAWN_FAILED)):
+        res = e.launcher.launch(rid)
+    assert (res.status, res.detail) == ("deferred", "spawn_failed")
+    assert e.launcher.launch(rid).status == "started"  # asked again
+
+
 def test_the_probe_runs_once_per_launcher_and_the_failure_is_remembered(
     tmp_path: Path, fake_tools: Toolbox
 ) -> None:
@@ -210,3 +291,15 @@ def test_version_probe_is_refused_by_the_gateway_only_in_its_exact_form() -> Non
         gateway.review_run(["review-run"], ["--version", "x"])
     with pytest.raises(gateway.GatewayRefusal):
         gateway.pr_comment(["pr-comment"], ["--version", "x"])
+
+
+def test_a_non_executable_pr_comment_is_tool_missing(tmp_path: Path, fake_tools: Toolbox) -> None:
+    fp.install(fake_tools, fp.world())
+    e = make_env(tmp_path, fake_tools, extra=AUTO)
+    plain = tmp_path / "pr-comment-plain"
+    plain.write_text("#!/bin/sh\nexit 0\n")
+    plain.chmod(0o644)
+    e.launcher.settings = dataclasses.replace(e.settings, pr_comment_cmd=(str(plain),))
+    _, rid = e.new_round()
+    res = e.launcher.launch(rid)
+    assert (res.status, res.detail) == ("blocked", "tool_missing")
