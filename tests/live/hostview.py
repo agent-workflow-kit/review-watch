@@ -29,6 +29,19 @@ def my_posts(world: LiveWorld, pr: SandboxPr) -> list[dict[str, Any]]:
     ]
 
 
+SUMMARY_MARKER = "A review."  # the seeded draft's summary: one per posted review
+
+
+def review_count(world: LiveWorld, pr: SandboxPr) -> int:
+    """How many reviews the reviewer account posted: GitHub counts reviews; GitLab posts several
+    notes per review (summary and one per finding), so it counts the summary notes."""
+    posts = my_posts(world, pr)
+    assert world.sandbox is not None
+    if world.sandbox.backend == "github":
+        return len(posts)
+    return sum(1 for note in posts if SUMMARY_MARKER in str(note.get("body", "")))
+
+
 def approved_by_me(world: LiveWorld, pr: SandboxPr) -> bool:
     assert world.sandbox is not None
     sb = world.sandbox

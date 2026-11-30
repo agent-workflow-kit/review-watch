@@ -40,6 +40,7 @@ def test_edit_with_a_real_vim_stores_a_new_revision(world: LiveWorld) -> None:
     session = PtySession(
         world.rw_argv("edit", seeded.round_id, *HUMAN),
         world.env(extra={"EDITOR": f"{vim} -N -u NONE -n -i NONE", "VISUAL": ""}), world.work,
+        cleanup=world.cleanup,
     )  # fmt: skip
     time.sleep(2.0)
     session.read(1.0)
@@ -58,6 +59,7 @@ def test_a_non_blocking_editor_stores_nothing_and_the_message_says_so(world: Liv
         world.rw_argv("edit", seeded.round_id, *HUMAN),
         world.env(extra={"EDITOR": "/bin/true", "VISUAL": ""}),
         world.work,
+        cleanup=world.cleanup,
     )
     result = session.finish(60)
     assert result.timed_out is False, result.output
@@ -74,6 +76,7 @@ def test_the_editors_stdout_goes_to_stderr_when_stdout_is_a_pipe(world: LiveWorl
         world.env(extra={"EDITOR": "/bin/echo EDITOR-OUT", "VISUAL": ""}),
         world.work,
         stdout_pipe=True,
+        cleanup=world.cleanup,
     )  # fmt: skip
     result = session.finish(60)
     assert "EDITOR-OUT" not in result.stdout, result.stdout
@@ -93,7 +96,7 @@ def test_browse_exits_and_restores_the_terminal(
     SIGHUP 129, and the alternate screen is left in every case."""
     seeded = seed_drafted_round(world, world.factory())
     del seeded
-    session = PtySession(world.rw_argv("browse"), world.env(), world.work)
+    session = PtySession(world.rw_argv("browse"), world.env(), world.work, cleanup=world.cleanup)
     assert session.wait_for(ALT_ON, 30), session.read(1)
     time.sleep(1.5)
     if isinstance(action, str):
@@ -113,12 +116,16 @@ def test_browse_hands_the_terminal_to_a_real_editor_and_takes_it_back(world: Liv
         world.rw_argv("browse"),
         world.env(extra={"EDITOR": f"{vim} -N -u NONE -n -i NONE", "VISUAL": ""}),
         world.work,
+        cleanup=world.cleanup,
     )
     assert session.wait_for(ALT_ON, 30)
     time.sleep(2.0)
     session.send("e")
     time.sleep(3.0)
     session.send("\x1b:q!\r")
+    # review-watch pauses for Enter after the editor ("Press Enter to return to review-watch").
+    assert session.wait_for("Press Enter", 30), session.read(1)
+    session.send("\r")
     time.sleep(2.0)
     session.send("q")
     result = session.finish(30)

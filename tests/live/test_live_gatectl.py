@@ -94,8 +94,9 @@ def test_shadow_never_blocks_and_enforced_denies_with_the_documented_exits(gate:
 
 def test_outcomes_are_idempotent_and_a_disagree_drops_the_gate_to_shadow(gate: LiveWorld) -> None:
     """Outcome filing: a repeat is `changed: false`; an automatic `agree` never counts; a
-    `disagree` on an enforced allow drops the scope to shadow; unknown id is 10 and an ambiguous
-    prefix is 21."""
+    `disagree` on an enforced allow drops the scope to shadow; an unknown id is 10 and a prefix
+    that is too short (`gd-`) is a usage error, 2. (An ambiguous prefix, 21, needs two ids that
+    share six characters and is not produced here.)"""
     set_state(gate, "live-gate", "enforced", REPO)
     first = parse_json(check(gate, "live-gate"))
     second = parse_json(check(gate, "live-gate"))
@@ -116,7 +117,7 @@ def test_outcomes_are_idempotent_and_a_disagree_drops_the_gate_to_shadow(gate: L
     shown = parse_json(gate.tool("gatectl", "show", second["decision_id"], "--json"))
     assert shown["effective_outcome"] == "pending", "an automatic agree must never count"
     assert gate.tool("gatectl", "outcome", "gd-aaaaaaaaaaaa", "agree", *HUMAN, "--json").code == 10
-    assert gate.tool("gatectl", "outcome", "gd-", "agree", *HUMAN, "--json").code == 21
+    assert gate.tool("gatectl", "outcome", "gd-", "agree", *HUMAN, "--json").code == 2
     miss = gate.tool(
         "gatectl",
         "outcome",

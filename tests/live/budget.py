@@ -35,6 +35,10 @@ class Budget:
                 f"{self.limits.max_seconds}"
             )
 
+    def remaining(self) -> float:
+        """Seconds left under ``max_seconds`` (never negative)."""
+        return max(0.0, self.limits.max_seconds - (self._clock() - self._started))
+
     def reserve_run(self, label: str) -> None:
         """Count one billed step before it starts; raises, and records nothing, over a cap."""
         self.check_time()

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from tests.live.gate_setup import RULE_POLICY, set_state, write_gatectl_config
-from tests.live.hostview import approved_by_me, my_posts
+from tests.live.hostview import approved_by_me, my_posts, review_count
 from tests.live.seeded import Seeded, list_items, seed_drafted_round
 from tests.live.world import LiveWorld, parse_json
 
@@ -66,7 +66,7 @@ def test_enforced_gate_posts_automatically_through_dry_run_and_expect_plan(
         world, world.factory(), extra_rw=auto_config(world), expect=("drafted", "posting", "posted")
     )
     assert poll_until(world, seeded, ("posted",)) == "posted"
-    assert len(my_posts(world, seeded.pr)) == 1
+    assert review_count(world, seeded.pr) == 1
     lines = log_lines(world)
     gate = [r for r in lines if r.get("event") == "gate_call"]
     assert gate, "poll must have called gatectl"
@@ -121,6 +121,8 @@ def test_automatic_approve_is_blocked_while_pr_comment_allow_auto_approve_is_fal
     )
     poll_until(world, seeded, ("posted",))
     text = (world.state_dir / "log.jsonl").read_text(encoding="utf-8")
-    assert text.count("auto_post_dry_run_failed") == 1, "exactly one warning per failed dry run"
-    assert "auto_approve_disabled" in text
+    warned = [ln for ln in text.splitlines() if "auto_post_dry_run_failed" in ln]
+    assert len(warned) == 1, "exactly one warning per failed dry run"
+    # The warning's key is pr-comment's exit code and error code: the refusal is exit 20.
+    assert "exit_20:refused" in warned[0], warned[0]
     assert not approved_by_me(world, seeded.pr)

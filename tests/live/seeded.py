@@ -41,6 +41,7 @@ def poll_until_item(world: LiveWorld, pr: SandboxPr, *, start: bool, **kw: Any) 
     flags = [] if start else ["--no-start"]
     last = ""
     for _ in range(LIST_ATTEMPTS):
+        world.budget.check_time()
         out, report = world.rw_json("poll", *flags, timeout=1500, **kw)
         assert out.code == 0, out.describe()
         found = list_items(world, pr)

@@ -9,6 +9,7 @@ and cancel the run in a finalizer.
 
 from __future__ import annotations
 
+import secrets
 import signal
 import time
 from typing import Any
@@ -23,6 +24,7 @@ from tests.live.world import LiveWorld, parse_json
 pytestmark = pytest.mark.live
 ACTOR = ["--actor", "auto:review-watch"]
 LABELS = ["--label", "rw-item=live", "--label", "rw-round=1"]
+UNKNOWN_RUN = "rr-aaaaaaaa"  # well formed, never created: exit 10, not a usage error
 
 
 def need_review_run(world: LiveWorld) -> None:
@@ -36,13 +38,6 @@ def write_review_run_hooks(world: LiveWorld, pre_run: str) -> None:
     path.write_text(
         yaml.safe_dump({"hooks": {"pre-run": [{"cmd": pre_run, "timeout": "30s"}]}}),
         encoding="utf-8",
-    )
-
-
-def cancel_on_cleanup(world: LiveWorld, run_id: str) -> None:
-    world.cleanup.add(
-        f"cancel review-run {run_id}",
-        lambda: world.tool("review_run", "cancel", run_id, "--json", *ACTOR, timeout=300).code,
     )
 
 
@@ -81,7 +76,7 @@ def test_previous_run_that_does_not_exist_is_refused_before_any_run(world: LiveW
         "run",
         pr.ref,
         "--previous",
-        "rr-00000000",
+        UNKNOWN_RUN,
         "--no-wait",
         "--json",
         "--mode",
@@ -92,7 +87,7 @@ def test_previous_run_that_does_not_exist_is_refused_before_any_run(world: LiveW
     assert out.code == 10, out.describe()
     listing = parse_json(world.tool("review_run", "list", "--pr", pr.ref, "--json"))
     assert (listing["runs"] if isinstance(listing, dict) else listing) == []
-    assert world.tool("review_run", "show", "rr-00000000", "--no-refresh", "--json").code == 10
+    assert world.tool("review_run", "show", UNKNOWN_RUN, "--no-refresh", "--json").code == 10
 
 
 @pytest.mark.parametrize(("hook", "state", "reason_key", "reason"), [
@@ -138,20 +133,18 @@ def test_a_pre_run_escalation_under_jobsctl_holds_the_job_until_reject_resolves_
     pr = world.factory().open_pr()
     world.write_configs(use_jobsctl=True, pass_env=[canonical])
     item = poll_until_item(world, pr, start=True)
-    held = eventually(
-        lambda: (
-            (j := parse_json(world.tool("jobsctl", "list", "--status", "held", "--json"))) and j
-        ),
-        "a held job exists",
-        attempts=6,
-        wait=10,
-    )
-    assert held
+
+    def held_jobs() -> list[dict[str, Any]]:
+        doc = parse_json(world.tool("jobsctl", "list", "--status", "held", "--json"))
+        return [j for j in doc["jobs"] if j["status"] == "held" and j["hold_reason"] == "exit_13"]
+
+    held = eventually(held_jobs, "a job is held with exit_13", attempts=6, wait=10)
+    held_ids = {j["id"] for j in held}
     out, doc = world.rw_json("reject", item["id"], "--yes", "--actor", "human:live")
     assert out.code == 0, out.describe()
-    listing = parse_json(world.tool("jobsctl", "list", "--all", "--json"))
-    jobs = listing["jobs"] if isinstance(listing, dict) else listing
-    assert jobs and all(j["status"] != "held" for j in jobs), jobs
+    listing = parse_json(world.tool("jobsctl", "list", "--all", "--json"))["jobs"]
+    after = {j["id"]: j["status"] for j in listing}
+    assert {i: after.get(i) for i in held_ids} == dict.fromkeys(held_ids, "canceled"), after
 
 
 def test_run_no_wait_returns_a_running_run_and_cancel_ends_it(single_world: LiveWorld) -> None:
@@ -161,7 +154,8 @@ def test_run_no_wait_returns_a_running_run_and_cancel_ends_it(single_world: Live
     need_review_run(world)
     world.write_configs()
     pr = world.factory().open_pr(request_review=False)
-    with world.billed_scope("review-run run --no-wait"):
+    tag = f"live=nowait-{secrets.token_hex(4)}"
+    with world.billed_scope("review-run run --no-wait", undo=world.cancel_runs("--label", tag)):
         out = world.tool(
             "review_run",
             "run",
@@ -171,18 +165,16 @@ def test_run_no_wait_returns_a_running_run_and_cancel_ends_it(single_world: Live
             "--mode",
             "headless",
             *LABELS,
+            "--label",
+            tag,
             *ACTOR,
             timeout=1800,
         )
     assert out.code == 0, out.describe()
     run = parse_json(out)
-    cancel_on_cleanup(world, run["run_id"])
     assert run["state"] == "running" and run["phase"] == "session"
     assert run["head_sha"] == pr.head_sha and run["pr"] == pr.ref
-    assert run["labels"] == ["rw-item=live", "rw-round=1"] or sorted(run["labels"]) == [
-        "rw-item=live",
-        "rw-round=1",
-    ]
+    assert sorted(run["labels"]) == sorted(["rw-item=live", "rw-round=1", tag])
     assert run.get("agent_id") and run.get("csession_id")
     for flags in (["--label", "rw-item=live", "--label", "rw-round=1"], ["--label", "rw-item"]):
         found = parse_json(world.tool("review_run", "list", *flags, "--json"))
@@ -205,26 +197,24 @@ def test_sigterm_during_a_blocking_run_ends_it_143(single_world: LiveWorld) -> N
     need_review_run(world)
     world.write_configs()
     pr = world.factory().open_pr(request_review=False)
-    with world.billed_scope("review-run run (blocking)"):
+    tag = f"live=sigterm-{secrets.token_hex(4)}"
+    with world.billed_scope("review-run run (blocking)", undo=world.cancel_runs("--label", tag)):
         child = world.runner.start(
             [str(world.settings.tool("review_run")), "run", pr.ref, "--json", "--mode", "headless",
-             *LABELS, "--label", "live=sigterm", *ACTOR],
+             *LABELS, "--label", tag, *ACTOR],
             env=world.env(), cwd=world.work,
         )  # fmt: skip
         found: list[Any] = []
 
         def created() -> bool:
-            listing = parse_json(
-                world.tool("review_run", "list", "--label", "live=sigterm", "--json")
-            )
+            listing = parse_json(world.tool("review_run", "list", "--label", tag, "--json"))
             found[:] = listing["runs"] if isinstance(listing, dict) else listing
             return bool(found)
 
         eventually(created, "the run exists", attempts=18, wait=10)
-        cancel_on_cleanup(world, found[0]["run_id"])
         time.sleep(1)
         child.signal_child(signal.SIGTERM)
-        out = child.finish(180)
+        out = child.finish(world.limit(180))
     assert out.code == 143 and not out.timed_out, out.describe()
     state = run_state(world, found[0]["run_id"])
     assert state["state"] in ("failed", "running"), state

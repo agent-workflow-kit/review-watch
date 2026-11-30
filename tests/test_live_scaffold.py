@@ -4,10 +4,13 @@ a tool or a model. The live tests themselves are deselected; these tests run in 
 from __future__ import annotations
 
 import ast
+import json
 import os
+import re
 import signal
 import stat
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,8 @@ import yaml
 
 from tests.live.budget import Budget, BudgetExceeded
 from tests.live.cleanup import Cleanup
+from tests.live.conftest import finish_world
+from tests.live.ptyrun import PtySession
 from tests.live.runner import Runner, redact
 from tests.live.settings import (
     CI_VARIABLES,
@@ -26,7 +31,8 @@ from tests.live.settings import (
     LiveRefusal,
     load_settings,
 )
-from tests.live.util import eventually
+from tests.live.util import eventually, set_time_guard
+from tests.live.world import check_ancestors, make_world_root
 
 ROOT = Path(__file__).resolve().parent.parent
 LIVE_DIR = ROOT / "tests" / "live"
@@ -78,6 +84,7 @@ class Setup:
         self.cfg = base_config(tools)
         self.path = tmp_path / "outside" / "live.yaml"
         self.path.parent.mkdir(exist_ok=True)
+        self.path.parent.chmod(0o700)
         self.env: dict[str, str] = {
             ENV_OPT_IN: "1",
             ENV_CONFIG: str(self.path),
@@ -503,15 +510,6 @@ def test_make_live_exists_and_is_not_part_of_verify() -> None:
     assert "live" not in test_recipe
 
 
-def test_the_live_guard_still_refuses_crontab_and_tmux_in_live_tests() -> None:
-    """The exec guard in conftest no longer exempts `live` tests (the suite never needs them)."""
-    source = (ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
-    assert (
-        'get_closest_marker("live")'
-        not in source.split("def no_state_changing_tools")[1].split("def pytest_collection")[0]
-    )
-
-
 def test_the_live_docs_exist_and_the_checklist_covers_every_live_test() -> None:
     doc = (ROOT / "docs" / "live-tests.md").read_text(encoding="utf-8")
     missing = []
@@ -590,3 +588,359 @@ def test_with_the_opt_in_in_ci_the_session_stops(
     result = _run_live(pytester, monkeypatch, **{ENV_OPT_IN: "1", "CI": "true"})
     assert result.ret == 2
     result.stdout.fnmatch_lines(["*live tests never run in CI*"])
+
+
+# --- round 1 review: the guards and the billed cleanup ----------------------------------------
+
+
+def test_the_exec_guard_refuses_crontab_and_tmux_inside_a_live_test(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live-marked test that reaches the guarded Popen is refused before anything executes."""
+    monkeypatch.setenv("REVIEW_WATCH_LIVE", "1")
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    pytester.makeconftest(
+        "from tests.conftest import no_state_changing_tools, pytest_collection_modifyitems\n"
+    )
+    pytester.makepyfile(
+        """
+        import subprocess
+        import pytest
+
+        @pytest.mark.live
+        def test_refused():
+            for argv in (["/usr/bin/crontab", "-l"], ["tmux", "ls"], ["env", "tmux", "ls"]):
+                with pytest.raises(AssertionError, match="must not run"):
+                    subprocess.Popen(argv)
+        """
+    )
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-q")
+    result.assert_outcomes(passed=1)
+
+
+def test_the_docs_table_and_the_collected_live_tests_agree() -> None:
+    """Every test the table names exists, and every live test function is in the table."""
+    doc = (ROOT / "docs" / "live-tests.md").read_text(encoding="utf-8")
+    table = doc.split("## What the suite checks", 1)[1].split("## Every issue-comment item", 1)[0]
+    named = set(re.findall(r"^\| `(test_[a-z0-9_]+)` \|", table, flags=re.MULTILINE))
+    defined = {
+        node.name
+        for path in live_modules()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    }
+    assert named - defined == set(), "the table names tests that do not exist"
+    assert defined - named == set(), "tests missing from the table"
+
+
+# settings: round 1 guards
+
+
+def test_env_names_must_be_rw_live_distinct_and_never_a_variable_the_suite_sets(
+    setup: Setup,
+) -> None:
+    host = setup.cfg["hosts"]["github"]
+    for name in ("GH_TOKEN", "HOME", "PATH", "ANTHROPIC_API_KEY", "rw_live_gh", "OTHER_NAME"):
+        host["token_env"] = name
+        setup.env[name] = TOKEN
+        with pytest.raises(LiveRefusal, match="environment variable name|sets itself"):
+            setup.load()
+    host["token_env"] = "RW_LIVE_GH"
+    host["author_token_env"] = "RW_LIVE_GH"
+    with pytest.raises(LiveRefusal, match="already used"):
+        setup.load()
+    host["author_token_env"] = "RW_LIVE_GH_AUTHOR"
+    setup.cfg["llm_key_env"] = "RW_LIVE_GH_AUTHOR"
+    with pytest.raises(LiveRefusal, match="already used"):
+        setup.load()
+    setup.cfg["llm_key_env"] = "ANTHROPIC_API_KEY"
+    with pytest.raises(LiveRefusal, match="environment variable name"):
+        setup.load()
+
+
+def test_credential_names_are_distinct_across_hosts(setup: Setup) -> None:
+    gitlab = dict(setup.cfg["hosts"]["github"])
+    gitlab.update(
+        backend="gitlab", host="gitlab.com", repo="grp/sub/rw-sandbox", login="gl-reviewer",
+        author_login="gl-author",
+    )  # fmt: skip
+    setup.cfg["hosts"]["gitlab"] = gitlab
+    setup.env[ENV_CONFIRM] += ",gitlab.com/grp/sub/rw-sandbox"
+    with pytest.raises(LiveRefusal, match="already used"):
+        setup.load()
+    gitlab.update(token_env="RW_LIVE_GL", author_token_env="RW_LIVE_GL_AUTHOR")
+    setup.env.update(
+        RW_LIVE_GL="gitlab-reviewer-token-1", RW_LIVE_GL_AUTHOR="gitlab-author-token-2"
+    )
+    assert set(setup.load().hosts) == {"github", "gitlab"}
+
+
+@pytest.mark.parametrize(
+    "repo",
+    [
+        "example-owner/team/review-sandbox",  # GitHub is exactly owner/name
+        "example-owner/review-sandbox.git",
+        "example-owner/sandbox/",
+        "example-owner/not-a-box",
+    ],
+)
+def test_the_github_repo_is_owner_slash_name_with_sandbox_in_the_name(
+    setup: Setup, repo: str
+) -> None:
+    setup.cfg["hosts"]["github"]["repo"] = repo
+    setup.env[ENV_CONFIRM] = f"github.com/{repo}"
+    with pytest.raises(LiveRefusal, match="repo|sandbox"):
+        setup.load()
+
+
+def test_a_github_host_is_github_com_or_ghe_com(setup: Setup) -> None:
+    for host in ("github.example.test", "ghe.com", "evilgithub.com"):
+        setup.cfg["hosts"]["github"]["host"] = host
+        setup.env[ENV_CONFIRM] = f"{host}/example-owner/review-watch-sandbox"
+        with pytest.raises(LiveRefusal, match="github.com or a"):
+            setup.load()
+    setup.cfg["hosts"]["github"]["host"] = "acme.ghe.com"
+    setup.env[ENV_CONFIRM] = "acme.ghe.com/example-owner/review-watch-sandbox"
+    assert setup.load().host("github").host == "acme.ghe.com"
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o644, 0o660])
+def test_a_settings_file_readable_by_others_is_refused(setup: Setup, mode: int) -> None:
+    setup.path.write_text(yaml.safe_dump(setup.cfg), encoding="utf-8")
+    setup.path.chmod(mode)
+    with pytest.raises(LiveRefusal, match="you only"):
+        load_settings(setup.env, ROOT)
+
+
+def test_a_settings_file_in_a_group_writable_directory_is_refused(setup: Setup) -> None:
+    setup.path.write_text(yaml.safe_dump(setup.cfg), encoding="utf-8")
+    setup.path.chmod(0o600)
+    setup.path.parent.chmod(0o770)
+    with pytest.raises(LiveRefusal, match="directory must not be writable"):
+        load_settings(setup.env, ROOT)
+
+
+def test_an_oversized_settings_file_is_refused(setup: Setup) -> None:
+    setup.path.write_text("# " + "x" * 70000, encoding="utf-8")
+    setup.path.chmod(0o600)
+    with pytest.raises(LiveRefusal, match="over"):
+        load_settings(setup.env, ROOT)
+
+
+def test_a_tool_is_refused_by_its_given_and_its_resolved_name(setup: Setup, tmp_path: Path) -> None:
+    real = tmp_path / "bin" / "tmux"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    disguised = tmp_path / "bin" / "innocent"
+    disguised.symlink_to(real)
+    setup.cfg["tools"]["gh"] = str(disguised)
+    with pytest.raises(LiveRefusal, match="resolved name"):
+        setup.load()
+    for name in ("python3", "python3.12", "perl", "node", "zsh", "nohup"):
+        interpreter = tmp_path / "bin" / name
+        interpreter.write_text("#!/bin/sh\n", encoding="utf-8")
+        interpreter.chmod(0o755)
+        setup.cfg["tools"]["gh"] = str(interpreter)
+        with pytest.raises(LiveRefusal, match="never a live tool"):
+            setup.load()
+
+
+def test_the_author_account_is_mandatory_for_every_host(setup: Setup) -> None:
+    del setup.cfg["hosts"]["github"]["author_login"]
+    del setup.cfg["hosts"]["github"]["author_token_env"]
+    with pytest.raises(LiveRefusal, match="author_token_env and author_login"):
+        setup.load()
+
+
+def test_the_estimate_must_be_credible_against_the_usd_cap(setup: Setup) -> None:
+    setup.cfg["budget"].update(est_usd_per_run=0.005)
+    with pytest.raises(LiveRefusal, match="at least 0.01"):
+        setup.load()
+    setup.cfg["budget"].update(est_usd_per_run=0.5, max_usd=40, max_billed_runs=3)
+    with pytest.raises(LiveRefusal, match="half of max_usd"):
+        setup.load()
+    setup.cfg["budget"].update(est_usd_per_run=7, max_usd=40, max_billed_runs=3)
+    assert setup.load().budget.est_usd_per_run == 7.0
+
+
+def test_redact_also_covers_the_json_escaped_spelling() -> None:
+    secret = 'tok"en\\with/escapes12'
+    escaped = json.dumps(secret)[1:-1]
+    assert escaped != secret
+    text = redact(f"plain {secret} json {escaped}", [secret])
+    assert secret not in text and escaped not in text
+
+
+# budget and the wall clock
+
+
+def test_budget_reports_the_time_left() -> None:
+    now = [0.0]
+    b = Budget(limits(max_seconds=100), clock=lambda: now[0])
+    now[0] = 40.0
+    assert b.remaining() == 60.0
+    now[0] = 500.0
+    assert b.remaining() == 0.0
+
+
+def test_eventually_checks_the_clock_before_every_attempt() -> None:
+    checks: list[int] = []
+
+    def check() -> None:
+        checks.append(1)
+        if len(checks) == 3:
+            raise BudgetExceeded("over")
+
+    with pytest.raises(BudgetExceeded):
+        eventually(lambda: False, "x", attempts=9, wait=0, sleep=lambda _s: None, check=check)
+    assert len(checks) == 3
+
+
+def test_the_session_time_guard_stops_every_wait() -> None:
+    def over() -> None:
+        raise BudgetExceeded("over")
+
+    set_time_guard(over)
+    try:
+        with pytest.raises(BudgetExceeded):
+            eventually(lambda: True, "x", attempts=2, wait=0, sleep=lambda _s: None)
+    finally:
+        set_time_guard(None)
+    assert eventually(lambda: 5, "x") == 5
+
+
+# runner: every child is stopped
+
+
+def test_a_timeout_returns_even_when_a_grandchild_keeps_the_pipe(tmp_path: Path) -> None:
+    code = (
+        "import subprocess,sys,time;"
+        "subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(20)'],"
+        "start_new_session=True);"
+        "print('partial',flush=True);time.sleep(60)"
+    )
+    started = time.monotonic()
+    out = Runner().run([sys.executable, "-I", "-c", code], env={}, cwd=tmp_path, timeout=2)
+    assert out.timed_out and "partial" in out.out
+    assert time.monotonic() - started < 15, "the drain is bounded"
+
+
+def test_an_interrupt_while_waiting_stops_the_group_and_re_raises(tmp_path: Path) -> None:
+    runner = Runner()
+    child = runner.start(
+        [sys.executable, "-I", "-c", "import time;time.sleep(60)"], env={}, cwd=tmp_path
+    )
+
+    def interrupt(*_a: object, **_k: object) -> tuple[bytes, bytes]:
+        raise KeyboardInterrupt
+
+    child.proc.communicate = interrupt  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        child.finish(30)
+    assert child.proc.poll() is not None
+
+
+def test_cleanup_stops_children_still_running_after_the_test(tmp_path: Path) -> None:
+    runner = Runner()
+    mark = runner.mark()
+    sleeper = [sys.executable, "-I", "-c", "import time;time.sleep(60)"]
+    first = runner.start(sleeper, env={}, cwd=tmp_path)
+    second = runner.start(sleeper, env={}, cwd=tmp_path)
+    runner.run([sys.executable, "-I", "-c", "pass"], env={}, cwd=tmp_path, timeout=30)
+    cleanup = Cleanup()
+    cleanup.add("stop children", lambda: runner.stop_since(mark))
+    assert cleanup.run() == []
+    assert first.proc.poll() is not None and second.proc.poll() is not None
+
+
+def test_a_reaped_child_is_never_signalled_again(tmp_path: Path) -> None:
+    runner = Runner()
+    child = runner.start([sys.executable, "-I", "-c", "pass"], env={}, cwd=tmp_path)
+    child.finish(30)
+    child._pgid = os.getpgrp()  # type: ignore[attr-defined] - a wrong group must never be signalled
+    child.stop_group()  # returns at once: the child is reaped, so nothing is sent
+    assert os.getpgrp() == child._pgid  # type: ignore[attr-defined]
+
+
+# pty sessions are closed with the test
+
+
+def test_a_pty_session_registers_its_close_and_kills_the_whole_group(tmp_path: Path) -> None:
+    cleanup = Cleanup()
+    code = (
+        "import subprocess,sys,time;"
+        "g=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(60)']);"
+        "print('GRANDCHILD',g.pid,flush=True);time.sleep(60)"
+    )
+    session = PtySession([sys.executable, "-I", "-c", code], {}, tmp_path, cleanup=cleanup)
+    assert len(cleanup) == 1
+    assert session.wait_for("GRANDCHILD", 15)
+    grandchild = int(re.search(r"GRANDCHILD (\d+)", session.read(0.2)).group(1))  # type: ignore[union-attr]
+    assert cleanup.run() == []
+    assert session.proc.poll() is not None
+    deadline = time.monotonic() + 5
+    alive = True
+    while alive and time.monotonic() < deadline:
+        try:
+            os.kill(grandchild, 0)
+            time.sleep(0.1)
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:  # pragma: no cover
+            alive = False
+    assert not alive, "the grandchild in the child's group must be gone"
+    session.close()  # idempotent
+
+
+def test_a_pty_timeout_kills_the_group_and_reads_the_pipe_for_a_bounded_time(
+    tmp_path: Path,
+) -> None:
+    code = (
+        "import subprocess,sys,time;"
+        "subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(20)'],"
+        "start_new_session=True);print('piped',flush=True);time.sleep(60)"
+    )
+    session = PtySession([sys.executable, "-I", "-c", code], {}, tmp_path, stdout_pipe=True)
+    started = time.monotonic()
+    result = session.finish(1)
+    assert result.timed_out and "piped" in result.stdout
+    assert time.monotonic() - started < 15
+
+
+# the world's root and its cleanup
+
+
+def test_the_world_root_refuses_a_group_writable_ancestor(tmp_path: Path) -> None:
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    outer.chmod(0o700)
+    root = make_world_root(outer / "base", stop_at=tmp_path)
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700 and root.parent == outer / "base"
+    outer.chmod(0o775)
+    with pytest.raises(LiveRefusal, match="writable by group or others"):
+        make_world_root(outer / "base", stop_at=tmp_path)
+    with pytest.raises(LiveRefusal, match="writable by group or others"):
+        check_ancestors(root, stop_at=tmp_path)
+    outer.chmod(0o700)
+
+
+def test_leftovers_are_kept_and_the_root_removed_even_when_cleanup_is_interrupted(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "world"
+    root.mkdir()
+    cleanup = Cleanup()
+
+    def boom() -> None:
+        raise RuntimeError("host said no")
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    cleanup.add("a", boom)
+    cleanup.add("b", interrupt)
+    leftovers: list[Any] = []
+    with pytest.raises(KeyboardInterrupt):
+        finish_world(cleanup, root, leftovers)
+    assert {f.label for f in leftovers} == {"a", "b"}
+    assert not root.exists()

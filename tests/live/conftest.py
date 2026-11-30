@@ -17,14 +17,29 @@ import pytest
 
 from tests.live.budget import Budget
 from tests.live.cleanup import Cleanup, Failure
+from tests.live.forge import verify_sandbox
 from tests.live.runner import Runner
 from tests.live.settings import LiveRefusal, LiveSettings, load_settings
-from tests.live.world import LiveWorld
+from tests.live.util import set_time_guard
+from tests.live.world import LiveWorld, make_world_root
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTER_ENV: dict[str, str] = dict(os.environ)
 LEFTOVERS: list[Failure] = []
 BUDGETS: list[Budget] = []
+VERIFIED_HOSTS: set[str] = set()
+# Worlds live under the user's home (private, with ancestors only the user can change), never
+# under the shared temporary directory.
+WORLD_BASE = Path(OUTER_ENV.get("HOME") or Path.home()) / ".cache" / "review-watch-live"
+
+
+def finish_world(cleanup: Cleanup, root: Path, leftovers: list[Failure]) -> None:
+    """Undo everything and delete the root; the failures are kept even when ``run`` re-raises."""
+    try:
+        cleanup.run()
+    finally:
+        leftovers.extend(cleanup.failures)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 @pytest.fixture(scope="session")
@@ -39,6 +54,7 @@ def live_settings() -> LiveSettings:
 def live_budget(live_settings: LiveSettings) -> Budget:
     budget = Budget(live_settings.budget)
     BUDGETS.append(budget)
+    set_time_guard(budget.check_time)
     return budget
 
 
@@ -70,16 +86,30 @@ def _make_world(
         if key not in settings.hosts:
             pytest.skip(f"no `{key}` sandbox in the live settings")
         sandbox = settings.hosts[key]
-    root = tmp_path_factory.mktemp("liveworld")
-    root.chmod(0o700)
+    try:
+        root = make_world_root(WORLD_BASE)
+    except LiveRefusal as exc:
+        pytest.exit(f"live suite refused to run: {exc}", returncode=2)
     cleanup = Cleanup()
+    # Registered first, so it runs last: children still running after every other undo are stopped.
+    mark = runner.mark()
+    cleanup.add("stop leftover child processes", lambda: runner.stop_since(mark))
     world = LiveWorld(settings, sandbox, root, runner, budget, cleanup, OUTER_ENV)
     try:
+        if sandbox is not None and sandbox.key not in VERIFIED_HOSTS:
+            _verify(world)
+            VERIFIED_HOSTS.add(sandbox.key)
         yield world
     finally:
-        failures = cleanup.run()
-        LEFTOVERS.extend(failures)
-        shutil.rmtree(root, ignore_errors=True)
+        finish_world(cleanup, root, LEFTOVERS)
+
+
+def _verify(world: LiveWorld) -> None:
+    """Before the first write on a host: the tokens and the repo are who and what we configured."""
+    try:
+        verify_sandbox(world.forge())
+    except LiveRefusal as exc:
+        pytest.exit(f"live suite refused to run: {exc}", returncode=2)
 
 
 @pytest.fixture

@@ -6,7 +6,6 @@ from typing import Any
 
 import yaml
 
-from tests.live.ptyrun import PtySession
 from tests.live.world import LiveWorld
 
 # Allows every declared input except risk tier 3. `repo` and `head_sha` are required, as the
@@ -33,14 +32,9 @@ def write_gatectl_config(world: LiveWorld, policies: dict[str, dict[str, Any]]) 
 
 
 def set_state(world: LiveWorld, policy: str, state: str, repo: str | None = None) -> None:
-    """`gatectl set` needs a human: run it on a pseudo-terminal and confirm."""
-    argv = [str(world.settings.tool("gatectl")), "set", policy, state]
+    """`gatectl set` as the human actor `human:live`: an ordinary pipe subprocess, no TTY."""
+    args = ["set", policy, state, "--actor", "human:live"]
     if repo:
-        argv += ["--repo", repo]
-    session = PtySession(argv, world.env(), world.work)
-    session.read(2.0)
-    session.send("y\r")
-    result = session.finish(30)
-    assert result.code == 0, (
-        f"gatectl set {policy} {state}: exit {result.code}: {result.output[-300:]}"
-    )
+        args += ["--repo", repo]
+    out = world.tool("gatectl", *args)
+    assert out.code == 0, f"gatectl set {policy} {state}: {out.describe()}"

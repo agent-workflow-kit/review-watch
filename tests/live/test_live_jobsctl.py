@@ -37,7 +37,7 @@ def add(world: LiveWorld, key: str, *argv: str, extra: tuple[str, ...] = ()) -> 
 def show(world: LiveWorld, key: str) -> dict[str, Any]:
     out = world.tool("jobsctl", "show", "--unique-key", key, "--no-output", "--json")
     assert out.code == 0, out.describe()
-    job: dict[str, Any] = parse_json(out)["job"]
+    job: dict[str, Any] = parse_json(out)  # v0.36.2 prints the job object itself, unwrapped
     return job
 
 

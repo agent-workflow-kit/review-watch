@@ -19,12 +19,14 @@ from tests.live.world import LiveWorld, parse_json
 pytestmark = pytest.mark.live
 POLLS = 40
 POLL_WAIT = 30.0
+ONE_AT_A_TIME = {"max_attempts": 1, "max_concurrent": 1}  # a billed poll starts one session, once
 TERMINAL_BAD = ("failed", "escalated", "stale", "rejected", "closed")
 
 
 def poll_until_round(world: LiveWorld, pr: Any, wanted: tuple[str, ...]) -> dict[str, Any]:
     """Poll (each poll finalizes a finished run) until the latest round is in ``wanted``."""
     for _ in range(POLLS):
+        world.budget.check_time()
         out = world.rw("poll", "--json", timeout=1500)
         assert out.code == 0, out.describe()
         latest = list_items(world, pr)[0]["latest_round"]
@@ -46,9 +48,10 @@ def test_a_real_review_is_drafted_validated_and_posted(world: LiveWorld) -> None
     assert world.sandbox is not None
     sb = world.sandbox
     canonical = "GH_TOKEN" if sb.backend == "github" else "GITLAB_TOKEN"
-    world.write_configs(pass_env=[canonical])
+    world.write_configs(pass_env=[canonical], extra_rw=ONE_AT_A_TIME)
     pr = world.factory().open_pr()
-    with world.billed_scope(f"real review on {sb.key}"):
+    world.refuse_other_review_requests(pr.ref)
+    with world.billed_scope(f"real review on {sb.key}", undo=world.cancel_runs("--pr", pr.ref)):
         item = poll_until_item(world, pr, start=True)
         latest = poll_until_round(world, pr, ("drafted",))
     world.cleanup.add(
@@ -82,9 +85,10 @@ def test_reject_cancels_a_live_run(single_world: LiveWorld) -> None:
     assert world.sandbox is not None
     sb = world.sandbox
     canonical = "GH_TOKEN" if sb.backend == "github" else "GITLAB_TOKEN"
-    world.write_configs(pass_env=[canonical])
+    world.write_configs(pass_env=[canonical], extra_rw=ONE_AT_A_TIME)
     pr = world.factory().open_pr()
-    with world.billed_scope("reject of a live run"):
+    world.refuse_other_review_requests(pr.ref)
+    with world.billed_scope("reject of a live run", undo=world.cancel_runs("--pr", pr.ref)):
         item = poll_until_item(world, pr, start=True)
         running = poll_until_round(world, pr, ("running",))
         run_id = running["run_id"]
@@ -98,5 +102,6 @@ def test_reject_cancels_a_live_run(single_world: LiveWorld) -> None:
                 break
             world.rw("poll", "--json", timeout=1500)  # the settlement retries a pending cancel
             time.sleep(10)
+            world.budget.check_time()
     assert shown["state"] == "failed", shown
     assert list_items(world, pr)[0]["state"] == "rejected"

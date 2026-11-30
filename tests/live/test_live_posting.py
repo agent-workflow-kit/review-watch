@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from review_watch.store import Store
-from tests.live.hostview import approved_by_me, my_posts
+from tests.live.hostview import approved_by_me, my_posts, review_count
 from tests.live.ptyrun import PtySession
 from tests.live.seeded import seed_drafted_round
 from tests.live.world import LiveWorld, parse_json
@@ -96,8 +96,9 @@ def test_a_failing_pager_falls_back_to_printing_the_plan_on_a_tty(world: LiveWor
     """PR #101: on a TTY the plan goes through $PAGER; a pager that exits non-zero prints it."""
     seeded = seed_drafted_round(world, world.factory())
     session = PtySession(
-        world.rw_argv("accept", seeded.round_id), world.env(extra={"PAGER": "false"}), world.work
-    )
+        world.rw_argv("accept", seeded.round_id), world.env(extra={"PAGER": "false"}), world.work,
+        cleanup=world.cleanup,
+    )  # fmt: skip
     assert session.wait_for("Post?", 60), session.read(1)
     shown = session.read(0.5)
     assert "A review." in shown, "the plan must print every posted string in full"
@@ -124,7 +125,7 @@ def test_a_terminated_accept_then_a_rerun_posts_exactly_once(world: LiveWorld) -
     again = world.rw("accept", seeded.round_id, "--yes", *HUMAN, "--json")
     assert again.code in (0, 20), again.describe()
     time.sleep(3)
-    assert len(my_posts(world, seeded.pr)) == 1, "exactly one review or note must exist on the host"
+    assert review_count(world, seeded.pr) == 1, "exactly one review must exist on the host"
 
 
 def test_a_stale_head_is_refused_on_the_real_host(world: LiveWorld) -> None:

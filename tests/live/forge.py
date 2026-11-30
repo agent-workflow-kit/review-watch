@@ -22,9 +22,14 @@ from tests.live.cleanup import Cleanup
 from tests.live.runner import Runner
 from tests.live.settings import HostSandbox, LiveRefusal, LiveSettings
 
-_TAIL = re.compile(r"[A-Za-z0-9_./=&?-]*")
 _METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 API_TIMEOUT = 60.0
+
+_BRANCH = r"[A-Za-z0-9._-]+"
+_OWN_BRANCH = r"rw-live-[0-9a-f]{8}-[a-z][0-9]+"  # exactly the names SandboxFactory creates
+_PATH = r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*"
+_NUM = r"[0-9]+"
+_PLAIN_ENDPOINT = re.compile(r"[A-Za-z0-9_./=&?%-]*")
 
 
 class ForgeError(Exception):
@@ -37,25 +42,96 @@ def repo_prefix(sandbox: HostSandbox) -> str:
     return f"projects/{quote(sandbox.repo, safe='')}/"
 
 
+def allowed_shapes(sandbox: HostSandbox) -> list[tuple[str, re.Pattern[str]]]:
+    """Every (method, endpoint) shape the factory and the host views use: nothing else is allowed.
+
+    Anchored, per backend. A bare-repo write, a transfer, a fork, a merge, collaborators, hooks,
+    secrets or a branch the suite did not create match none of them.
+    """
+    shapes: list[tuple[str, str]] = [("GET", "user")]
+    if sandbox.backend == "github":
+        r = "repos/" + re.escape(sandbox.repo)
+        shapes += [
+            ("GET", r),
+            ("GET", rf"{r}/git/ref/heads/{_BRANCH}"),
+            ("POST", rf"{r}/git/refs"),
+            ("DELETE", rf"{r}/git/refs/heads/{_OWN_BRANCH}"),
+            ("PUT", rf"{r}/contents/{_PATH}"),
+            ("POST", rf"{r}/pulls"),
+            ("PATCH", rf"{r}/pulls/{_NUM}"),
+            ("POST", rf"{r}/pulls/{_NUM}/requested_reviewers"),
+            ("DELETE", rf"{r}/pulls/{_NUM}/requested_reviewers"),
+            ("POST", rf"{r}/pulls/{_NUM}/reviews"),
+            ("GET", rf"{r}/pulls/{_NUM}/reviews\?per_page=100"),
+        ]
+    else:
+        p = "projects/" + re.escape(quote(sandbox.repo, safe=""))
+        shapes += [
+            ("GET", p),
+            ("GET", rf"{p}/repository/branches/{_BRANCH}"),
+            ("POST", rf"{p}/repository/branches"),
+            ("DELETE", rf"{p}/repository/branches/{_OWN_BRANCH}"),
+            ("POST", rf"{p}/repository/commits"),
+            ("POST", rf"{p}/merge_requests"),
+            ("PUT", rf"{p}/merge_requests/{_NUM}"),
+            ("POST", rf"{p}/merge_requests/{_NUM}/approve"),
+            ("GET", rf"{p}/merge_requests/{_NUM}/notes\?per_page=100"),
+            ("GET", rf"{p}/merge_requests/{_NUM}/approvals"),
+        ]
+    for login in (sandbox.login, sandbox.author_login):
+        if login:
+            shapes.append(("GET", re.escape(f"users?username={login}")))
+    return [(m, re.compile(rx)) for m, rx in shapes]
+
+
 def check_endpoint(sandbox: HostSandbox, method: str, endpoint: str) -> None:
-    """Refuse any call that is not inside the sandbox repo (or an allowed identity read)."""
+    """Refuse any call that is not one of the known shapes inside the sandbox repo."""
     if method not in _METHODS:
         raise LiveRefusal(f"refused method {method!r}")
-    if method == "GET" and endpoint in {"user", f"users?username={sandbox.login}"}:
-        return
     if (
-        method == "GET"
-        and sandbox.author_login
-        and endpoint == f"users?username={sandbox.author_login}"
+        not _PLAIN_ENDPOINT.fullmatch(endpoint)
+        or ".." in endpoint
+        or "//" in endpoint
+        or endpoint.startswith("/")
     ):
-        return
-    prefix = repo_prefix(sandbox)
-    bare = endpoint.rstrip("/")
-    if not (endpoint.startswith(prefix) or bare == prefix.rstrip("/")):
-        raise LiveRefusal(f"refused {method} {endpoint!r}: outside the sandbox {sandbox.repo_id}")
-    tail = endpoint[len(prefix) :]
-    if not _TAIL.fullmatch(tail) or ".." in tail or "//" in tail or tail.startswith("/"):
         raise LiveRefusal(f"refused {method} {endpoint!r}: not a plain sandbox path")
+    for allowed_method, shape in allowed_shapes(sandbox):
+        if method == allowed_method and shape.fullmatch(endpoint):
+            return
+    raise LiveRefusal(
+        f"refused {method} {endpoint!r}: not a call the live suite makes in {sandbox.repo_id}"
+    )
+
+
+def verify_sandbox(api: ForgeApi) -> None:
+    """Before any write: each token resolves to its configured login, the repo is spelled as the
+    host spells it. Raises ``LiveRefusal`` naming the mismatch (never a token)."""
+    sb = api.sandbox
+    roles = [("reviewer", sb.login)]
+    if sb.author_login:
+        roles.append(("author", sb.author_login))
+    field = "login" if sb.backend == "github" else "username"
+    try:
+        for role, expected in roles:
+            who = str(api.call("GET", "user", role=role)[field])
+            if who.lower() != expected.lower():
+                raise LiveRefusal(
+                    f"the {role} token for {sb.key} belongs to {who!r}, not the configured "
+                    f"{expected!r}"
+                )
+        if sb.backend == "github":
+            canonical = str(api.call("GET", f"repos/{sb.repo}")["full_name"])
+        else:
+            canonical = str(
+                api.call("GET", f"projects/{quote(sb.repo, safe='')}")["path_with_namespace"]
+            )
+    except ForgeError as exc:
+        raise LiveRefusal(f"cannot verify the {sb.key} sandbox: {exc}") from exc
+    if canonical != sb.repo:
+        raise LiveRefusal(
+            f"the {sb.key} repo is configured as {sb.repo!r} but the host names it "
+            f"{canonical!r} (the spelling must match exactly)"
+        )
 
 
 class ForgeApi:

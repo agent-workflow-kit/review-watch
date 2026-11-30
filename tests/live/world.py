@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,8 +24,10 @@ from tests.live.budget import Budget, BudgetExceeded
 from tests.live.cleanup import Cleanup
 from tests.live.forge import ForgeApi, SandboxFactory
 from tests.live.runner import Outcome, Runner
-from tests.live.settings import HostSandbox, LiveSettings
+from tests.live.settings import HostSandbox, LiveRefusal, LiveSettings
 
+MODEL_KEY_ENV = "ANTHROPIC_API_KEY"  # the name the model session reads (see docs/live-tests.md)
+RUN_DONE_STATES = ("done", "failed")
 BUILTIN_HOSTS = {"github.com": "github", "gitlab.com": "gitlab"}
 _LOCALE = ("LANG", "LC_ALL")
 
@@ -34,6 +37,32 @@ def system_path(outer: Mapping[str, str], extra_dirs: Sequence[Path] = ()) -> st
     entries = [str(d) for d in extra_dirs]
     entries += [p for p in outer.get("PATH", "").split(os.pathsep) if p and os.path.isabs(p)]
     return os.pathsep.join(dict.fromkeys(entries))
+
+
+def check_ancestors(path: Path, stop_at: Path | None = None) -> None:
+    """Refuse a path with a group- or world-writable ancestor directory (up to ``stop_at``).
+
+    Sibling tools (jobsctl's shim and env files, for one) refuse to trust a path someone else
+    could swap; the world must live where only its owner can rename anything above it.
+    """
+    for parent in path.resolve().parents:
+        if stop_at is not None and parent == stop_at.resolve():
+            break
+        if parent.stat().st_mode & 0o022:
+            raise LiveRefusal(
+                f"{parent} is writable by group or others: the live world's root must "
+                "sit under directories only you can change"
+            )
+
+
+def make_world_root(base: Path, stop_at: Path | None = None) -> Path:
+    """A new private directory under ``base`` (itself private, and under safe ancestors)."""
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    check_ancestors(base, stop_at)
+    root = Path(tempfile.mkdtemp(prefix="world-", dir=base))
+    root.chmod(0o700)
+    return root
 
 
 def parse_json(outcome: Outcome) -> Any:
@@ -84,8 +113,9 @@ class LiveWorld:
     ) -> dict[str, str]:
         """A fresh child environment: private home, filtered PATH, and one role's token.
 
-        The model credential (``llm_key_env``) is in it only inside ``billed_scope``: without it
-        no child can start a billed model session, whatever a test asks of a tool.
+        The model credential (``llm_key_env``) is in it only inside ``billed_scope``, under the
+        name the model session reads (``ANTHROPIC_API_KEY``), never under the configured name:
+        without it no child can start a billed model session, whatever a test asks of a tool.
         """
         env = {
             "HOME": str(self.home),
@@ -121,7 +151,7 @@ class LiveWorld:
                 env[canonical] = self.settings.secret(sb.token_env)
         if self._llm_open:
             assert self.settings.llm_key_env
-            env[self.settings.llm_key_env] = self.settings.secret(self.settings.llm_key_env)
+            env[MODEL_KEY_ENV] = self.settings.secret(self.settings.llm_key_env)
         if extra:
             env.update(extra)
         return env
@@ -185,9 +215,11 @@ class LiveWorld:
     # -- running -----------------------------------------------------------------------------
 
     @contextmanager
-    def billed_scope(self, label: str) -> Iterator[None]:
+    def billed_scope(self, label: str, *, undo: Callable[[], object]) -> Iterator[None]:
         """Reserve one billed step, then let children see the model credential until the block ends.
 
+        ``undo`` ends whatever the step may start (cancel its runs); it is on the cleanup stack
+        before the first billed call, so a failure inside the block still stops the spend.
         Skips the test when the settings hold no credential; over a cap the whole session stops
         (finalizers still run).
         """
@@ -197,11 +229,59 @@ class LiveWorld:
             self.budget.reserve_run(label)
         except BudgetExceeded as exc:
             pytest.exit(f"live budget: {exc}", returncode=3)
+        self.cleanup.add(f"stop billed work: {label}", undo)
         self._llm_open = True
         try:
             yield
         finally:
             self._llm_open = False
+
+    def limit(self, timeout: float) -> float:
+        """Clamp a child's timeout to the wall-clock time left while a billed scope is open."""
+        if not self._llm_open:
+            return timeout
+        left = self.budget.remaining()
+        if left <= 0:
+            self.budget.check_time()  # raises BudgetExceeded
+        return min(timeout, left)
+
+    def cancel_runs(self, *selector: str) -> Callable[[], None]:
+        """An undo that cancels every unfinished review-run run the selector lists.
+
+        The selector is a per-test unique label (``--label k=v``) or the test's own PR
+        (``--pr <ref>``), so it can run before the run's id is known.
+        """
+
+        def undo() -> None:
+            listing = parse_json(self.tool("review_run", "list", *selector, "--json", timeout=300))
+            runs = listing["runs"] if isinstance(listing, dict) else listing
+            for run in runs:
+                if run.get("state") not in RUN_DONE_STATES:
+                    self.tool(
+                        "review_run", "cancel", str(run["run_id"]), "--json",
+                        "--actor", "auto:review-watch", timeout=300,
+                    )  # fmt: skip
+
+        return undo
+
+    def refuse_other_review_requests(self, pr_ref: str) -> None:
+        """Fail before a billed scope when the sandbox lists a review request that is not ours.
+
+        A billed poll would start a session for every open request it finds, and the budget counts
+        only the reserved steps: the test's own PR must be the only candidate.
+        """
+        assert self.sandbox is not None
+        out = self.tool(
+            "forgectl", "prs", "--host", self.sandbox.host, "--review-requested-from", "me",
+            "--json",
+        )  # fmt: skip
+        assert out.code == 0, out.describe()
+        others = sorted(i["pr"] for i in parse_json(out)["items"] if i["pr"] != pr_ref)
+        if others:
+            pytest.fail(
+                "refusing to start a billed poll: the sandbox has other open review requests "
+                f"({', '.join(others[:5])}); close them first (docs/live-tests.md, Budget)"
+            )
 
     def rw(
         self,
@@ -213,7 +293,7 @@ class LiveWorld:
         """Run ``review-watch <args> --config <cfg>`` in the private world."""
         argv = [sys.executable, "-m", "review_watch", *args, "--config", str(self.config_path)]
         return self.runner.run(
-            argv, env=self.env(role, extra=extra_env), cwd=self.work, timeout=timeout
+            argv, env=self.env(role, extra=extra_env), cwd=self.work, timeout=self.limit(timeout)
         )
 
     def start_rw(
@@ -245,7 +325,7 @@ class LiveWorld:
             [str(exe), *args],
             env=self.env(extra=extra_env),
             cwd=self.work,
-            timeout=timeout,
+            timeout=self.limit(timeout),
             stdin=stdin,
         )
 
@@ -265,6 +345,3 @@ class LiveWorld:
 
     def factory(self) -> SandboxFactory:
         return SandboxFactory(self.forge(), self.cleanup)
-
-
-WorldFactory = Callable[..., LiveWorld]

@@ -10,7 +10,6 @@ import json
 import os
 import signal
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -158,7 +157,9 @@ def test_whoami_lists_every_host_sorted_and_failures_are_partial_results(world: 
     doc = parse_json(out)
     hosts = [h["host"] for h in doc["hosts"]]
     assert hosts == sorted(hosts) and dead in hosts and sb.host in hosts
-    assert any(e["host"] == dead for e in doc["errors"])
+    failure = next(e for e in doc["errors"] if e["host"] == dead)
+    assert failure["code"] and failure["message"], failure  # the failure entry's own fields
+    assert_valid(doc, "forgectl", "cli/whoami")
     mine = next(h for h in doc["hosts"] if h["host"] == sb.host)
     assert mine["login"] == sb.login and mine["token_source"] == "token_env"
     only = world.tool(
@@ -237,15 +238,15 @@ def test_closed_stdout_pipe_is_silent(world: LiveWorld) -> None:
 
 
 def test_hidden_repos_are_not_listed(world: LiveWorld) -> None:
-    """PR #11 (not modeled in the fake): a hidden repo lists nothing, complete."""
+    """PR #11 (not modeled in the fake): the PR is listed first (a positive control, so an empty
+    answer later cannot be an index delay), then with the repo hidden nothing is listed."""
     assert world.sandbox is not None
     world.write_configs()
+    pr = world.factory().open_pr()
+    eventually(lambda: listed(world, pr), f"{pr.ref} listed before the repo is hidden")
     world.patch_forgectl({"hidden_repos": [world.sandbox.repo_id]})
-    world.factory().open_pr()
-    out = world.tool("forgectl", "prs", "--repo", world.sandbox.repo_id, "--author", "me", "--json")
-    assert out.code == 0, out.describe()
-    doc = parse_json(out)
-    assert doc["items"] == [] and doc["complete"] is True
+    doc = prs_doc(world)
+    assert doc["items"] == [] and doc["complete"] is True, doc
 
 
 def test_read_commands_match_the_pinned_schemas_and_ids_are_host_global(world: LiveWorld) -> None:
@@ -272,7 +273,3 @@ def test_read_commands_match_the_pinned_schemas_and_ids_are_host_global(world: L
     closed = parse_json(world.tool("forgectl", "show", one.ref, "--json"))
     assert closed["state"] == "closed", closed["state"]
     assert closed["pr_id"] == docs[one.ref]
-
-
-def forgectl_paths_exist(world: LiveWorld) -> Path:
-    return world.settings.tool("forgectl")

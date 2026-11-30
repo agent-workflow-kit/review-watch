@@ -8,9 +8,11 @@ from what it returns.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,8 @@ from pathlib import Path
 from tests.conftest import refuse_state_changing_tool
 
 MAX_CAPTURE = 4 * 1024 * 1024
+DRAIN_SECONDS = 5.0
+TERM_GRACE = 3.0
 
 
 @dataclass(frozen=True)
@@ -35,9 +39,14 @@ class Outcome:
 
 
 def redact(text: str, secrets: Sequence[str]) -> str:
+    """Replace every secret, and its JSON-escaped spelling (as a tool's JSON output shows it)."""
     for secret in secrets:
-        if secret:
-            text = text.replace(secret, "[redacted]")
+        if not secret:
+            continue
+        text = text.replace(secret, "[redacted]")
+        escaped = json.dumps(secret)[1:-1]
+        if escaped != secret:
+            text = text.replace(escaped, "[redacted]")
     return text
 
 
@@ -49,6 +58,16 @@ class Runner:
     def __init__(self, secrets: Sequence[str] = ()) -> None:
         self.secrets = tuple(secrets)
         self.history: list[tuple[str, ...]] = []
+        self.spawned: list[Spawned] = []
+
+    def mark(self) -> int:
+        """A position in the list of children started so far (for ``stop_since``)."""
+        return len(self.spawned)
+
+    def stop_since(self, mark: int) -> None:
+        """Stop every child started after ``mark`` that is still running (TERM, then KILL)."""
+        for child in self.spawned[mark:]:
+            child.stop_group()
 
     def start(
         self,
@@ -78,7 +97,9 @@ class Runner:
             cwd=str(cwd),
             start_new_session=True,
         )
-        return Spawned(proc, words, stdin, self.secrets)
+        child = Spawned(proc, words, stdin, self.secrets)
+        self.spawned.append(child)
+        return child
 
     def run(
         self,
@@ -106,6 +127,7 @@ class Spawned:
         self.argv = argv
         self._stdin = stdin
         self._secrets = tuple(secrets)
+        self._pgid = proc.pid  # start_new_session: the group id is the pid captured at launch
 
     @property
     def pid(self) -> int:
@@ -126,12 +148,16 @@ class Spawned:
     def finish(self, timeout: float) -> Outcome:
         """Wait for the child; on a timeout stop its own process group and report it."""
         try:
-            out, err = self.proc.communicate(self._stdin, timeout=timeout)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            self._kill_group()
-            out, err = self.proc.communicate()
-            timed_out = True
+            try:
+                out, err = self.proc.communicate(self._stdin, timeout=timeout)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                self._kill_group()
+                out, err = self._drain()
+                timed_out = True
+        except BaseException:
+            self.stop_group()
+            raise
         return Outcome(
             self.argv,
             self.proc.returncode,
@@ -140,9 +166,53 @@ class Spawned:
             timed_out,
         )
 
+    def _drain(self) -> tuple[bytes, bytes]:
+        """After the group kill: collect what is left for a bounded time, then close the pipes.
+
+        A grandchild that left the group (its own session) may hold a pipe open; waiting for end
+        of file would hang, so what was read so far is returned and the pipes are closed.
+        """
+        try:
+            out, err = self.proc.communicate(timeout=DRAIN_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            out, err = exc.stdout or b"", exc.stderr or b""
+        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            self.proc.wait(timeout=DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        return out or b"", err or b""
+
+    def stop_group(self) -> None:
+        """Cleanup: TERM then KILL the group this object started, if it is still running.
+
+        Only the pid captured at launch is signalled, and only while it is still unreaped and
+        still its own group leader (a reaped pid may have been reused).
+        """
+        if self.proc.poll() is not None:
+            return
+        try:
+            if os.getpgid(self._pgid) != self._pgid:
+                return
+            os.killpg(self._pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        deadline = time.monotonic() + TERM_GRACE
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            time.sleep(0.05)
+        self._kill_group()
+        self._drain()
+
     def _kill_group(self) -> None:
         # start_new_session made the child its own group leader: its pgid is its pid. The group
         # is killed only while that still holds for the PID this object started.
+        if self.proc.returncode is not None:
+            return  # reaped: the pid may be reused, signal nothing
         try:
             if os.getpgid(self.proc.pid) == self.proc.pid:
                 os.killpg(self.proc.pid, signal.SIGKILL)
