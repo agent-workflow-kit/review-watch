@@ -382,6 +382,20 @@ def test_a_launch_slot_held_by_another_process_defers_the_start(world: World) ->
     assert world.poll()["started"] == 1
 
 
+def test_an_unsupported_review_run_blocks_the_launch_but_not_the_cycle(world: World) -> None:
+    world.rr.set_scenario(fr.world(version="0.99.0"))
+    report = world.poll()
+    assert report["started"] == 0 and report["errors"] == []  # discovery, finalize, gate ran
+    (rnd,) = world.rounds()
+    assert (rnd["state"], rnd["queue_reason"], rnd["attempt"]) == ("queued", "submit_failed", 0)
+    assert world.calls(world.rr, "run") == []
+    assert len(world.calls(world.rr, "--version")) == 1
+    world.rr.set_scenario(fr.world())
+    with Store.open() as store:
+        store.conn.execute("UPDATE rounds SET not_before = '2020-01-01T00:00:00.000000Z'")
+    assert world.poll()["started"] == 1
+
+
 def test_a_retry_wait_round_waits_for_not_before_then_starts(world: World) -> None:
     world.poll("--no-start")
     with Store.open() as store:

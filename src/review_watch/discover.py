@@ -41,6 +41,14 @@ TOOL: Final = "forgectl"
 # The forgectl release the pinned schemas and the fake are taken from. Any patch of its major and
 # minor is accepted (the patch releases share the schemas); another minor is tool_too_old.
 FORGECTL_PINNED: Final = (0, 56, 2)
+# The siblings the launch and post steps call, same rule (the preflight of the launch step).
+REVIEW_RUN_PINNED: Final = (0, 23, 0)
+PR_COMMENT_PINNED: Final = (0, 39, 1)
+PINNED: Final = {
+    "forgectl": FORGECTL_PINNED,
+    "review-run": REVIEW_RUN_PINNED,
+    "pr-comment": PR_COMMENT_PINNED,
+}
 LISTING_LIMIT: Final = 1000
 MESSAGE_MAX: Final = 256  # poll_error.message
 TIMEOUTS_TO_SKIP: Final = 2
@@ -73,9 +81,10 @@ FORGECTL_ERROR_CODES: Final = frozenset(
     }
 )  # fmt: skip
 
-_VERSION_RE: Final = re.compile(
-    r"forgectl (0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\n?"
-)
+_VERSION_NUMBERS: Final = r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\n?"
+_VERSION_RES: Final = {
+    name: re.compile(re.escape(name) + " " + _VERSION_NUMBERS) for name in PINNED
+}
 _HOST_RE: Final = GRAMMARS["host"]
 _REPO_ID_RE: Final = re.compile(_HOST_RE.pattern + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
 _PR_RE: Final = re.compile(_REPO_ID_RE.pattern + r"#[1-9][0-9]{0,9}")
@@ -455,25 +464,41 @@ def check_forgectl(cmd: Sequence[str], *, cancel: threading.Event | None = None)
             details={"tool": TOOL},
             lower_tool=TOOL,
         )
-    match = _VERSION_RE.fullmatch(result.stdout)
-    if match is None:
+    text = parse_version(TOOL, result.stdout)
+    if text is None:
         raise _mismatch("version", "version", result.stdout.strip())
-    found = tuple(int(g) for g in match.groups())
-    text = ".".join(match.groups())
-    if found[:2] != FORGECTL_PINNED[:2]:
-        line = f"{FORGECTL_PINNED[0]}.{FORGECTL_PINNED[1]}.x"
-        raise CliError(
-            "tool_too_old",
-            f"forgectl {text} is not supported; this release needs forgectl {line}",
-            reason="tool_too_old",
-            details={
-                "tool": TOOL,
-                "required": line,
-                "found": text,
-                "install": f"install forgectl {line}",
-            },
-        )
+    if not supported_version(TOOL, text):
+        raise too_old(TOOL, text)
     return text
+
+
+def parse_version(tool: str, stdout: str) -> str | None:
+    """``<major>.<minor>.<patch>`` from ``<tool> <major>.<minor>.<patch>[\\n]``, else None (any
+    other shape, an overlong or non-canonical number, extra text, a second line)."""
+    match = _VERSION_RES[tool].fullmatch(stdout)
+    return None if match is None else ".".join(match.groups())
+
+
+def supported_version(tool: str, text: str) -> bool:
+    """Whether ``text`` (from :func:`parse_version`) has the pinned major and minor of ``tool``;
+    any patch of it passes (the interface's pinned sibling versions)."""
+    found = tuple(int(part) for part in text.split("."))
+    return found[:2] == PINNED[tool][:2]
+
+
+def too_old(tool: str, text: str) -> CliError:
+    line = f"{PINNED[tool][0]}.{PINNED[tool][1]}.x"
+    return CliError(
+        "tool_too_old",
+        f"{tool} {text} is not supported; this release needs {tool} {line}",
+        reason="tool_too_old",
+        details={
+            "tool": tool,
+            "required": line,
+            "found": text,
+            "install": f"install {tool} {line}",
+        },
+    )
 
 
 # --- identity ---------------------------------------------------------------------------------

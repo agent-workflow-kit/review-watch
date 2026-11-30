@@ -70,6 +70,8 @@ TIMEOUT_PR_COMMENT_REVIEW = 600.0
 TIMEOUT_GATECTL_MARGIN = 30.0  # gatectl check waits gate.timeout plus this
 TIMEOUT_GATECTL_OTHER = 60.0  # outcome, stats
 TIMEOUT_JOBSCTL = 60.0
+TIMEOUT_VERSION = 30.0  # ``--version`` of review-run and pr-comment (the preflight)
+MAX_STDOUT_VERSION = 4096  # a version line is short; more is hostile or broken
 TIMEOUT_CRONTAB = 30.0
 
 # The environment of the launch child: these names (each when set) plus jobs.pass_env.
@@ -828,13 +830,17 @@ def _tool(
     stdin: str | bytes | None,
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
+    max_stdout: int = MAX_STDOUT,
     cancel: threading.Event | None = None,
 ) -> Result:
     if not cmd:
         raise GatewayRefusal("tool command is empty")
     if isinstance(args, (str, bytes)):
         raise GatewayRefusal("args must be a list of strings")
-    return _call([*cmd, *args], stdin=stdin, timeout=timeout, env=env, cwd=cwd, cancel=cancel)
+    return _call(
+        [*cmd, *args], stdin=stdin, timeout=timeout, env=env, cwd=cwd, max_stdout=max_stdout,
+        cancel=cancel,
+    )  # fmt: skip
 
 
 def _word(args: Sequence[str], index: int = 0) -> str:
@@ -868,6 +874,8 @@ def review_run(
     the restricted-environment launch child (its own ``cwd``); only ``run --no-wait`` may use it,
     and ``cwd`` may not be given with it.
     """
+    if list(args) == ["--version"]:
+        return _version(cmd, cwd=cwd, cancel=cancel)
     sub = _word(args)
     no_wait = "--no-wait" in args
     if sub in {"list", "show", "cancel"}:
@@ -904,7 +912,9 @@ def pr_comment(
     cwd: str | os.PathLike[str] | None = None,
     cancel: threading.Event | None = None,
 ) -> Result:
-    """Run pr-comment: draft check 300 s, review 600 s."""
+    """Run pr-comment: draft check 300 s, review 600 s, ``--version`` 30 s."""
+    if list(args) == ["--version"]:
+        return _version(cmd, cwd=cwd, cancel=cancel)
     if _word(args) == "draft" and _word(args, 1) == "check":
         timeout = TIMEOUT_PR_COMMENT_CHECK
     elif _word(args) == "review":
@@ -912,6 +922,17 @@ def pr_comment(
     else:
         raise GatewayRefusal("pr-comment: only 'draft check' and 'review' have a fixed timeout")
     return _tool(cmd, args, timeout, stdin=stdin, cwd=cwd, cancel=cancel)
+
+
+def _version(
+    cmd: Sequence[str], *, cwd: str | os.PathLike[str] | None, cancel: threading.Event | None
+) -> Result:
+    """``<tool> --version``: read-only, short, stdout capped at a few KiB (the probe of the
+    launch preflight); the cap kills a tool that streams without end."""
+    return _tool(
+        cmd, ["--version"], TIMEOUT_VERSION, stdin=None, cwd=cwd, max_stdout=MAX_STDOUT_VERSION,
+        cancel=cancel,
+    )  # fmt: skip
 
 
 def _timeout_arg(args: Sequence[str]) -> str | None:
