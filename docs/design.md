@@ -166,7 +166,7 @@ These landed with the implementation, not before, as for #46: before it the load
 
 ## Live verification
 
-No third-party behavior is wrapped directly: git-host behavior is forgectl's, and the session is review-run's. The behaviors review-watch relies on were verified in those tools' sessions (forgectl spikes A to F, pr-watch spikes A to C, review-run spikes A to C, gatectl spikes A, A2 and B). No new spike was run in this session (the user agreed); every sibling is still unimplemented, so there is nothing real to run against. The behaviors below become `live` tests, and the unverifiable ones keep a conservative default.
+No third-party behavior is wrapped directly: git-host behavior is forgectl's, and the session is review-run's. The behaviors review-watch relies on were verified in those tools' sessions (forgectl spikes A to F, pr-watch spikes A to C, review-run spikes A to C, gatectl spikes A, A2 and B). No new spike was run in this session (the user agreed); every sibling is still unimplemented, so there is nothing real to run against. The behaviors below become `live` tests, and the unverifiable ones keep a conservative default. The suite and the list of what each test (or the manual steps) covers is [live-tests.md](live-tests.md).
 
 | Behavior | Source | Test or default |
 |---|---|---|
