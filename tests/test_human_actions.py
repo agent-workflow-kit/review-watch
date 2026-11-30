@@ -766,7 +766,7 @@ def test_resume_pre_run_resolves_a_held_job_first(wj: PEnv) -> None:
     code, body = act(wj, "resume", wj.rid)
     assert code == 0, body
     [resolve] = ctl_calls(wj.f.jc, "resolve")
-    assert "canceled" in resolve.argv
+    assert "canceled" in resolve.argv and HUMAN in resolve.argv
     assert wj.row()["job_id"] is None and wj.row()["state"] == "queued"
 
 
@@ -873,3 +873,177 @@ def test_resume_by_item_id_acts_on_the_latest_round(w: PEnv) -> None:
     escalate(w, "pre_run")
     code, body = act(w, "resume", w.item)
     assert code == 0 and body["round"]["id"] == w.rid
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+
+def test_a_cancel_that_raises_after_the_commit_is_audited_ok_and_stays_pending(
+    w: PEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch.staleness import Closer
+
+    running_with_run(w)
+
+    def boom(self: Any, round_id: str) -> Any:
+        raise RuntimeError("settlement exploded")
+
+    monkeypatch.setattr(Closer, "settle_round", boom)
+    code, body = act(w, "reject", w.rid)
+    assert code == 0 and body["changed"] is True and "cancel_pending" in body["warnings"]
+    assert state_of(w)[1] == "rejected"
+    assert w.audit()[-1]["result"]["status"] == "ok"
+    with Store.open(w.root) as s:
+        pending = json.loads(
+            s.conn.execute(
+                "SELECT value FROM meta WHERE key = 'closure_cancel_pending'"
+            ).fetchone()[0]
+        )
+    assert w.rid in pending
+
+
+def test_a_damaged_post_intent_waits_from_the_round_update_then_allows_reject(w: PEnv) -> None:
+    set_round(w, "posting", post_intent="not json", updated_at=OLD)
+    code, body = act(w, "reject", w.rid)
+    assert code == 0, body
+    assert w.row()["state"] == "rejected"
+
+
+def test_a_damaged_post_intent_on_a_fresh_round_is_round_busy(w: PEnv) -> None:
+    set_round(w, "posting", post_intent="not json", updated_at=w.f.db.now())
+    code, body = act(w, "reject", w.rid)
+    assert (code, err(body)) == (20, ("refused", "round_busy"))
+    assert w.row()["state"] == "posting"
+
+
+def test_reject_dry_run_of_a_posting_round_with_a_fresh_write_is_round_busy(w: PEnv) -> None:
+    posting(w, started=w.f.db.now())
+    code, body = act(w, "reject", w.rid, "--dry-run", yes=False)
+    assert (code, err(body)) == (20, ("refused", "round_busy"))
+    assert w.row()["state"] == "posting"
+
+
+def test_reject_with_a_gone_run_reports_run_canceled_false(w: PEnv) -> None:
+    running_with_run(w)
+    w.f.rr.set_scenario(
+        fr.world(
+            [run_obj(w.item, state="running", run_id=RR)],
+            faults=[fr.fault(command="cancel", error=fr.error("not_found", "gone"))],
+        )
+    )
+    code, body = act(w, "reject", w.rid)
+    assert code == 0 and body["run_canceled"] is False, body
+
+
+def test_reject_of_a_round_less_item_with_a_reason_warns_not_stored(
+    w: PEnv, tmp_path: Path
+) -> None:
+    w.sql("DELETE FROM rounds WHERE id = ?", w.rid)
+    f = tmp_path / "why.txt"
+    f.write_text("because")
+    code, body = act(w, "reject", w.item, "--reason-file", str(f))
+    assert code == 0 and "reason_not_stored" in body["warnings"]
+    assert_valid(body, "cli/reject")
+
+
+def test_a_missing_reason_file_is_usage_before_human_only(w: PEnv, tmp_path: Path) -> None:
+    code, body = act(w, "reject", w.rid, "--reason-file", str(tmp_path / "nope"), actor="auto:x")
+    assert code == 2
+    assert state_of(w)[1] == "drafted"
+
+
+def test_a_closed_stdin_is_a_usage_error_not_internal(
+    w: PEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    escalate(w)
+    monkeypatch.setattr(sys, "stdin", None)
+    code, body = act(w, "resume", w.rid, "--prompt-file", "-")
+    assert code == 2 and body["error"].get("cause") in ("unreadable", None)
+    assert state_of(w)[1] == "escalated"
+
+
+@pytest.mark.parametrize("kind", ["session", "pre_run"])
+def test_resume_with_a_hook_is_usage_unless_the_round_is_held(
+    w: PEnv, kind: str, tmp_path: Path
+) -> None:
+    escalate(w, kind)
+    f = tmp_path / "a.txt"
+    f.write_text("x")
+    extra = ["--prompt-file", str(f)] if kind == "session" else []
+    code, body = act(w, "resume", w.rid, *extra, "--hook", hk(tmp_path, 0))
+    assert code == 2
+    assert [c for c in w.f.rr.calls if "resume" in c.argv] == []
+    assert state_of(w)[1] == "escalated"
+
+
+def test_rerun_dry_run_does_not_close_the_item_of_a_merged_pr(w: PEnv) -> None:
+    set_round(w, "failed")
+    w.set_forge(state="merged")
+    code, body = act(w, "rerun", w.item, "--dry-run", yes=False)
+    assert (code, err(body)) == (20, ("refused", "item_closed"))
+    assert state_of_item(w) == "open"
+
+
+def test_rerun_refused_before_confirmation_does_not_close_the_item(w: PEnv) -> None:
+    set_round(w, "failed")
+    w.set_forge(state="merged")
+    code, body = act(w, "rerun", w.item, yes=False)
+    assert (code, err(body)) == (20, ("refused", "item_closed"))
+    assert state_of_item(w) == "open"
+
+
+def test_rerun_refusals_say_why(w: PEnv) -> None:
+    code, body = act(w, "rerun", w.item)
+    assert "round in progress" in body["error"]["message"]
+    set_round(w, "failed")
+    set_item(w, "closed")
+    code, body = act(w, "rerun", w.item)
+    assert "closed" in body["error"]["message"]
+    w.sql("DELETE FROM rounds WHERE id = ?", w.rid)
+    set_item(w, "skipped", "own_pr")
+    code, body = act(w, "rerun", w.item)
+    assert "skipped for good" in body["error"]["message"]
+
+
+def test_the_round_limit_refusal_names_force(w: PEnv) -> None:
+    set_round(w, "failed", session_launched=1)
+    for n in (2, 3):
+        w.sql(
+            "INSERT INTO rounds (id, item_id, n, state, rev, attempt, created_at, updated_at,"
+            " session_launched, tier) VALUES (?, ?, ?, 'failed', 0, 0, ?, ?, 1, 1)",
+            f"{w.item}#{n}", w.item, n, OLD, OLD,
+        )  # fmt: skip
+    code, body = act(w, "rerun", w.item)
+    assert (code, err(body)) == (20, ("refused", "round_limit"))
+    assert "rerun --force" in body["error"]["message"]
+
+
+def test_rerun_at_the_daily_limit_creates_a_queued_round(
+    tmp_path: Path,
+    fake_tools: Toolbox,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = make_henv(
+        tmp_path, fake_tools, monkeypatch, capsys, extra="limits:\n  rounds_per_day: 1\n"
+    )
+    try:
+        set_round(env, "failed", session_launched=1, created_at=env.f.db.now())
+        code, body = act(env, "rerun", env.item)
+        assert code == 0, body
+        assert rounds_of(env)[-1] == (2, "queued") and body["round"]["limit_exempt"] is False
+        set_round(env, "failed")
+        env.sql("UPDATE rounds SET state = 'failed' WHERE id = ?", f"{env.item}#2")
+        code, body = act(env, "rerun", env.item, "--force")
+        assert code == 0 and body["round"]["limit_exempt"] is True
+    finally:
+        env.f.db.close()
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_a_held_job_released_by_hand_keeps_the_round_escalated(wj: PEnv, status: str) -> None:
+    job = "jb-aaaaaa22"
+    escalate(wj, "pre_run", job_id=job)
+    wj.f.jc.set_scenario(fj.world([fj.job(job, status=status)]))
+    code, body = act(wj, "resume", wj.rid)
+    assert code == 12 and wj.row()["state"] == "escalated"

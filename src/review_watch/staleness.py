@@ -534,8 +534,7 @@ class Closer:
             state = r.get("state")
             if state in _RUN_LIVE:
                 found_live = True
-                self._cancel_run(r["run_id"], lease, cancel)
-                canceled = True
+                canceled = self._cancel_run(r["run_id"], lease, cancel) or canceled
             elif state not in ("done", "failed"):
                 raise _Pending("run_state_unknown")
         if row.run_id is not None and row.run_id not in seen and is_valid_id("run_id", row.run_id):

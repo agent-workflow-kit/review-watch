@@ -40,6 +40,7 @@ import sys
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from . import audit, discover, gateway, hooks, views
@@ -66,18 +67,15 @@ from .leases import (
     round_lease_name,
 )
 from .log import LogWriter
-from .post import Intent
+from .post import WRITE_WAIT_SECONDS, Intent
 from .readcmds import _finalize as finalize_round  # pyright: ignore[reportPrivateUsage]
 from .rounds import (
     Created,
     Exists,
     IllegalRoundTransition,
-    ItemClosed,
-    NotRerunnable,
     PreRoundRequest,
     RoundActive,
     RoundBusy,
-    RoundLimit,
     RoundRow,
     Rounds,
     cap_count,
@@ -145,7 +143,7 @@ def _ask(ctx: Context, prompt: str) -> bool:
     ctx.out.raw_stderr(prompt)
     try:
         answer = sys.stdin.readline()
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         return False
     return answer.strip().lower() in ("y", "yes")
 
@@ -271,6 +269,8 @@ def _read_file(spec: str, limit: int, what: str, *, stdin_tty: bool) -> bytes:
                     reason="usage",
                     cause="unreadable",
                 )
+            if sys.stdin is None:  # closed standard input
+                raise OSError("standard input is closed")
             return _read_capped(lambda n: sys.stdin.buffer.read(n), limit)
         fd = os.open(spec, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
@@ -303,6 +303,33 @@ def _wait_error(row_state: str, intent: Intent, now: str) -> RoundBusy | None:
         return RoundBusy(
             "the previous write may still be running",
             details={"state": row_state, "wait_s": int(left) + 1},
+        )
+    return None
+
+
+def _posting_wait(store: Store, row: RoundRow) -> RoundBusy | None:
+    """The 630 s write wait of a ``posting`` round, from its intent's ``call_started_at``; a
+    damaged intent waits the full time from the round's ``updated_at`` (the human's only exit is
+    not blocked for good)."""
+    raw = store.conn.execute("SELECT post_intent FROM rounds WHERE id = ?", (row.id,)).fetchone()[0]
+    try:
+        intent = Intent.parse(raw)
+    except StoreCorrupt:
+        return _damaged_wait(row, store.now())
+    return _wait_error(row.state, intent, store.now())
+
+
+def _damaged_wait(row: RoundRow, now: str) -> RoundBusy | None:
+    try:
+        started = datetime.strptime(row.updated_at, _TS_FORMAT).replace(tzinfo=UTC)
+        current = datetime.strptime(now, _TS_FORMAT).replace(tzinfo=UTC)
+        left = WRITE_WAIT_SECONDS - (current - started).total_seconds()
+    except ValueError:
+        left = float(WRITE_WAIT_SECONDS)
+    if left > 0:
+        return RoundBusy(
+            "the previous write may still be running",
+            details={"state": row.state, "wait_s": int(left) + 1},
         )
     return None
 
@@ -354,23 +381,30 @@ def _read_reason(ctx: Context) -> str | None:
 def reject_command(ctx: Context) -> CommandResult:
     args = ctx.args
     _check_hook_flags(ctx, allowed=frozenset())
+    reason = _read_reason(ctx)  # usage (2) comes before the human-only check (13)
     with Store.open() as store:
         round_id, item_id = _target(store, args.id)
         _require_human(ctx)
         plan = _plan_reject(store, round_id, item_id)
-        reason = _read_reason(ctx)
         target = round_id or item_id
         if args.dry_run:
+            if plan.round is not None and plan.round.state == "posting":
+                busy = _posting_wait(store, plan.round)  # the real command waits the same way
+                if busy is not None:
+                    raise busy
             return _reject_result(store, ctx, target, plan, dry=True, changed=False)
         if not plan.noop:
             what = f"round {plan.round.id}" if plan.round else f"item {item_id}"
             _confirm(ctx, "Reject?", [f"reject {what}"])
         attempt = _begin(ctx, store, "reject", plan.item.pr, plan.round.id if plan.round else None)
         try:
-            ended, settled = _do_reject(ctx, store, round_id, item_id, reason)
+            ended = _end_round(store, round_id, item_id, reason)
         except BaseException as error:
             _finish(attempt, _failed_result(error))
             raise
+        # The ending is committed: from here the outcome is ``ok``. A cancel that fails stays
+        # recorded for ``poll``'s settlement and shows as a warning.
+        settled = _settle(ctx, store, ended)
         warnings = _settlement_warnings(ended, settled)
         warnings += _finish(
             attempt,
@@ -381,9 +415,7 @@ def reject_command(ctx: Context) -> CommandResult:
                 "job_resolved": bool(settled and settled.job_resolved),
             },
         )
-        if reason is not None and ended is None:
-            warnings.append("reason_not_stored")
-        elif reason is not None and ended is not None and ended.round_change is None:
+        if reason is not None and (ended is None or ended.round_change is None):
             warnings.append("reason_not_stored")
         return _reject_result(
             store, ctx, target, plan, dry=False, changed=ended is not None, ended=ended,
@@ -402,9 +434,9 @@ class _Ended:
     was: str | None
 
 
-def _do_reject(
-    ctx: Context, store: Store, round_id: str | None, item_id: str, reason: str | None
-) -> tuple[_Ended | None, Any]:
+def _end_round(
+    store: Store, round_id: str | None, item_id: str, reason: str | None
+) -> _Ended | None:
     leases = Leases(store)
     rounds = Rounds(store, leases, Items(store))
 
@@ -426,12 +458,7 @@ def _do_reject(
                 _plan_reject(store, round_id, item_id)  # raises the refusal that now applies
                 raise CasLost("the round ended meanwhile", details={"state": row.state})
             if row.state == "posting":
-                intent = Intent.parse(
-                    store.conn.execute(
-                        "SELECT post_intent FROM rounds WHERE id = ?", (rid,)
-                    ).fetchone()[0]
-                )
-                busy = _wait_error("posting", intent, store.now())
+                busy = _posting_wait(store, row)
                 if busy is not None:
                     raise busy
             change = rounds.reject(
@@ -448,12 +475,21 @@ def _do_reject(
         raise RoundBusy(
             "the round changed since it was read", details=dict(error.details or {})
         ) from error
-    settled = None
-    if ended is not None and ended.was in ("queued", "running", "escalated"):
-        closer = _closer(ctx, store, leases)
-        assert ended.round_id is not None
-        settled = closer.settle_round(ended.round_id)
-    return ended, settled
+    return ended
+
+
+def _settle(ctx: Context, store: Store, ended: _Ended | None) -> Any:
+    """The cancel of what the ended round owned, through the closure settlement. Never raises: a
+    failure is a pending settlement (the round stays recorded for ``poll``)."""
+    if ended is None or ended.was not in ("queued", "running", "escalated"):
+        return None
+    assert ended.round_id is not None
+    from .staleness import Settlement
+
+    try:
+        return _closer(ctx, store, Leases(store)).settle_round(ended.round_id)
+    except Exception:  # the ending committed; the closure record keeps the cancel for poll
+        return Settlement(ended.round_id, "pending", "settle_error")
 
 
 def _closer(ctx: Context, store: Store, leases: Leases) -> Any:
@@ -487,8 +523,8 @@ def _reject_result(
     warnings: Sequence[str] = (),
 ) -> CommandResult:
     round_id = plan.round.id if plan.round is not None else None
-    if not dry and ended is not None and ended.round_id is None:
-        round_id = None
+    if not dry:  # what the locked operation actually ended
+        round_id = ended.round_id if ended is not None else None
     is_round_target = "#" in ctx.args.id
     data = {
         "target": target,
@@ -522,8 +558,8 @@ def _reject_result(
 
 
 def _live_read(ctx: Context, store: Store, item: ItemRow) -> discover.PrRead:
-    """A fresh ``forgectl show``: the PR must be readable and open, with a usable head. A PR that
-    is merged or closed closes the item (the same record the poll makes) and refuses."""
+    """A fresh ``forgectl show``: the PR must be readable, and open with a usable head (a PR that
+    is not open is returned as read: the caller refuses, see :func:`rerun_command`)."""
     read = discover.fetch_pr_read(ctx.config.settings.forgectl_cmd, item.pr, item.pr_id)
     if isinstance(read, discover.HostFailure):
         raise CliError(
@@ -535,8 +571,9 @@ def _live_read(ctx: Context, store: Store, item: ItemRow) -> discover.PrRead:
             retry_after=read.retry_after,
         )
     if read.state != "open":
-        Items(store).record_pr_read(item.pr_id, read.state)
-        raise ItemClosed(f"the pull request is {read.state}", details={"item": item.id})
+        # Nothing is recorded here: a dry run and a refusal before the confirmation leave the
+        # store as it was. The caller records the close once the human confirmed.
+        return read
     if read.head_sha is None:
         raise CliError(
             "failed",
@@ -585,25 +622,28 @@ def _plan_rerun(ctx: Context, store: Store, item_id: str) -> _RerunPlan:
     rounds = Rounds(store, Leases(store), items)
     item = items.get(item_id)
     if item.state == "closed":
-        raise ItemClosed("the item is closed (its pull request is not open)")
+        raise _refuse("item_closed", "the item is closed (its pull request is not open)")
     if item.state == "skipped" and item.skip_reason in PERMANENT_SKIPS:
-        raise NotRerunnable("the request is skipped for good and cannot be rerun")
+        raise _refuse("not_rerunnable", "the request is skipped for good and cannot be rerun")
     active = rounds.active(item.id)
     stale = None
     if active is not None:
         if active.state != "stale":
-            raise RoundActive(
-                "the item has a round in progress",
-                details={"round": active.id, "state": active.state},
-            )
+            raise _refuse(
+                "round_active",
+                f"the item has a round in progress ({active.id} is {active.state})",
+                round=active.id, state=active.state,
+            )  # fmt: skip
         stale = active
     repo = ctx.config.for_repo(item.repo)
     count = cap_count(store, item.pr_id)
     if not ctx.args.force and count >= repo.max_rounds:
-        raise RoundLimit(
-            "the pull request is at its round cap (rerun --force passes it)",
-            details={"rounds": count, "max_rounds": repo.max_rounds},
-        )
+        raise _refuse(
+            "round_limit",
+            f"the pull request is at its round cap ({count} of {repo.max_rounds}); "
+            "rerun --force passes it",
+            rounds=count, max_rounds=repo.max_rounds,
+        )  # fmt: skip
     return _RerunPlan(item, stale, repo.max_rounds)
 
 
@@ -617,9 +657,15 @@ def rerun_command(ctx: Context) -> CommandResult:
         _require_human(ctx)
         plan = _plan_rerun(ctx, store, item_id)
         read = _live_read(ctx, store, plan.item)
-        reopened = plan.item.state != "open"
+        if read.state != "open" and (args.dry_run or not args.yes):
+            raise _refuse(  # a refusal before the confirmation changes nothing
+                "item_closed", f"the pull request is {read.state}", item=plan.item.id
+            )
         if args.dry_run:
-            data = _rerun_doc(store, plan.item.id, None, plan.stale, reopened, args.force, True)
+            data = _rerun_doc(
+                store, plan.item.id, None, plan.stale.id if plan.stale else None,
+                plan.item.state != "open", args.force, True,
+            )  # fmt: skip
             return CommandResult(data, [f"would rerun item {plan.item.id}"])
         _confirm(
             ctx, "Rerun?",
@@ -627,13 +673,17 @@ def rerun_command(ctx: Context) -> CommandResult:
         )  # fmt: skip
         attempt = _begin(ctx, store, "rerun", plan.item.pr, None, head_sha=read.head_sha)
         try:
-            created = _create_round(ctx, store, plan, read)
+            if read.state != "open":  # confirmed: the poll's own record, then the refusal
+                Items(store).record_pr_read(plan.item.pr_id, read.state)
+                raise _refuse("item_closed", f"the pull request is {read.state}", item=plan.item.id)
+            created, reopened = _create_round(ctx, store, plan, read)
         except BaseException as error:
             _finish(attempt, _failed_result(error))
             raise
         warnings = _finish(attempt, {"status": "ok", "exit_code": 0})
+        superseded = created.superseded.round_id if created.superseded is not None else None
         data = _rerun_doc(
-            store, plan.item.id, created.round.id, plan.stale, reopened, args.force, False
+            store, plan.item.id, created.round.id, superseded, reopened, args.force, False
         )
         lines = [f"created {created.round.id} (queued)"]
         if created.superseded is not None:
@@ -642,7 +692,10 @@ def rerun_command(ctx: Context) -> CommandResult:
         return CommandResult(data, lines)
 
 
-def _create_round(ctx: Context, store: Store, plan: _RerunPlan, read: discover.PrRead) -> Created:
+def _create_round(
+    ctx: Context, store: Store, plan: _RerunPlan, read: discover.PrRead
+) -> tuple[Created, bool]:
+    """The new round and whether the item was reopened (its state as the creation saw it)."""
     item = plan.item
     tier, reasons = _rerun_tier(ctx, item, read)
     runner = hooks.PreRoundRunner(
@@ -666,7 +719,7 @@ def _create_round(ctx: Context, store: Store, plan: _RerunPlan, read: discover.P
                 decision_ids=list(outcome.decision_ids) or None,
                 details={"round": outcome.round.id, "state": "queued"},
             )
-        return outcome
+        return outcome, fresh.state != "open"
     refusal = getattr(outcome, "refusal", lambda: None)()
     if refusal is not None:
         raise refusal
@@ -681,7 +734,7 @@ def _rerun_doc(
     store: Store,
     item_id: str,
     round_id: str | None,
-    stale: RoundRow | None,
+    superseded: str | None,
     reopened: bool,
     forced: bool,
     dry: bool,
@@ -689,7 +742,7 @@ def _rerun_doc(
     return {
         "item": _item_doc(store, item_id),
         "round": None if round_id is None else _round_doc(store, round_id),
-        "superseded": stale.id if stale is not None else None,
+        "superseded": superseded,
         "reopened": reopened,
         "forced": bool(forced),
         "dry_run": dry,
@@ -730,6 +783,10 @@ def resume_command(ctx: Context) -> CommandResult:
             finalize_round(ctx, row.id)
             row = _resume_target(store, round_id, item_id)
         kind = _kind_of(row)
+        if ctx.hooks and kind != "pre_round":  # only a held round runs hooks; never silently drop
+            raise usage_error(
+                "--hook applies to a held (pre-round) resume only", reason="usage", kind=kind
+            )
         prompt = _check_prompt(ctx, kind)
         pr = Items(store).get(row.item_id).pr
         if args.dry_run:
@@ -788,13 +845,8 @@ def _resume(
 def _fresh(store: Store, rounds: Rounds, round_id: str, kind: str) -> RoundRow:
     """The round under its lease must still be what the command classified."""
     row = rounds.get(round_id)
-    try:
-        if _kind_of(row) != kind:
-            raise _refuse(
-                "not_escalated", "the round is no longer what was resumed", state=row.state
-            )
-    except CliError:
-        raise
+    if _kind_of(row) != kind:
+        raise _refuse("not_escalated", "the round is no longer what was resumed", state=row.state)
     return row
 
 
@@ -906,9 +958,9 @@ def _resume_pre_run(ctx: Context, store: Store, leases: Leases, round_id: str) -
     ensure_jobs_dir(settings.jobs_dir)
     with _held(store, leases, round_id) as (lease, cancel):
         row = _fresh(store, rounds, round_id, "pre_run")
-        if row.job_id is not None:  # a held job is resolved first; ``not_held`` is success
+        if row.job_id is not None:  # a held job is resolved first (as the human)
             leases.ensure_held(lease)
-            if not finalizer.resolve_job(row.job_id, "canceled", cancel=cancel):
+            if not finalizer.resolve_job(row.job_id, "canceled", cancel=cancel, actor=ctx.actor):
                 raise CliError(
                     "failed",
                     "jobsctl could not resolve the held job; run resume again",
