@@ -293,6 +293,7 @@ def test_browse_keys_match_the_interface() -> None:
         "tab",
         "a",
         "A",
+        "p",
         "e",
         "x",
         "R",

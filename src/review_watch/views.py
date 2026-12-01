@@ -13,6 +13,7 @@ verbatim; the human output sanitizes them (``readcmds``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -68,6 +69,34 @@ _CAP_COUNT: Final = (
 )
 
 
+_APPROVAL: Final = (
+    "SELECT state, uncertain, attempts, call_started_at, actor, head_sha, plan_sha256, error,"
+    " result, started_at, approved_at FROM approvals WHERE round_id = ?"
+)
+_POSTED_REVISION: Final = "SELECT blob, sha256 FROM revisions WHERE round_id = ? AND n = ?"
+
+
+def approval_object(conn: sqlite3.Connection, round_id: str) -> dict[str, Any] | None:
+    """The round's ``approval`` object (``defs.json#approval``), or None when it has none."""
+    row = conn.execute(_APPROVAL, (round_id,)).fetchone()
+    if row is None:
+        return None
+    state, uncertain, attempts, called, actor, head, plan, error, result, started, approved = row
+    return {
+        "state": state,
+        "uncertain": bool(uncertain),
+        "attempts": attempts,
+        "call_started_at": called,
+        "actor": actor,
+        "head_sha": head,
+        "plan_sha256": plan,
+        "error": _json(error, "approval error"),
+        "result": _json(result, "approval result"),
+        "started_at": started,
+        "approved_at": approved,
+    }
+
+
 def _json(value: object, what: str, default: Any = None) -> Any:
     if value is None:
         return default
@@ -84,8 +113,9 @@ def _list(value: object, what: str) -> list[Any]:
     return got
 
 
-def round_object(row: Sequence[Any]) -> dict[str, Any]:
-    """The documented round object of one ``rounds`` row (columns of ``_ROUND_COLS``)."""
+def round_object(row: Sequence[Any], conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    """The documented round object of one ``rounds`` row (columns of ``_ROUND_COLS``); with
+    ``conn`` it also carries the round's ``approval`` record (null when it has none)."""
     (
         rid, item_id, n, state, queue_reason, head, base, tier, tier_reasons, run_id, run_ids,
         phase, attempt, session, job_id, draft_id, revision, edited, reanchored, stale_reason,
@@ -142,23 +172,24 @@ def round_object(row: Sequence[Any]) -> dict[str, Any]:
         "updated_at": updated,
         "drafted_at": drafted,
         "posted_at": posted,
+        "approval": None if conn is None else approval_object(conn, rid),
     }
 
 
 def latest_round(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | None:
     row = conn.execute(_LATEST, (item_id,)).fetchone()
-    return None if row is None else round_object(row)
+    return None if row is None else round_object(row, conn)
 
 
 def round_by_n(conn: sqlite3.Connection, item_id: str, n: int) -> dict[str, Any] | None:
     row = conn.execute(_ROUND_N, (item_id, n)).fetchone()
-    return None if row is None else round_object(row)
+    return None if row is None else round_object(row, conn)
 
 
 def rounds_of_item(conn: sqlite3.Connection, item_id: str) -> list[dict[str, Any]]:
     """Every round of the item, oldest first."""
     sql = "SELECT " + _ROUND_COLS + " FROM rounds WHERE item_id = ? ORDER BY n"
-    return [round_object(r) for r in conn.execute(sql, (item_id,))]
+    return [round_object(r, conn) for r in conn.execute(sql, (item_id,))]
 
 
 def item_object(conn: sqlite3.Connection, row: Sequence[Any]) -> dict[str, Any]:
@@ -284,11 +315,41 @@ def next_actions(
     out: list[str] = []
     if state == "closed" or (state == "skipped" and item["skip_reason"] in PERMANENT_SKIPS):
         return out
+    if _approvable(conn, item, rnd):
+        out.append("approve")
     if state in ("open", "posted", "skipped"):
         out.append("reject")
     capped = int(conn.execute(_CAP_COUNT, (item["pr_id"],)).fetchone()[0]) >= max_rounds
     out.append("rerun_force" if capped else "rerun")
     return out
+
+
+def _approvable(conn: sqlite3.Connection, item: dict[str, Any], rnd: dict[str, Any] | None) -> bool:
+    """``approve`` is listed when preconditions 1 to 4 hold (interface: Approving a posted
+    review): the posted item's latest round is ``posted``, its posted revision is readable and a
+    ``comment`` review, and it was not posted with its approval or approved since. The live head
+    check is the command's. Anything unreadable is not listed."""
+    if rnd is None or item["state"] != "posted" or rnd["state"] != "posted":
+        return False
+    if rnd["post_unconfirmed"]:
+        return False
+    intent, approval = rnd["post_intent"], rnd["approval"]
+    if not isinstance(intent, dict) or intent.get("approve") is not False:
+        return False
+    if isinstance(approval, dict) and approval.get("state") == "approved":
+        return False
+    number, digest = intent.get("revision"), intent.get("revision_sha256")
+    if type(number) is not int or not isinstance(digest, str):
+        return False
+    found = conn.execute(_POSTED_REVISION, (rnd["id"], number)).fetchone()
+    if found is None or found[0] is None or found[1] != digest:
+        return False
+    if hashlib.sha256(found[0]).hexdigest() != digest:
+        return False
+    try:
+        return bool(json.loads(bytes(found[0]).decode("utf-8")).get("event") == "comment")
+    except (ValueError, AttributeError, RecursionError):
+        return False
 
 
 def hook_records(store: Store, item_id: str, n: int) -> list[dict[str, Any]]:

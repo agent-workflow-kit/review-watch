@@ -582,6 +582,78 @@
           ]
         },
         "event": {
+          "const": "approval_state"
+        },
+        "item": {
+          "$ref": "defs.json#/$defs/item_id"
+        },
+        "round": {
+          "$ref": "defs.json#/$defs/round_id"
+        },
+        "pr": {
+          "$ref": "defs.json#/$defs/pr"
+        },
+        "from": {
+          "oneOf": [
+            {
+              "enum": [
+                "approving",
+                "not_approved"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to": {
+          "enum": [
+            "approving",
+            "approved",
+            "not_approved"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "call_started",
+            "landed",
+            "refused",
+            "uncertain"
+          ]
+        },
+        "uncertain": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ts",
+        "level",
+        "event",
+        "item",
+        "round",
+        "pr",
+        "from",
+        "to",
+        "reason",
+        "uncertain"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "$ref": "defs.json#/$defs/ts"
+        },
+        "level": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ]
+        },
+        "event": {
           "const": "warning"
         },
         "code": {

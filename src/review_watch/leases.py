@@ -81,6 +81,23 @@ _TS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _PROTECTED_ROUND_COLUMNS: Final = frozenset(
     {"id", "item_id", "n", "rev", "created_at", "updated_at"}
 )
+# Columns of ``approvals`` a commit sets (the identity, ``rev`` and ``updated_at`` are its own).
+# A write always carries all of them, so the statements below are constants.
+_APPROVAL_COLUMNS: Final = (
+    "state", "uncertain", "attempts", "call_started_at", "actor", "head_sha", "base_ref",
+    "plan_sha256", "error", "result", "started_at", "approved_at",
+)  # fmt: skip
+_APPROVAL_INSERT: Final = (
+    "INSERT INTO approvals (round_id, item_id, state, uncertain, attempts, call_started_at, actor,"
+    " head_sha, base_ref, plan_sha256, error, result, started_at, approved_at, rev, updated_at)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)"
+)
+_APPROVAL_UPDATE: Final = (
+    "UPDATE approvals SET state = ?, uncertain = ?, attempts = ?, call_started_at = ?, actor = ?,"
+    " head_sha = ?, base_ref = ?, plan_sha256 = ?, error = ?, result = ?, started_at = ?,"
+    " approved_at = ?, rev = rev + 1, updated_at = ? WHERE round_id = ? AND rev = ?"
+)
+_SQLITE_KEY_VIOLATIONS: Final = frozenset({1555, 2067})  # PRIMARYKEY, UNIQUE
 _MAX_JOIN_SECONDS: Final = 10.0
 _FUTURE_GRACE_SECONDS: Final = 5.0
 MAX_TTL_SECONDS: Final = 86400.0
@@ -592,6 +609,85 @@ class Leases:
                     "state": now_row[0],
                     "rev": now_row[1],
                     "terminal": now_row[0] in TERMINAL_ROUND_STATES,
+                },
+            )
+
+    def commit_approval(
+        self,
+        round_id: str,
+        *,
+        expected_rev: int | None,
+        values: Mapping[str, str | int | None],
+        lease: Lease,
+    ) -> int:
+        """Insert (``expected_rev`` None) or update the round's approval record iff its ``rev``
+        is still as read; returns the new ``rev``. The lease check and the write are one
+        transaction, so a holder that lost its lease writes nothing. The round itself is never
+        changed; it must be ``posted`` (an approval of anything else is refused as a lost
+        compare-and-set). ``values`` names every settable ``approvals`` column (the caller merges
+        its change into the record it read)."""
+        if not is_valid_id("round_id", round_id):
+            raise StoreInputError("round id is not a valid identifier")
+        if expected_rev is not None and (
+            type(expected_rev) is not int or not 0 <= expected_rev < _INT64_MAX
+        ):
+            raise StoreInputError("expected_rev must be a non-negative 63-bit integer")
+        if not isinstance(values, Mapping) or set(values) != set(_APPROVAL_COLUMNS):
+            raise StoreInputError("values must name every settable approvals column")
+        for column, value in values.items():
+            if value is not None and type(value) not in (str, int):
+                raise StoreInputError(f"value for {column} must be a str, an int or None")
+            if isinstance(value, str):
+                _check_encodable(value, f"value for {column}")
+            elif isinstance(value, int) and not _INT64_MIN <= value <= _INT64_MAX:
+                raise StoreInputError(f"value for {column} is outside the signed 64-bit range")
+        conn = self.store.conn
+        with self.store.transaction():
+            if lease.local_expired(self.clock):
+                raise self._aged_out(lease)
+            held = conn.execute(
+                "SELECT 1 FROM leases WHERE name = ? AND token = ?", (lease.name, lease.token)
+            ).fetchone()
+            if held is None:
+                raise self._lost(lease)
+            rnd = conn.execute(
+                "SELECT item_id, state FROM rounds WHERE id = ?", (round_id,)
+            ).fetchone()
+            if rnd is None:
+                raise RefNotFound(f"no round {round_id}")
+            if rnd[1] != "posted":
+                raise CasLost(
+                    f"round {round_id} is {rnd[1]!r}, not posted",
+                    details={"round_id": round_id, "state": rnd[1], "terminal": True},
+                )
+            stamp = format_utc(self._now())
+            row_values = [values[c] for c in _APPROVAL_COLUMNS]
+            try:
+                if expected_rev is None:
+                    conn.execute(_APPROVAL_INSERT, [round_id, rnd[0], *row_values, stamp])
+                    return 0
+                cur = conn.execute(_APPROVAL_UPDATE, [*row_values, stamp, round_id, expected_rev])
+                if cur.rowcount == 1:
+                    return expected_rev + 1
+            except sqlite3.IntegrityError as error:
+                # a second insert for the round is a lost compare-and-set; any other constraint
+                # (a CHECK, a NOT NULL) is a bad write and is never mistaken for one
+                if getattr(error, "sqlite_errorcode", 0) not in _SQLITE_KEY_VIOLATIONS:
+                    raise StoreInputError(
+                        f"write violates an approvals constraint: {error}"
+                    ) from error
+            except (sqlite3.DataError, OverflowError) as error:
+                raise StoreInputError(f"write value out of range: {error}") from error
+            now_row = conn.execute(
+                "SELECT state, rev FROM approvals WHERE round_id = ?", (round_id,)
+            ).fetchone()
+            raise CasLost(
+                f"the approval of {round_id} is not at the revision read",
+                details={
+                    "round_id": round_id,
+                    "state": None if now_row is None else now_row[0],
+                    "rev": None if now_row is None else now_row[1],
+                    "terminal": False,
                 },
             )
 

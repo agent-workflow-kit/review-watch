@@ -110,6 +110,18 @@
     "golden/error-exit-20-stale-head.json": {
       "source": "tests/golden/errors/exit-20-stale-head.json",
       "sha256": "67bd58bf9cc0d14320a25d0a53fb18836c232abb0411b10a39c785e4bc1164e5"
+    },
+    "cli/approve.json": {
+      "source": "schemas/cli/approve.json",
+      "sha256": "9461cffa85b15e5f76cfc054bb96763868241d07baaddd6416ee27866476efdf"
+    },
+    "golden/approve-result.json": {
+      "source": "tests/golden/approve/result.json",
+      "sha256": "1323469d09611c05dba7fb20b44592578ee07a8c133611fe77c55cdbd0639a94"
+    },
+    "golden/approve-dry-run.json": {
+      "source": "tests/golden/approve/dry-run.json",
+      "sha256": "789aa0dfb671b08f7b50ce364296d8b89821a16c1f3f44277e5365d43f8cd417"
     }
   }
 }

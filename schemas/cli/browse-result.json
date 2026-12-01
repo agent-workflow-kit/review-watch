@@ -33,6 +33,7 @@
           "action": {
             "enum": [
               "accept",
+              "approve",
               "edit",
               "reject",
               "rerun",

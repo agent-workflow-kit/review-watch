@@ -245,9 +245,17 @@ def _success_doc(doc: object, *, dry: bool, plan: str | None) -> Mapping[str, An
     return doc
 
 
-def parse_reply(result: gateway.Result, *, dry: bool, plan: str | None = None) -> Reply:
+def parse_reply(
+    result: gateway.Result,
+    *,
+    dry: bool,
+    plan: str | None = None,
+    success: Callable[[object], Mapping[str, Any] | None] | None = None,
+) -> Reply:
     """Read one call. ``plan`` (a write) is the plan hash the call was bound to: an answer for
-    another plan is malformed."""
+    another plan is malformed. ``success`` reads the exit-0 document of another command (default:
+    ``review``'s; ``approve`` passes its own, pinned to ``schemas/cli/approve.json``); everything
+    else (the lost-answer rules, the error envelope and its pairs) is shared."""
     if result.outcome is not gateway.Outcome.EXITED:
         lost = result.outcome in (
             gateway.Outcome.TIMEOUT,
@@ -257,7 +265,8 @@ def parse_reply(result: gateway.Result, *, dry: bool, plan: str | None = None) -
         return Reply(result.outcome, None, malformed=lost)  # the child ran: its answer is lost
     code = result.returncode
     if code == 0:
-        doc = _success_doc(_load_json(result.stdout), dry=dry, plan=plan)
+        loaded = _load_json(result.stdout)
+        doc = _success_doc(loaded, dry=dry, plan=plan) if success is None else success(loaded)
         if doc is None:
             return Reply(result.outcome, 0, malformed=True)
         return Reply(result.outcome, 0, doc=doc)
@@ -901,10 +910,16 @@ class Poster:
         return parse_reply(result, dry=True)
 
     def _hold(self, round_id: str) -> _Held:
+        return self.hold(round_id, state="posting")
+
+    def hold(self, round_id: str, *, state: str) -> _Held:
+        """The round's lease with its heartbeat (never waited for: ``round_busy`` when held).
+        ``state`` is only what the refusal reports (``posting`` for a post, ``posted`` for an
+        approval)."""
         try:
             lease = self.leases.acquire(round_lease_name(round_id))
         except LeaseHeld as error:
-            raise RoundBusy("the round is being worked on", details={"state": "posting"}) from error
+            raise RoundBusy("the round is being worked on", details={"state": state}) from error
         root, leases = self.store.root, self.leases
         ttl = leases.ttl
 
@@ -1549,9 +1564,19 @@ def _page(root: Path, text: str) -> bool:
             os.unlink(path)
 
 
-def _confirm(ctx: Context, root: Path, lines: Sequence[str], *, always: bool) -> None:
+def _confirm(
+    ctx: Context,
+    root: Path,
+    lines: Sequence[str],
+    *,
+    always: bool,
+    prompt: str = "Post? [y/N] ",
+    nothing: str = "nothing was posted",
+) -> None:
     """Ask once on a terminal. Without a terminal, or without ``--yes`` when not ``always``,
-    exit 13. ``always`` ignores ``--yes`` (completing an approve intent)."""
+    exit 13. ``always`` ignores ``--yes`` (completing an approve intent). ``prompt`` and
+    ``nothing`` are the question and what a refusal says did not happen (``approve`` asks
+    ``Approve? [y/N]``)."""
     if not always and ctx.args.yes:
         # ``--yes`` skips only the question: the plan is still printed (never paged), so a
         # transcript shows what was posted. ``--json`` and ``--quiet`` print nothing here.
@@ -1566,9 +1591,9 @@ def _confirm(ctx: Context, root: Path, lines: Sequence[str], *, always: bool) ->
             reason="confirmation_required",
         )
     _show(ctx, root, lines)
-    if not _ask(ctx, "Post? [y/N] "):
+    if not _ask(ctx, prompt):
         raise CliError(
-            "confirmation_required", "not confirmed; nothing was posted",
+            "confirmation_required", f"not confirmed; {nothing}",
             reason="confirmation_required",
         )  # fmt: skip
 
@@ -1922,3 +1947,12 @@ def _poll_round(
     if Row.load(store, round_id).state == "posting":
         enqueue_post_failed_once(store, round_id, None)
     return outcome
+
+
+# --- shared with ``approval`` (the second write command): the same helpers, public names ---------
+
+resolve_round = _resolve
+refuse = _refuse
+who_of = _who
+check_override = _check_override
+confirm = _confirm

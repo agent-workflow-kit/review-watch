@@ -470,8 +470,41 @@ _V2: Final = Migration(
     ),
 )
 
+# Issue #43 (approve, D-26): one approval record per round, in its own table so that the terminal
+# ``posted`` round (which the compare-and-set writer refuses to change on purpose) is never
+# touched. ``rev`` is the record's own compare-and-set counter; ``uncertain`` and ``attempts``
+# follow the post intent's rules. ``error`` and ``result`` are JSON text (checked on read).
+_V3: Final = Migration(
+    3,
+    "approvals: one approval record per posted round",
+    (
+        """CREATE TABLE approvals (
+            round_id TEXT PRIMARY KEY REFERENCES rounds (id) ON DELETE CASCADE,
+            item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+            state TEXT NOT NULL CHECK (state IN ('approving', 'approved', 'not_approved')),
+            rev INTEGER NOT NULL DEFAULT 0 CHECK (typeof(rev) = 'integer' AND rev >= 0),
+            uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0, 1)),
+            attempts INTEGER NOT NULL CHECK (typeof(attempts) = 'integer' AND attempts >= 1),
+            call_started_at TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            head_sha TEXT NOT NULL CHECK (length(head_sha) = 40),
+            base_ref TEXT NOT NULL,
+            plan_sha256 TEXT NOT NULL CHECK (length(plan_sha256) = 64),
+            error TEXT,
+            result TEXT,
+            started_at TEXT NOT NULL,
+            approved_at TEXT,
+            updated_at TEXT NOT NULL,
+            CHECK ((state = 'approved') = (approved_at IS NOT NULL)),
+            CHECK (state <> 'not_approved' OR uncertain = 0)
+        )""",
+        "CREATE INDEX approvals_item ON approvals (item_id)",
+        "PRAGMA user_version = 3",
+    ),
+)
+
 # Append-only: never edit or reorder a released migration; add the next number.
-MIGRATIONS: tuple[Migration, ...] = (_V1, _V2)
+MIGRATIONS: tuple[Migration, ...] = (_V1, _V2, _V3)
 
 
 def latest_version() -> int:

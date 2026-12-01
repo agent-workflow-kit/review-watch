@@ -220,6 +220,27 @@ def _hook_lines(hooks: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+HEAD_VERIFIED_FALSE: Final = (
+    "warning: head_verified_false: an earlier approval exists that the host may not count for"
+    " this head and base"
+)
+
+
+def _approval_line(approval: dict[str, Any]) -> str:
+    """One line for the round's approval record (every value sanitized)."""
+    state = approval.get("state")
+    if state == "approved":
+        result = approval.get("result")
+        review = result.get("review_id") if isinstance(result, dict) else None
+        text = "approved" + (f" (review {_s(review, 128)})" if review else "")
+        return f"  approval: {text} at head {_s(approval.get('head_sha'), 64)}"
+    if state == "not_approved":
+        error = approval.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        return f"  approval: not_approved ({_s(code or 'unknown', 64)})"
+    return "  approval: approving" + (" (unconfirmed)" if approval.get("uncertain") else "")
+
+
 def _show_lines(
     item: dict[str, Any],
     rnd: dict[str, Any] | None,
@@ -258,6 +279,11 @@ def _show_lines(
             lines.append(
                 "  auto blocked by: " + ", ".join(_s(c, 64) for c in rnd["auto_blocked_by"])
             )
+        if isinstance(rnd.get("approval"), dict):
+            lines.append(_approval_line(rnd["approval"]))
+            result = rnd["approval"].get("result")
+            if isinstance(result, dict) and result.get("head_verified") is False:
+                lines.append("  " + HEAD_VERIFIED_FALSE)
         if rnd["failure"]:
             lines.append(f"  failure: {_s(json.dumps(rnd['failure']))}")
         if rnd["reject_reason"]:

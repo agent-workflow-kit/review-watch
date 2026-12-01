@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-watch/cli/approve.json",
+  "title": "approve --json",
+  "description": "Exit 0: approved, already approved on the host (already_posted), or changed false (the review was posted with its approval, or the record was approved before). No gate outcome is filed.",
+  "type": "object",
+  "properties": {
+    "round": {
+      "$ref": "../defs.json#/$defs/round_id"
+    },
+    "approval": {
+      "oneOf": [
+        {
+          "$ref": "../defs.json#/$defs/approval"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The round's approval record; null when the review was posted with its approval."
+    },
+    "changed": {
+      "type": "boolean",
+      "description": "True when this call stored approved."
+    },
+    "approved_with_review": {
+      "type": "boolean",
+      "description": "True when the post intent had approve: true."
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "round",
+    "approval",
+    "changed",
+    "approved_with_review"
+  ]
+}

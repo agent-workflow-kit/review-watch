@@ -48,7 +48,7 @@ REFUSAL_REASONS: Final = frozenset(
         "auto_approve_disabled", "auto_approve_reanchored", "not_open", "self_approval",
         "drafts_present", "pending_review_exists", "not_resolvable", "too_large",
         "unknown_host", "live", "lower_refused",
-        "lease_held", "lease_lost", "cas_lost",
+        "lease_held", "lease_lost", "cas_lost", "not_posted", "base_ref_unsupported",
     }
 )  # fmt: skip
 REASONS: Final = REFUSAL_REASONS | frozenset(

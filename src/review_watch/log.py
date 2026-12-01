@@ -432,6 +432,15 @@ EVENT_SPECS: Final[Mapping[str, Mapping[str, Spec]]] = {
         "repo": REPO_SPEC,
         "previous_repo": REPO_SPEC,
     },
+    "approval_state": {
+        "item": ITEM_SPEC,
+        "round": ROUND_SPEC,
+        "pr": PR_SPEC,
+        "from": enum_spec("approving", "not_approved", nullable=True),
+        "to": enum_spec("approving", "approved", "not_approved"),
+        "reason": enum_spec("call_started", "landed", "refused", "uncertain"),
+        "uncertain": bool_spec(),
+    },
     "warning": {
         "code": REASON_SPEC,
         # The schema only caps the key at 256 characters; the writer also refuses anything that
@@ -457,6 +466,7 @@ EVENT_REQUIRED: Final[Mapping[str, tuple[str, ...]]] = {
     "host_failed": ("host", "code"),
     "gate_outcome": ("round", "decision_id", "outcome"),
     "item_renamed": ("item", "pr", "repo"),
+    "approval_state": ("item", "round", "pr", "from", "to", "reason", "uncertain"),
     "warning": ("code",),
 }
 

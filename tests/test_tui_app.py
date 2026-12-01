@@ -74,7 +74,7 @@ def scripts(**more: Any) -> dict[str, Any]:
     return base
 
 
-# --- untrusted text ------------------------------------------------------------------------
+# --- untrusted text ----------------------------------
 
 
 def test_hostile_text_renders_as_plain_marked_text_and_a_click_does_not_run_markup() -> None:
@@ -113,7 +113,7 @@ def test_item_fields_from_the_store_are_sanitized_too() -> None:
     assert "<U+001B>" in seen[0]
 
 
-# --- one test per key ----------------------------------------------------------------------
+# --- one test per key ----------------------------------
 
 
 def run_keys(backend: FakeBackend, *keys: str, suspender: Suspender | None = None) -> BrowseApp:
@@ -456,7 +456,7 @@ def _cli_error(code: str, reason: str | None) -> Any:
     return CliError(code, "scripted", reason=reason)
 
 
-# --- the real handlers: the same code path as the command line ---------------------------------
+# --- the real handlers: the same code path as the command line ----------------------------------
 
 
 @pytest.fixture
@@ -556,7 +556,7 @@ def test_u_on_a_session_escalation_reaches_the_prompt_and_resumes_with_a_private
     assert app.done == [DoneAction("resume", w.rid, 0)]
 
 
-# --- one action at a time, behind the working screen ------------------------------------------
+# --- one action at a time, behind the working screen ----------------------------------
 
 
 def test_keys_typed_while_an_action_runs_are_swallowed_and_start_nothing() -> None:
@@ -613,7 +613,7 @@ def test_a_real_action_runs_wholly_in_one_worker_thread(w: PEnv) -> None:
     assert seen != {threading.main_thread().ident}
 
 
-# --- ending ---------------------------------------------------------------------------------
+# --- ending ----------------------------------
 
 
 def test_ctrl_q_is_q_and_keeps_what_was_done() -> None:
@@ -673,3 +673,101 @@ def test_capital_a_keeps_reanchor_when_an_automatic_approve_intent_goes_to_the_t
     app = run_keys(backend, "A", suspender=Suspender())
     assert backend.terminal_calls == [("accept", (ROUND, "--reanchor"))]
     assert app.done == [DoneAction("accept", ROUND, 0)]
+
+
+# --- p: approve a posted review ----------------------------------
+
+POSTED_ITEM = item_doc(state="posted", round_state="posted")
+
+
+def approve_plan(*lines: str, **data: Any) -> Outcome:
+    doc = {"dry_run": True, "round": ROUND, "head_sha": "a" * 40, "plan_sha256": SHA, "plan": {}}
+    doc.update(data)
+    return Outcome(0, doc, list(lines))
+
+
+def test_p_shows_the_plan_then_runs_approve_yes_with_the_plan_sha() -> None:
+    lines = ["approve: yes", "plan_sha256 " + SHA]
+    backend = FakeBackend(
+        scripts(approve=lambda argv: approve_plan(*lines), list=listing(POSTED_ITEM))
+    )
+    shown: list[str] = []
+
+    async def scenario(pilot: Scene, app: BrowseApp) -> None:
+        await press(pilot, app, "p")
+        await settle(pilot, app)
+        shown.append(screen_text(app))
+        await press(pilot, app, "y")
+        await settle(pilot, app)
+
+    app = drive(backend, scenario)
+    assert "approve: yes" in shown[0] and SHA in shown[0] and "Approve?" in shown[0]
+    calls = [argv for c, argv in backend.calls if c == "approve"]
+    assert calls == [(ROUND, "--dry-run"), (ROUND, "--yes", "--expect-plan", SHA)]
+    assert app.done == [DoneAction("approve", ROUND, 0)]
+
+
+def test_p_answered_no_approves_nothing() -> None:
+    backend = FakeBackend(scripts(approve=approve_plan("plan"), list=listing(POSTED_ITEM)))
+    app = run_keys(backend, "p", "n")
+    assert [argv for c, argv in backend.calls if c == "approve"] == [(ROUND, "--dry-run")]
+    assert app.done == []
+
+
+def test_p_on_a_round_that_is_not_posted_runs_nothing() -> None:
+    backend = FakeBackend(scripts(approve=approve_plan("plan")))  # the default round is drafted
+    app = run_keys(backend, "p", "y")
+    assert [c for c, _ in backend.calls if c == "approve"] == [] and app.done == []
+
+
+def test_p_on_an_item_without_a_round_runs_nothing() -> None:
+    backend = FakeBackend(scripts(list=listing(item_doc(round_state=None))))
+    run_keys(backend, "p", "y")
+    assert [c for c, _ in backend.calls if c == "approve"] == []
+
+
+def test_p_on_an_approved_round_says_so_and_asks_nothing() -> None:
+    done = Outcome(0, {"round": ROUND, "approval": None, "changed": False,
+                       "approved_with_review": True}, [])  # fmt: skip
+    backend = FakeBackend(scripts(approve=done, list=listing(POSTED_ITEM)))
+    depth: list[int] = []
+
+    async def scenario(pilot: Scene, app: BrowseApp) -> None:
+        await press(pilot, app, "p", "y")
+        await settle(pilot, app)
+        depth.append(len(app.screen_stack))
+
+    app = drive(backend, scenario)
+    assert depth == [1] and app.done == []
+    assert [argv for c, argv in backend.calls if c == "approve"] == [(ROUND, "--dry-run")]
+
+
+def test_a_refused_approve_dry_run_opens_no_dialog() -> None:
+    err = Outcome(20, error=_cli_error("refused", "stale_head"))
+    backend = FakeBackend(scripts(approve=err, list=listing(POSTED_ITEM)))
+    app = run_keys(backend, "p", "y")
+    assert [argv for c, argv in backend.calls if c == "approve"] == [(ROUND, "--dry-run")]
+    assert app.done == []
+
+
+def test_the_help_lists_p() -> None:
+    assert "approve" in tuiapp.HELP and "\np " in tuiapp.HELP
+
+
+def test_p_through_the_real_handler_approves(w: PEnv) -> None:
+    from tests.approve_harness import approve_writes, posted, record
+
+    posted(w)
+    w.set_pc(w.pc_world())
+    app = drive(real(w), _press("p", "y"))
+    assert len(approve_writes(w)) == 1 and record(w)["state"] == "approved"  # type: ignore[index]
+    assert app.done == [DoneAction("approve", w.rid, 0)]
+
+
+def test_p_by_a_non_human_actor_is_refused_and_approves_nothing(w: PEnv) -> None:
+    from tests.approve_harness import approve_calls, posted, record
+
+    posted(w)
+    w.set_pc(w.pc_world())
+    app = drive(real(w, actor="auto:review-watch"), _press("p", "y"))
+    assert approve_calls(w) == [] and record(w) is None and app.done == []

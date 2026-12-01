@@ -51,7 +51,7 @@ MAX_AUDIT_RECORD_BYTES: Final = 16 * 1024
 # allows is well under 1 KiB).
 OUTCOME_RESERVE_BYTES: Final = 2048
 
-ACTIONS: Final = ("accept", "auto_post", "reject", "rerun", "resume", "gate_outcome")
+ACTIONS: Final = ("accept", "auto_post", "reject", "rerun", "resume", "gate_outcome", "approve")
 STATUSES: Final = ("ok", "failed", "refused", "vetoed", "escalated", "noop")
 REASONS: Final = frozenset(
     [
@@ -72,6 +72,8 @@ REASONS: Final = frozenset(
         "migration_failed",
         "needs_new_draft",
         "newer_schema",
+        "base_ref_unsupported",
+        "not_posted",
         "not_a_directory",
         "not_a_file",
         "not_drafted",
@@ -140,6 +142,9 @@ INPUT_SPECS: Final[Mapping[str, Spec]] = {
     "intent_decision_ids": DECISION_IDS_SPEC,
     "actor_source": enum_spec("flag", "tty", "default"),
     "stdin_tty": bool_spec(),
+    "posted_review_id": pattern_spec(
+        r"^[A-Za-z0-9._:@/=+#][A-Za-z0-9._:@/=+#-]{0,127}$", max_length=128
+    ),
 }
 RESULT_SPECS: Final[Mapping[str, Spec]] = {
     "status": enum_spec(*STATUSES),
