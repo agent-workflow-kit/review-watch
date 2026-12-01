@@ -341,7 +341,7 @@ Other things to know:
 
 - An automatic post publishes text that no human read. The sandbox, the hard rules and pr-comment's neutralization are the filters. An automatic post that lands with a warning raises a `post-attention` alert with reason `post_failed`.
 - A human `edit` of a draft makes it ineligible for automatic action.
-- To approve a draft that is already posted, run `pr-comment approve` yourself; review-watch never does.
+- `poll` and the automatic actors never approve a posted draft; a human runs `review-watch approve rw-abcd2345` (see the approve section above).
 - The per-author `authors` rules (keyed `<host>:<account id>`, never a login) can only restrict: never start, never auto-post, never auto-approve, or lower tier limits.
 - By default only authors who belong (GitHub `OWNER`, `MEMBER` or `COLLABORATOR`, a GitLab non-fork head, or a login in `tiers.trusted_authors`) start a review automatically; others are kept as skipped and a human `rerun` starts them. `start.external_authors: review` removes that gate.
 

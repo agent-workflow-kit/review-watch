@@ -43,6 +43,7 @@ from tests.approve_harness import (
     valid_result,
 )
 from tests.faketools import Toolbox
+from tests.pinned_schemas import assert_valid as pinned_valid
 from tests.post_harness import H1, H2, HUMAN, PEnv, make_penv
 from tests.schema_helpers import assert_valid
 
@@ -369,6 +370,12 @@ def test_an_approved_record_exits_0_changed_false_without_a_call(w: PEnv) -> Non
 # --- base ref grammar ----------------------------------
 
 
+def test_refs_prefixed_names_are_unsupported_but_a_lookalike_is_not() -> None:
+    assert not approval.base_ref_supported("refs")
+    assert not approval.base_ref_supported("refs/x")
+    assert approval.base_ref_supported("refs-x") and approval.base_ref_supported("a/refs/x")
+
+
 @pytest.mark.parametrize(
     "ref",
     ["main", "release/1.2", "a_b-c.d", "feature/x-y_z", "A", "a" * 255, "v1.0.0", "a/b/c"],
@@ -398,6 +405,8 @@ def test_supported_base_refs(ref: str) -> None:
         "a" * 256,
         "a/",
         "a.",
+        "refs",
+        "refs/heads/main",
         "a\x00b",
         "a'b",
         'a"b',
@@ -419,7 +428,9 @@ def test_unsupported_base_refs(ref: Any) -> None:
     assert not approval.base_ref_supported(ref)
 
 
-@pytest.mark.parametrize("ref", ["a b", "-x", "café", "a..b", "x.lock", "a" * 256, "a@{1}"])
+@pytest.mark.parametrize(
+    "ref", ["a b", "-x", "café", "a..b", "x.lock", "a" * 256, "a@{1}", "refs", "refs/heads/x"]
+)
 def test_an_unsupported_base_ref_refuses_before_any_call(w: PEnv, ref: str) -> None:
     w.sql("UPDATE rounds SET base_ref = ? WHERE id = ?", ref, w.rid)
     ran = approve(w, "--yes")
@@ -559,6 +570,43 @@ def test_no_call_starts_within_630_seconds_of_the_previous_one(w: PEnv) -> None:
     assert 0 < ran.out["error"]["details"]["wait_s"] <= 631
     assert approve_calls(w) == []
     assert record(w)["attempts"] == 1  # type: ignore[index]
+
+
+_UNVERIFIED = (
+    "warning: head_verified_false: an earlier approval exists that the host may not count for"
+    " this head and base"
+)
+
+
+def test_an_unverified_head_is_approved_and_warned_in_approve_and_show(w: PEnv) -> None:
+    w.set_pc(w.pc_world(head_verified=False))
+    code, out, _ = approve_plain(w, "--yes")
+    assert code == 0 and _UNVERIFIED in out
+    rec = record(w)
+    assert rec["state"] == "approved" and json.loads(rec["result"])["head_verified"] is False  # type: ignore[index]
+    _, text, _ = w.cli("show", w.rid)
+    assert _UNVERIFIED in text
+    assert len(approve_writes(w)) == 1  # no retry: the state machine is unchanged
+    code, out = w.cli.json("show", w.rid)
+    assert_valid(out, "cli/show")
+
+
+def test_a_verified_or_unknown_head_prints_no_such_warning(w: PEnv) -> None:
+    code, out, _ = approve_plain(w, "--yes")
+    assert code == 0 and "head_verified_false" not in out
+    _, text, _ = w.cli("show", w.rid)
+    assert "head_verified_false" not in text
+
+
+def test_an_approving_record_without_a_holder_is_marked_uncertain_before_the_wait(
+    w: PEnv,
+) -> None:
+    now = w.f.db.now()
+    put_record(w, uncertain=0, call_started_at=now, started_at=now)
+    ran = approve(w, "--yes")
+    assert ran.code == 20 and err(ran) == ("refused", "round_busy")
+    assert record(w)["uncertain"] == 1  # type: ignore[index]
+    assert approve_calls(w) == []
 
 
 def test_a_held_lease_is_round_busy_and_nothing_runs(w: PEnv) -> None:
@@ -773,6 +821,118 @@ def test_a_hostile_success_document_is_not_an_approval(
     assert ran.code == 12, ran.out
     rec = record(w)
     assert rec["state"] == "approving" and rec["uncertain"] == 1  # type: ignore[index]
+
+
+# --- the exact shape of pr-comment's answer ----------------------------------
+
+_PR = "github.com/acme/widgets#1"
+_SHA = "c" * 64
+
+
+def _golden(*, dry: bool) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "pr": _PR, "action": "approve", "dry_run": dry, "event": "approve",
+        "dedupe_key": "prc:approve:0123456789abcdef0123", "head_sha": H1, "base_ref": "main",
+        "mentions_neutralized": [], "plan_sha256": _SHA,
+        "ids": [] if dry else ["gh:r:R_1"], "thread_ids": [],
+        "review_id": None if dry else "gh:r:R_1", "already_posted": None if dry else False,
+        "follow_up_done": None if dry else False, "neutralized_lines": 0, "markers_removed": 0,
+        "warnings": [], "head_verified": None, "plan": None,
+    }  # fmt: skip
+    if dry:
+        doc["plan"] = {
+            "plan_sha256": _SHA,
+            "bodies": [{"role": "body", "text": "x", "bytes": 1}],
+            "inline_comments": [], "commands": [["forgectl", "approve"]], "follow_ups": [],
+        }  # fmt: skip
+    return doc
+
+
+def _check(doc: dict[str, Any], *, dry: bool) -> object:
+    return approval.approve_success(
+        doc, dry=dry, plan=None if dry else _SHA, pr=_PR, head=H1, base="main"
+    )
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_the_golden_documents_are_accepted(dry: bool) -> None:
+    assert _check(_golden(dry=dry), dry=dry) is not None
+    pinned_valid(_golden(dry=dry), "pr-comment", "cli/approve")
+
+
+_KEYS = list(_golden(dry=False))
+
+
+@pytest.mark.parametrize("dry", [True, False])
+@pytest.mark.parametrize("key", _KEYS)
+def test_a_document_missing_any_key_is_not_an_approval(key: str, dry: bool) -> None:
+    doc = _golden(dry=dry)
+    del doc[key]
+    assert _check(doc, dry=dry) is None
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_a_document_with_an_extra_key_is_not_an_approval(dry: bool) -> None:
+    doc = _golden(dry=dry)
+    doc["extra"] = 1
+    assert _check(doc, dry=dry) is None
+
+
+def _with(dry: bool, **kw: Any) -> dict[str, Any]:
+    doc = _golden(dry=dry)
+    doc.update(kw)
+    return doc
+
+
+@pytest.mark.parametrize("dry", [True, False])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"dedupe_key": ""},
+        {"dedupe_key": "bad key"},
+        {"dedupe_key": "a\n"},
+        {"dedupe_key": "k" * 129},
+        {"dedupe_key": 5},
+        {"mentions_neutralized": ["a", "a"]},
+        {"neutralized_lines": True},
+        {"markers_removed": 1.5},
+    ],
+)
+def test_a_document_off_the_pinned_value_rules_is_not_an_approval(
+    kw: dict[str, Any], dry: bool
+) -> None:
+    assert _check(_with(dry, **kw), dry=dry) is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda b: b.pop("bytes"),
+        lambda b: b.pop("role"),
+        lambda b: b.update(bytes=-1),
+        lambda b: b.update(bytes=True),
+        lambda b: b.update(role="bad role"),
+        lambda b: b.update(extra=1),
+    ],
+)
+def test_a_plan_body_off_the_pinned_shape_is_not_an_approval(
+    mutate: Callable[[dict[str, Any]], None],
+) -> None:
+    doc = _golden(dry=True)
+    mutate(doc["plan"]["bodies"][0])
+    assert _check(doc, dry=True) is None
+
+
+@pytest.mark.parametrize("ident", ["hello", "-x", "gh:r:", "gl:d:abc", "gl:n:0", "gh:zz:a", ""])
+@pytest.mark.parametrize("field", ["ids", "thread_ids"])
+def test_an_id_outside_the_pinned_grammar_is_not_an_approval(field: str, ident: str) -> None:
+    assert _check(_with(False, **{field: [ident]}), dry=False) is None
+
+
+@pytest.mark.parametrize("ident", ["gh:r:R_1", "gh:ic:IC_k=", "gh:rt:PRRT_x", "gl:n:12"])
+def test_an_id_of_the_pinned_grammar_is_accepted(ident: str) -> None:
+    assert _check(_with(False, ids=[ident], review_id=ident), dry=False) is not None
+    assert _check(_with(False, thread_ids=[ident]), dry=False) is not None
 
 
 def test_a_hostile_dry_run_answer_is_refused_before_any_write(w: PEnv) -> None:

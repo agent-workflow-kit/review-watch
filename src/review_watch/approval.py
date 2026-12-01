@@ -48,19 +48,37 @@ from .errors import CliError
 from .launch import ensure_jobs_dir
 from .leases import CasLost, LeaseHeld, LeaseLost, Leases, round_lease_name
 from .post import Poster, Reply, Verdict, Who
+from .readcmds import HEAD_VERIFIED_FALSE
 from .rounds import RoundBusy
 from .sanitize import is_valid_id, sanitize_text
 from .store import RefNotFound, Store, StoreCorrupt, StoreError
 
 # --- the base-ref grammar ----------------------------------------------------------------------
 
-# A subset of forgectl's branch grammar: pr-comment accepts every ref that passes it. ASCII only,
-# no leading dash, bounded; matched with fullmatch (``$`` would accept a trailing newline).
+# A subset of forgectl's branch grammar: pr-comment accepts every ref that passes it (it refuses a
+# lone ``refs`` and the ``refs/`` prefix, which this subset leaves out too). ASCII only, no leading
+# dash, bounded; matched with fullmatch (``$`` would accept a trailing newline).
 _BASE_REF: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}")
 _SHA40: Final = re.compile(r"[0-9a-f]{40}")
 _SHA64: Final = re.compile(r"[0-9a-f]{64}")
 _ACTOR: Final = re.compile(r"(human|auto):[A-Za-z0-9._@-]{1,64}")
-_ID: Final = re.compile(r"[A-Za-z0-9._:@/=+#-]{1,128}")
+# pr-comment's pinned ``defs.json`` ``id`` (forgectl's opaque comment, review and thread ids).
+_ID: Final = re.compile(
+    r"gh:(?:ic|rc|rt|r):[A-Za-z0-9_=-]{1,100}|gl:d:[0-9a-f]{40}|gl:n:[1-9][0-9]{0,18}"
+)
+_DEDUPE_KEY: Final = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_ROLE: Final = re.compile(r"body|inline:[A-Za-z0-9._-]{1,64}")
+_DOC_KEYS: Final = frozenset(
+    {
+        "pr", "action", "dry_run", "event", "dedupe_key", "head_sha", "base_ref",
+        "mentions_neutralized", "plan_sha256", "ids", "thread_ids", "review_id", "already_posted",
+        "follow_up_done", "neutralized_lines", "markers_removed", "warnings", "head_verified",
+        "plan",
+    }
+)  # fmt: skip
+_PLAN_KEYS: Final = frozenset(
+    {"plan_sha256", "bodies", "inline_comments", "commands", "follow_ups"}
+)
 _WARNING: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _MENTION: Final = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
@@ -76,6 +94,8 @@ def base_ref_supported(ref: object) -> bool:
     from ``A-Za-z0-9._/-``, the first alphanumeric, with no ``..``, ``//`` or ``@{``, no segment
     that starts with ``.`` or ends with ``.lock``, and no trailing ``/`` or ``.``."""
     if not isinstance(ref, str) or _BASE_REF.fullmatch(ref) is None:
+        return False
+    if ref == "refs" or ref.startswith("refs/"):
         return False
     if ".." in ref or "//" in ref or "@{" in ref or ref.endswith(("/", ".")):
         return False
@@ -124,12 +144,29 @@ def _is_ids(value: object) -> bool:
     )
 
 
+def _unique(value: list[Any]) -> bool:
+    return len(set(value)) == len(value)
+
+
+def _plan_body(body: object) -> bool:
+    return (
+        isinstance(body, dict)
+        and set(body) == {"role", "text", "bytes"}
+        and isinstance(body["role"], str)
+        and _ROLE.fullmatch(body["role"]) is not None
+        and isinstance(body["text"], str)
+        and type(body["bytes"]) is int
+        and body["bytes"] >= 0
+    )
+
+
 def approve_success(
     doc: object, *, dry: bool, plan: str | None, pr: str, head: str, base: str
 ) -> Mapping[str, Any] | None:
     """The exit-0 document of ``pr-comment approve`` if it is exactly the pinned shape and is for
-    this PR, head, base and (a write) plan; else None (a malformed answer, which fails closed)."""
-    if not isinstance(doc, dict) or doc.get("dry_run") is not dry:
+    this PR, head, base and (a write) plan; else None (a malformed answer, which fails closed).
+    Exactly the 19 keys of the pinned schema, each of its value rules, no more."""
+    if not isinstance(doc, dict) or set(doc) != _DOC_KEYS or doc["dry_run"] is not dry:
         return None
     if doc.get("action") != "approve" or doc.get("event") != "approve":
         return None
@@ -143,7 +180,8 @@ def approve_success(
         return None
     if plan is not None and sha != plan:
         return None
-    if not isinstance(doc.get("dedupe_key"), str):
+    key = doc.get("dedupe_key")
+    if not isinstance(key, str) or _DEDUPE_KEY.fullmatch(key) is None:
         return None
     warnings, ids, threads = doc.get("warnings"), doc.get("ids"), doc.get("thread_ids")
     mentions = doc.get("mentions_neutralized")
@@ -154,7 +192,8 @@ def approve_success(
         and _is_ids(threads)
         and isinstance(mentions, list)
         and len(mentions) <= 100
-        and all(isinstance(m, str) and _MENTION.fullmatch(m) for m in mentions)
+        and all(isinstance(m, str) and _MENTION.fullmatch(m) and len(m) <= 128 for m in mentions)
+        and _unique(mentions)
     ):
         return None
     for key in ("neutralized_lines", "markers_removed"):
@@ -176,9 +215,9 @@ def approve_success(
             or body.get("plan_sha256") != sha
             or not isinstance(body.get("bodies"), list)
             or not body["bodies"]
-            or not all(
-                isinstance(b, dict) and isinstance(b.get("text"), str) for b in body["bodies"]
-            )
+            or set(body) != _PLAN_KEYS
+            or not all(_plan_body(b) for b in body["bodies"])
+            or not all(isinstance(body[k], list) for k in _PLAN_KEYS - {"plan_sha256", "bodies"})
         ):
             return None
         if ids or threads or review_id is not None or follow is not None or verified is not None:
@@ -854,6 +893,8 @@ def _result(
     lines = [line]
     if record is not None and record.result is not None:
         lines += [f"warning: {_s(w)}" for w in record.result["warnings"]]
+        if record.result["head_verified"] is False:
+            lines.append(HEAD_VERIFIED_FALSE)
     return CommandResult(data, lines)
 
 
@@ -905,13 +946,17 @@ def approve_command(ctx: Context) -> CommandResult:
         if rec is not None and rec.state == "approving":
             held = poster.leases.inspect(round_lease_name(round_id))
             wait = rec.wait_left(store.now())
-            if (held is not None and held.held) or wait > 0:
-                raise RoundBusy(
-                    "the round is being worked on or its last write may still be running",
-                    details={"state": "posted", "wait_s": int(wait) + 1 if wait > 0 else 0},
-                )
+            busy = RoundBusy(
+                "the round is being worked on or its last write may still be running",
+                details={"state": "posted", "wait_s": int(wait) + 1 if wait > 0 else 0},
+            )
+            if held is not None and held.held:
+                raise busy
+            # Without a holder the call may have landed: store that before the wait can refuse.
             if not approver.mark_uncertain(round_id):
                 raise RoundBusy("the round is being worked on", details={"state": "posted"})
+            if wait > 0:
+                raise busy
             rec = Record.load(store, round_id)
         _live(ctx, row, head, base)
         reply = approver.dry_run(row, actor=ctx.actor, head=head, base=base)

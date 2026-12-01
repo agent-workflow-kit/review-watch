@@ -17,7 +17,9 @@ run, confirmation, write), the dedupe keys and the idempotent replies of forgect
 the automatic approval guard, the GitLab state step and body thread, the error envelope with the
 real ``landed`` and ``retry`` rules, exit codes and signal behavior. The other commands accept
 their real flags and exit 99 (not modeled). An approval's body is the attribution line and the
-marker (and the ``--body-file`` text between them, neutralized), a simplification like the review's.
+marker (and the ``--body-file`` text between them, neutralized), a simplification like the review's;
+the ``--body-file`` checks of the real tool (code of an oversized body, the suggestion-fence check,
+the no-follow and regular-file checks) are not modeled.
 ``--help`` prints a short usage on stdout and exits 0.
 
 Deliberate simplifications (never a reason to relax a test): the plan's bodies come from a small
@@ -2073,7 +2075,11 @@ class Approve(Review):
         self.body = self.read_body()
 
     def read_body(self) -> str:
-        """``--body-file``: text after the pipeline's step 1; blank counts as no body."""
+        """``--body-file``: text after the pipeline's step 1; blank counts as no body.
+
+        Not modeled (review-watch never passes ``--body-file``): the real tool's error codes for
+        an oversized body (``body_too_large`` against usage here), the suggestion-fence check and
+        the no-follow and regular-file checks on the path."""
         path = self.args.get("--body-file")
         if path is None:
             return ""

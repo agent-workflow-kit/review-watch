@@ -220,6 +220,12 @@ def _hook_lines(hooks: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+HEAD_VERIFIED_FALSE: Final = (
+    "warning: head_verified_false: an earlier approval exists that the host may not count for"
+    " this head and base"
+)
+
+
 def _approval_line(approval: dict[str, Any]) -> str:
     """One line for the round's approval record (every value sanitized)."""
     state = approval.get("state")
@@ -275,6 +281,9 @@ def _show_lines(
             )
         if isinstance(rnd.get("approval"), dict):
             lines.append(_approval_line(rnd["approval"]))
+            result = rnd["approval"].get("result")
+            if isinstance(result, dict) and result.get("head_verified") is False:
+                lines.append("  " + HEAD_VERIFIED_FALSE)
         if rnd["failure"]:
             lines.append(f"  failure: {_s(json.dumps(rnd['failure']))}")
         if rnd["reject_reason"]:
