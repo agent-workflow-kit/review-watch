@@ -366,7 +366,8 @@ def test_queue_grammar_matches_config_schema() -> None:
         for v in _walk(_CONFIG_SCHEMA)
         if isinstance(v, dict) and v.get("default") == "reviews" and "pattern" in v
     )
-    assert s.GRAMMARS["queue"].pattern == node["pattern"][1:-1]
+    assert node["pattern"].startswith("^") and node["pattern"].endswith("(?![\\s\\S])")
+    assert s.GRAMMARS["queue"].pattern == node["pattern"][1 : -len("(?![\\s\\S])")]
 
 
 def test_me_name_grammar_matches_defs_json_actor_name() -> None:

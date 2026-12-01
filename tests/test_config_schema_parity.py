@@ -513,3 +513,45 @@ def test_per_repo_allow_forks_zero_is_refused_by_both(tmp_path: Path) -> None:
     for value in (0, 1, "false"):
         doc = repo_doc(f"{HOST}/team/service", {"tiers": {"allow_forks": value}})
         both(tmp_path / str(value), doc, False)
+
+
+# --- 7. trailing newline in every anchored pattern --------------------------------------------
+
+NEWLINE_FIELDS: list[tuple[tuple[str, ...], str]] = [
+    (("gate", "timeout"), "30s"),
+    (("gate", "timeout"), "5m"),
+    (("poll", "deadline"), "10m"),
+    (("revert", "window"), "7d"),
+    (("revert", "settle"), "2h"),
+    (("revert", "interval"), "1h"),
+    (("limits", "timezone"), "UTC"),
+    (("jobs", "queue"), "reviews"),
+    (("review", "skill"), "review"),
+    (("repos", "a.example.com/o/r", "review", "skill"), "review"),
+    (("tiers", "sensitive_globs"), "docs/**"),
+    (("auto_post", "policy"), "review-post"),
+    (("auto_approve", "policy"), "review-approve"),
+]
+
+
+def _newline_doc(path: tuple[str, ...], value: str) -> dict[str, Any]:
+    if path[-1] == "sensitive_globs":
+        return doc_with(path, [value])
+    return doc_with(path, value)
+
+
+@pytest.mark.parametrize(("path", "value"), NEWLINE_FIELDS)
+def test_trailing_newline_is_refused_by_schema_and_loader(
+    tmp_path: Path, path: tuple[str, ...], value: str
+) -> None:
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "bad").mkdir()
+    both(tmp_path / "ok", _newline_doc(path, value), True)
+    both(tmp_path / "bad", _newline_doc(path, value + "\n"), False)
+
+
+def test_pass_env_trailing_newline_is_refused_by_schema_and_loader(tmp_path: Path) -> None:
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "bad").mkdir()
+    both(tmp_path / "ok", doc_with(("jobs", "pass_env"), ["MY_VAR"]), True)
+    both(tmp_path / "bad", doc_with(("jobs", "pass_env"), ["MY_VAR\n"]), False)
