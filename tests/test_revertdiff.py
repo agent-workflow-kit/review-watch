@@ -96,7 +96,7 @@ def test_a_simple_revert_matches() -> None:
 def test_hunk_numbers_and_far_context_are_ignored() -> None:
     other = (
         "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -40,2 +90,2 @@ def f():\n"
-        " c\n-new\n+old\n more\n"
+        " c\n-new\n+old\n"
     )
     assert rd.is_exact_inverse(P, other)
 
@@ -312,3 +312,24 @@ def test_an_anchor_after_the_changes_is_enough() -> None:
 def test_a_different_number_of_hunks_is_no_evidence() -> None:
     p = hunks(" k\n-A\n+B\n", " m\n-C\n+D\n")
     assert rd.verdict(p, hunks(" k\n-B\n+A\n")) == rd.DIFFERENT
+
+
+def test_a_common_nearest_line_is_not_enough_without_equal_whole_context_runs() -> None:
+    # a blank line added after a brace, a blank removed after a brace elsewhere
+    p = hunks(" a\n b\n }\n+\n next1\n n2\n n3\n")
+    r = hunks(" x\n y\n }\n-\n other1\n o2\n o3\n")
+    assert rd.verdict(p, r) == rd.DIFFERENT
+    # the same nearest line before, different trailing run and different leading run
+    p = hunks(" aaa\n bbb\n ccc\n-old\n+new\n zzz\n")
+    r = hunks(" qqq\n rrr\n ccc\n-new\n+old\n yyy\n")
+    assert rd.verdict(p, r) == rd.DIFFERENT
+    # the same nearest line after
+    p = hunks(" ctx1\n return x\n-a\n+b\n }\n")
+    r = hunks(" other\n return y\n-b\n+a\n }\n")
+    assert rd.verdict(p, r) == rd.DIFFERENT
+
+
+def test_equal_whole_context_runs_with_a_nonblank_anchor_are_an_inverse() -> None:
+    p = hunks(" a\n b\n }\n-old\n+new\n n1\n n2\n")
+    r = hunks(" a\n b\n }\n-new\n+old\n n1\n n2\n")
+    assert rd.verdict(p, r) == rd.INVERSE

@@ -17,10 +17,10 @@ section Revert detector, "Inverse diff rule":
   removed lines X and added lines Y has exactly one R section with paths ``(b, a)``, removed lines
   Y and added lines X, hunk by hunk: both sections have the same number of hunks, paired in
   order; in a pair the change blocks (maximal runs of changed lines) are swapped one by one
-  (end-of-file marks included), the context runs between blocks are equal, and the context line
-  nearest the changes on at least one side (before the first block or after the last) is present
-  in both, equal and not blank (a created or deleted file, whose one hunk is the whole file, needs
-  no anchor). Hunk numbers are ignored.
+  (end-of-file marks included), the context runs between blocks, the whole leading run before the
+  first block and the whole trailing run after the last are equal in both hunks, and at least one
+  of the leading and trailing runs holds a non-blank line (a created or deleted file, whose one
+  hunk is the whole file, needs no anchor). Hunk numbers are ignored.
 
 Fail closed, beyond that text: a header line before the first path line that is not one of git's
 known extended headers (a binary notice, a copy, anything unknown) fails the comparison, and the
@@ -217,13 +217,9 @@ def _swapped(p: _Section, r: _Section) -> bool:
     return True
 
 
-def _anchor(p: list[str], r: list[str], last: bool) -> bool:
-    """The context line nearest the changes (the last of a run before them, the first of a run
-    after them) is present in both hunks, equal, and not blank."""
-    if not p or not r:
-        return False
-    one, two = (p[-1], r[-1]) if last else (p[0], r[0])
-    return one == two and one.strip() != ""
+def _anchored(p: list[str], r: list[str]) -> bool:
+    """The context run is present and non-blank on at least one line (the runs are equal)."""
+    return any(line.strip() != "" for line in p) and p == r
 
 
 def _hunk_inverse(p: _Hunk, r: _Hunk, whole_file: bool) -> bool:
@@ -233,11 +229,11 @@ def _hunk_inverse(p: _Hunk, r: _Hunk, whole_file: bool) -> bool:
         if b.removed != a.added or b.added != a.removed:
             return False
     pc, rc = p.closed_context(), r.closed_context()
-    if pc[1:-1] != rc[1:-1]:
+    if pc != rc:  # the whole leading run, every run between and the whole trailing run
         return False
     if whole_file:  # a created or deleted file: the hunk is the whole file, nothing to anchor to
         return True
-    return _anchor(pc[0], rc[0], True) or _anchor(pc[-1], rc[-1], False)
+    return _anchored(pc[0], rc[0]) or _anchored(pc[-1], rc[-1])
 
 
 def _inverse(p: _Section, r: _Section) -> bool:

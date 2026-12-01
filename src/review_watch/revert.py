@@ -499,7 +499,9 @@ class Detector:
         if row is not None and row["state"] == "found" and row["found_at"] is not None:
             # a found row is not kept for ever by an unfinishable filing (a listing that stays cut)
             found_at = datetime.strptime(row["found_at"], _TS).replace(tzinfo=UTC)
-            limit = found_at + timedelta(seconds=parse_duration(self.cfg.window))
+            limit = found_at + timedelta(
+                seconds=parse_duration(self.cfg.window) + parse_duration(self.cfg.settle)
+            )
         if self._now > limit:
             self._save(target, "expired", state="expired", reason="expired", next_check_at=None,
                        last_error=None, count=1, **merged)  # fmt: skip
@@ -563,7 +565,7 @@ class Detector:
             found = None
         row = target.row
         if found is None:
-            self._gone(target, row, listing.complete)
+            self._gone(target, row)
             return
         self._found(target, got, found)
         if not self._settled(found):
@@ -580,24 +582,14 @@ class Detector:
         self._warn(target, code)
         self._save(target, None, next_check_at=self._later(), last_error=code)
 
-    def _gone(self, target: _Target, row: dict[str, Any] | None, complete: bool) -> None:
-        """No revert was proved this check. Only a complete listing lets the watch expire: an
-        absence from a cut listing means nothing."""
-        later = self._later()
+    def _gone(self, target: _Target, row: dict[str, Any] | None) -> None:
+        """No revert was proved this check: a found row goes back to watching. Expiry is by time
+        only and happens in ``_settle``, before the listing is read; an absence in a cut listing
+        never expires a row."""
         if row is not None and row["state"] == "found":
             self._save(target, "revert_gone", state="watching", reason="revert_gone",
                        revert_pr=None, revert_merge_commit_sha=None, found_at=None,
-                       next_check_at=later, last_error=None)  # fmt: skip
-        if not complete:
-            return
-        assert target.row is not None
-        merged_at = datetime.strptime(target.row["merged_at"], _TS).replace(tzinfo=UTC)
-        limit = merged_at + timedelta(
-            seconds=parse_duration(self.cfg.window) + parse_duration(self.cfg.settle)
-        )
-        if self._now > limit:
-            self._save(target, "expired", state="expired", reason="expired", next_check_at=None,
-                       last_error=None)  # fmt: skip
+                       next_check_at=self._later(), last_error=None)  # fmt: skip
 
     def _settled(self, found: _Revert) -> bool:
         return self._now >= found.merged_at + timedelta(seconds=parse_duration(self.cfg.settle))

@@ -1217,30 +1217,20 @@ def _cut(w: RevertWorld, complete: bool) -> None:
     w.forge.set_scenario(scenario)
 
 
-def test_only_a_complete_listing_lets_an_absence_expire_the_watch(mk: Make) -> None:
-    from datetime import UTC, datetime
-
-    from review_watch.store import Store
-
+def test_only_the_time_window_expires_a_watch_never_an_absence_in_a_cut_listing(mk: Make) -> None:
     w = mk(r_title="Revert something else")
-    w.detect()
-    assert (w.watch() or {}).get("state") == "watching"
-
-    def lost() -> Any:
-        raise CliError("failed", "lost", reason="lease_lost")
-
-    with Store.open() as store:
-        det = revert.Detector(
-            store=store, loaded=w.loaded(), health=CycleHealth(), cancel=threading.Event(),
-            guard=lambda: None, lost=lost, epoch=lambda: w.now + 20 * DAY,
-        )  # fmt: skip
-        det._now = datetime.fromtimestamp(w.now + 20 * DAY, UTC)  # past window plus settle
-        target = det._target(w.p["pr_id"], None)
-        assert target is not None and target.row is not None
-        det._gone(target, target.row, False)  # a cut listing: the absence means nothing
-        assert target.row["state"] == "watching"
-        det._gone(target, target.row, True)
-        assert target.row["state"] == "expired"
+    _cut(w, False)
+    w.poll()
+    row = w.watch()
+    assert row is not None and row["state"] == "watching"
+    w.detect(
+        epoch=lambda: w.now + DAY
+    )  # inside the window: the absence in a cut listing is nothing
+    row = w.watch()
+    assert row is not None and row["state"] == "watching"
+    w.detect(epoch=lambda: w.now + 20 * DAY)  # past window plus settle, listing still cut
+    row = w.watch()
+    assert row is not None and row["state"] == "expired" and row["next_check_at"] is None
 
 
 def test_a_found_row_that_cannot_be_filed_expires_a_window_after_it_was_found(mk: Make) -> None:
@@ -1286,3 +1276,17 @@ def test_every_emitted_warning_key_is_a_documented_one(
     w.poll()
     keys = {e["key"] for e in w.events("warning") if e["code"] == "revert_check_failed"}
     assert keys and keys <= _KEYS
+
+
+def test_a_found_revert_is_filed_when_settle_is_longer_than_the_window(mk: Make) -> None:
+    w = mk(
+        revert_cfg="enabled: true\n  window: 1d\n  settle: 5d\n",
+        p_ago=1.5 * DAY, r_ago=0.9 * DAY,
+    )  # fmt: skip
+    w.poll()
+    row = w.watch()
+    assert row is not None and row["state"] == "found"
+    w.detect(epoch=lambda: w.now + 4.5 * DAY)  # past found_at + window, R settled
+    assert filed(w) == 1
+    row = w.watch()
+    assert row is not None and row["state"] == "filed"
