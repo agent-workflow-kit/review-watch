@@ -139,6 +139,16 @@ poll:
   deadline: 20m            # whole-cycle deadline, 5m to 2h; the cycle starts nothing new after it
   failure_alert_after: 3   # consecutive failing cycles before post-attention fires for a host
 
+# The revert detector: global only, off by default (a safety key: not from the environment or a flag).
+# When on, a full poll checks merged PRs whose approve gate said allow for a revert PR and files
+# gatectl outcome ... disagree --signal revert once per decision (docs/interface.md, Revert detector).
+revert:
+  enabled: false
+  window: 14d        # Nd, 1 to 90: a revert must merge within this time after the reviewed PR
+  settle: 1d         # "0" (quoted), Nh (1 to 168) or Nd (1 to 7): a revert must have been merged this long before filing
+  interval: 6h       # Nh (1 to 168) or Nd (1 to 7): time between two checks of one PR
+  max_checks: 3      # 1 to 20 PRs checked per poll cycle
+
 retention:
   closed: 90d        # prune deletes closed items older than this; other items lose old revisions only
   log: 180d          # prune drops log.jsonl records and events of finished items older than this; the audit is never pruned

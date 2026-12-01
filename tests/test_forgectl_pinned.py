@@ -122,6 +122,10 @@ def test_the_goldens_themselves_validate_against_the_pinned_schemas() -> None:
     assert_valid(golden("prs-gitlab-repo"), "forgectl", "cli/prs")
     assert_valid(golden("show-gitlab-open-ready"), "forgectl", "cli/show")
     assert_valid(golden("snapshot-gitlab-open"), "forgectl", "cli/snapshot")
+    for name in ("diff-github-open", "diff-gitlab-open"):
+        assert_valid(golden(name), "forgectl", "cli/diff")
+    for name in ("compare-github-ahead", "compare-gitlab-ahead"):
+        assert_valid(golden(name), "forgectl", "cli/compare")
 
 
 def test_snapshot_and_show_reproduce_the_real_goldens(fake_tools: Toolbox) -> None:
@@ -137,6 +141,81 @@ def test_files_reproduces_the_real_golden(fake_tools: Toolbox) -> None:
     pr = ff.snapshot(files["pr"], head_sha=files["head_sha"])
     ff.install(fake_tools, ff.world(prs=[pr], files={files["pr"]: files}))
     assert run_json("--json", "files", files["pr"]) == files
+
+
+_BOTH = {"github.com": ff.host(), "gitlab.com": ff.host("gitlab")}
+
+
+@pytest.mark.parametrize("name", ["diff-github-open", "diff-gitlab-open"])
+def test_diff_reproduces_the_real_golden(fake_tools: Toolbox, name: str) -> None:
+    real = golden(name)
+    pr = ff.snapshot(real["pr"], head_sha=real["head_sha"], state="merged")
+    ff.install(fake_tools, ff.world(_BOTH, [pr], diffs={real["pr"]: dict(real)}))
+    assert run_json("--json", "diff", real["pr"]) == real
+
+
+@pytest.mark.parametrize("name", ["compare-github-ahead", "compare-gitlab-ahead"])
+def test_compare_reproduces_the_real_golden(fake_tools: Toolbox, name: str) -> None:
+    real = golden(name)
+    pr = ff.snapshot(real["pr"], state="merged")
+    compares = [{"from": real["from_sha"], "to": real["to_sha"], "status": "ahead",
+                 "diff": real["diff"]}]  # fmt: skip
+    ff.install(fake_tools, ff.world(_BOTH, [pr], compares=compares))
+    pair = ["--from", real["from_sha"], "--to", real["to_sha"]]
+    assert run_json("--json", "compare", real["pr"], *pair) == real
+    bare = run_json("--json", "compare", "--no-diff", real["pr"], *pair)
+    assert bare == {k: v for k, v in real.items() if k != "diff"}
+    assert_valid(bare, "forgectl", "cli/compare")
+
+
+def test_compare_statuses_and_their_diffs_follow_the_pinned_schema(fake_tools: Toolbox) -> None:
+    pr = ff.snapshot("github.com/acme/widgets#7", state="merged")
+    a, b, c = "1" * 40, "2" * 40, "3" * 40
+    compares = [
+        {"from": a, "to": b, "status": "behind"},
+        {"from": a, "to": c, "status": "diverged"},
+    ]
+    ff.install(fake_tools, ff.world(prs=[pr], compares=compares))
+    for to, status, diff in (
+        (b, "behind", None),
+        (c, "diverged", None),
+        ("4" * 40, "unavailable", None),
+    ):
+        got = run_json("--json", "compare", pr["pr"], "--from", a, "--to", to)
+        assert (got["status"], got["diff"]) == (status, diff)
+        assert_valid(got, "forgectl", "cli/compare")
+    same = run_json("--json", "compare", pr["pr"], "--from", a, "--to", a)
+    assert (same["status"], same["diff"]) == ("identical", "")
+    assert_valid(same, "forgectl", "cli/compare")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [(), ("--from", "1" * 40), ("--to", "1" * 40), ("--from", "short", "--to", "1" * 40)],
+)
+def test_compare_needs_both_full_shas(fake_tools: Toolbox, args: tuple[str, ...]) -> None:
+    pr = ff.snapshot("github.com/acme/widgets#7", state="merged")
+    ff.install(fake_tools, ff.world(prs=[pr]))
+    result = gateway.forgectl(["forgectl"], ["--json", "compare", pr["pr"], *args])
+    assert result.returncode == 2
+    assert_valid(json.loads(result.stdout), "forgectl", "cli/error")
+
+
+def test_a_default_diff_is_empty_and_validates(fake_tools: Toolbox) -> None:
+    pr = ff.snapshot("github.com/acme/widgets#7", state="merged")
+    ff.install(fake_tools, ff.world(prs=[pr]))
+    got = run_json("--json", "diff", pr["pr"])
+    assert got["diff"] == "" and got["head_sha"] == pr["head"]["sha"]
+    assert_valid(got, "forgectl", "cli/diff")
+
+
+def test_a_too_large_diff_is_the_refusal_exit_20(fake_tools: Toolbox) -> None:
+    pr = ff.snapshot("github.com/acme/widgets#7", state="merged")
+    refused = ff.fault(command="diff", error=ff.error("refused", reason="too_large"))
+    ff.install(fake_tools, ff.world(prs=[pr], faults=[refused]))
+    result = gateway.forgectl(["forgectl"], ["--json", "diff", pr["pr"]])
+    assert result.returncode == 20
+    assert_valid(json.loads(result.stdout), "forgectl", "cli/error")
 
 
 def test_whoami_reproduces_the_real_golden(fake_tools: Toolbox) -> None:

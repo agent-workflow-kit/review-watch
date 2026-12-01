@@ -27,8 +27,8 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from . import gateway, tiers
@@ -1088,6 +1088,294 @@ def fetch_files(
         changed = _need(doc, "changed_files", "files")
         _count_or_none(changed, "changed_files")
         return FilesRead(pr, sha, tuple(_file_fact(e) for e in entries), complete, changed)
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+# --- the revert detector's reads (issue #44) --------------------------------------------------
+
+MAX_TITLE_CHARS: Final = 4096
+_REVERT_STATES: Final = frozenset({"open", "closed", "merged"})
+_COMPARE_STATUSES: Final = frozenset({"ahead", "behind", "diverged", "identical", "unavailable"})
+
+
+def parse_instant(value: object) -> datetime | None:
+    """A forgectl RFC 3339 time with an offset as an aware moment, else None."""
+    if not _timestamp(value):
+        return None
+    assert isinstance(value, str)
+    try:
+        moment = datetime.fromisoformat(value.replace("t", "T").replace("z", "Z"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+@dataclass(frozen=True)
+class MergedRead:
+    """One ``forgectl show`` of a pull request for the revert detector, bound to the pull request
+    it was asked for. ``title`` is untrusted text kept in memory for one comparison: it is not in
+    the repr and nothing here stores, logs or prints it. ``merged_at``, ``merged_head_sha`` and
+    ``merge_commit_sha`` are set only for a merged pull request (and then always)."""
+
+    pr: str
+    pr_id: str
+    repo_id: str
+    state: str
+    base_ref: str | None
+    title: str | None = field(default=None, repr=False)
+    merged_at: datetime | None = None
+    merged_head_sha: str | None = None
+    merge_commit_sha: str | None = None
+
+
+def _sha40(value: object, what: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None:
+        raise _mismatch(what, "sha", value)
+    return value
+
+
+def fetch_merged_read(
+    cmd: Sequence[str],
+    pr: str,
+    pr_id: str,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> MergedRead | HostFailure:
+    """``forgectl show <pr> --json`` for the revert detector: state, ``repo_id``, ``base.ref``,
+    ``title`` and, for a merged pull request, ``merged_at``, ``merged_head_sha`` and
+    ``merge_commit_sha`` (each required then). A failure or any off-contract value is a
+    :class:`HostFailure` for this one read; nothing is inferred from it."""
+    host = pr.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        if len(pr) > MAX_REPO_ID_CHARS + 16 or _PR_RE.fullmatch(pr) is None:
+            return _failure(host, "invalid_pr", "not a valid pull request reference", health)
+        reply = _call(cmd, ["--json", "show", pr], host, health, cancel)
+        if reply.failure is not None:
+            return reply.failure
+        assert reply.doc is not None
+        if reply.partial:
+            return _failure(host, "partial_results", "forgectl reported partial results", health)
+        doc = reply.doc
+        if _need(doc, "pr", "show") != pr:
+            raise _mismatch("pr", "binding", "<other>")
+        got_id = validate_id("pr_id", _need(doc, "pr_id", "show"), lower_tool=TOOL, field="pr_id")
+        if got_id != pr_id:
+            raise _mismatch("pr_id", "binding", got_id)
+        repo_id = _need(doc, "repo_id", "show")
+        if not isinstance(repo_id, str) or not 1 <= len(repo_id) <= 256 or "\x00" in repo_id:
+            raise _mismatch("repo_id", "repo_id", "<invalid>")
+        state = _need(doc, "state", "show")
+        if not isinstance(state, str) or state not in _REVERT_STATES:
+            raise _mismatch("state", "state", state)
+        title = _need(doc, "title", "show")
+        if not isinstance(title, str) or len(title) > MAX_TITLE_CHARS:
+            raise _mismatch("title", "title", "<invalid>")
+        merged_at = merged_head = merge_commit = None
+        if state == "merged":
+            merged_at = parse_instant(_need(doc, "merged_at", "show"))
+            if merged_at is None:
+                raise _mismatch("merged_at", "timestamp", "<invalid>")
+            merged_head = _sha40(_need(doc, "merged_head_sha", "show"), "merged_head_sha")
+            merge_commit = _sha40(_need(doc, "merge_commit_sha", "show"), "merge_commit_sha")
+        return MergedRead(
+            pr=pr, pr_id=got_id, repo_id=repo_id, state=state, base_ref=_read_base(doc),
+            title=title, merged_at=merged_at, merged_head_sha=merged_head,
+            merge_commit_sha=merge_commit,
+        )  # fmt: skip
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+@dataclass(frozen=True)
+class MergedItem:
+    """One entry of a merged listing: the reference, ids and the untrusted title (never printed)."""
+
+    pr: str
+    pr_id: str
+    repo_id: str
+    updated_at: datetime
+    title: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class MergedListing:
+    """``forgectl prs --repo <id> --state merged --updated-since <t> --limit 1000``. ``complete`` is
+    false when the host cut the list: an absence in it then means nothing."""
+
+    repo: str
+    complete: bool
+    items: tuple[MergedItem, ...]
+
+
+def list_merged(
+    cmd: Sequence[str],
+    repo: str,
+    since: datetime,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> MergedListing | HostFailure:
+    """The merged pull requests of one repository updated since ``since``. A host error, a cut
+    that carries errors, a duplicate or an item that breaks the contract is a
+    :class:`HostFailure` (no item is used then)."""
+    host = repo.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        if len(repo) > MAX_REPO_ID_CHARS or _REPO_ID_RE.fullmatch(repo) is None:
+            return _failure(host, "invalid_repo", "not a valid repository id", health)
+        stamp = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        args = [
+            "--json", "prs", "--repo", repo, "--state", "merged", "--updated-since", stamp,
+            "--limit", str(LISTING_LIMIT),
+        ]  # fmt: skip
+        reply = _call(cmd, args, host, health, cancel)
+        if reply.failure is not None:
+            return reply.failure
+        assert reply.doc is not None
+        doc = reply.doc
+        failure = _doc_errors(doc, host, reply.partial, health)
+        if failure is not None:
+            return failure
+        complete = _bool(_need(doc, "complete", "prs"), "complete")
+        queried = _list(_need(doc, "hosts_queried", "prs"), "hosts_queried")
+        if queried != [host]:
+            raise _mismatch("hosts_queried", "hosts", queried[:3])
+        raw_items = _list(_need(doc, "items", "prs"), "items")
+        if len(raw_items) > LISTING_LIMIT:
+            raise _mismatch("items", "count", f"{len(raw_items)} items")
+        items: list[MergedItem] = []
+        seen_ids: set[str] = set()
+        for raw in raw_items:
+            entry = _obj(raw, "items[]")
+            item_repo = _need(entry, "repo", "items[]")
+            if not isinstance(item_repo, str) or ascii_lower(item_repo) != ascii_lower(repo):
+                raise _mismatch("items[].repo", "repo", "<other>")
+            number = _need(entry, "number", "items[]")
+            if (
+                isinstance(number, bool)
+                or not isinstance(number, int)
+                or not 1 <= number <= 9999999999
+            ):
+                raise _mismatch("items[].number", "number", number)
+            pr = _need(entry, "pr", "items[]")
+            if (
+                not isinstance(pr, str)
+                or _PR_RE.fullmatch(pr) is None
+                or pr != f"{item_repo}#{number}"
+            ):
+                raise _mismatch("items[].pr", "pr", "<invalid>")
+            pr_id = validate_id(
+                "pr_id", _need(entry, "pr_id", "items[]"), lower_tool=TOOL, field="pr_id"
+            )
+            if pr_id in seen_ids:
+                raise _mismatch("items[]", "duplicate", "<pr_id>")
+            seen_ids.add(pr_id)
+            if _need(entry, "state", "items[]") != "merged":
+                raise _mismatch("items[].state", "state", "<other>")
+            repo_id = _need(entry, "repo_id", "items[]")
+            if not isinstance(repo_id, str) or not 1 <= len(repo_id) <= 256 or "\x00" in repo_id:
+                raise _mismatch("items[].repo_id", "repo_id", "<invalid>")
+            title = _need(entry, "title", "items[]")
+            if not isinstance(title, str) or len(title) > MAX_TITLE_CHARS:
+                raise _mismatch("items[].title", "title", "<invalid>")
+            updated = parse_instant(_need(entry, "updated_at", "items[]"))
+            if updated is None:
+                raise _mismatch("items[].updated_at", "timestamp", "<invalid>")
+            items.append(MergedItem(pr, pr_id, repo_id, updated, title))
+        return MergedListing(repo, complete, tuple(items))
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+def fetch_compare(
+    cmd: Sequence[str],
+    pr: str,
+    from_sha: str,
+    to_sha: str,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> str | HostFailure:
+    """``forgectl compare --no-diff <pr> --from <sha> --to <sha>``: the ``status`` (``ahead``,
+    ``behind``, ``diverged``, ``identical`` or ``unavailable``). The answer must repeat both shas
+    and the pull request and carry no ``diff`` key (``--no-diff``)."""
+    host = pr.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        if len(pr) > MAX_REPO_ID_CHARS + 16 or _PR_RE.fullmatch(pr) is None:
+            return _failure(host, "invalid_pr", "not a valid pull request reference", health)
+        _sha40(from_sha, "from_sha")
+        _sha40(to_sha, "to_sha")
+        args = ["--json", "compare", "--no-diff", pr, "--from", from_sha, "--to", to_sha]
+        reply = _call(cmd, args, host, health, cancel)
+        if reply.failure is not None:
+            return reply.failure
+        assert reply.doc is not None
+        if reply.partial:
+            return _failure(host, "partial_results", "forgectl reported partial results", health)
+        doc = reply.doc
+        if _need(doc, "pr", "compare") != pr:
+            raise _mismatch("pr", "binding", "<other>")
+        if (
+            _need(doc, "from_sha", "compare") != from_sha
+            or _need(doc, "to_sha", "compare") != to_sha
+        ):
+            raise _mismatch("sha", "binding", "<other>")
+        if "diff" in doc:
+            raise _mismatch("diff", "unexpected", "<present>")
+        status = _need(doc, "status", "compare")
+        if not isinstance(status, str) or status not in _COMPARE_STATUSES:
+            raise _mismatch("status", "status", status)
+        return status
+    except LowerContractMismatch as exc:
+        return _failure(host, CONTRACT_MISMATCH, str(exc), health)
+
+
+@dataclass(frozen=True)
+class DiffRead:
+    """One ``forgectl diff`` answer: the unified diff text (untrusted, kept in memory for one
+    comparison, never in the repr) bound to the head sha it was taken at."""
+
+    pr: str
+    head_sha: str
+    text: str = field(repr=False)
+
+
+def fetch_diff(
+    cmd: Sequence[str],
+    pr: str,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> DiffRead | HostFailure:
+    """``forgectl diff <pr> --json``. A refusal (``too_large``) or any off-contract answer is a
+    :class:`HostFailure`."""
+    host = pr.split("/", 1)[0]
+    health = health or CycleHealth()
+    try:
+        if len(pr) > MAX_REPO_ID_CHARS + 16 or _PR_RE.fullmatch(pr) is None:
+            return _failure(host, "invalid_pr", "not a valid pull request reference", health)
+        reply = _call(cmd, ["--json", "diff", pr], host, health, cancel)
+        if reply.failure is not None:
+            return reply.failure
+        assert reply.doc is not None
+        if reply.partial:
+            return _failure(host, "partial_results", "forgectl reported partial results", health)
+        doc = reply.doc
+        if _need(doc, "pr", "diff") != pr:
+            raise _mismatch("pr", "binding", "<other>")
+        head = _sha40(_need(doc, "head_sha", "diff"), "head_sha")
+        for key in ("base_sha", "merge_base_sha"):
+            value = _need(doc, key, "diff")
+            if value is not None:
+                _sha40(value, key)
+        text = _need(doc, "diff", "diff")
+        if not isinstance(text, str):
+            raise _mismatch("diff", "string", "<invalid>")
+        return DiffRead(pr, head, text)
     except LowerContractMismatch as exc:
         return _failure(host, CONTRACT_MISMATCH, str(exc), health)
 

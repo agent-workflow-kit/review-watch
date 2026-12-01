@@ -688,6 +688,54 @@
           ],
           "description": "The human outcome filed once for this decision id, else null."
         },
+        "revert_outcome": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "filing",
+                "filed",
+                "failed",
+                "not_found"
+              ],
+              "description": "filing: a call was started (counted before it was made); filed: gatectl answered; failed: three calls made without an answer; not_found: gatectl exit 10 (the decision id is unknown or pruned). The last three are final."
+            },
+            "attempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "revert_pr": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/pr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "changed": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "description": "gatectl's changed of the answer; null until it answered."
+            },
+            "at": {
+              "$ref": "#/$defs/ts"
+            }
+          },
+          "required": [
+            "state",
+            "attempts",
+            "revert_pr",
+            "changed",
+            "at"
+          ],
+          "additionalProperties": false,
+          "description": "The revert detector's once-only memory for this decision id (approve gate only); absent until the detector acts."
+        },
         "checked_at": {
           "$ref": "#/$defs/ts"
         }
@@ -1822,6 +1870,14 @@
           "type": "integer",
           "minimum": 0
         },
+        "revert_checked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "revert_filed": {
+          "type": "integer",
+          "minimum": 0
+        },
         "errors": {
           "type": "array",
           "items": {
@@ -1850,11 +1906,13 @@
         "closed",
         "started",
         "queued",
+        "revert_checked",
+        "revert_filed",
         "errors",
         "already_running",
         "deadline_hit"
       ],
-      "description": "The poll cycle's counts, each for this cycle: discovered (listed candidates in scope), new_items, skipped (items that became skipped), out_of_scope, finalized, stale, closed, started, queued (rounds left queued). With already_running true the counts are zero and started_at equals finished_at."
+      "description": "The poll cycle's counts, each for this cycle: discovered (listed candidates in scope), new_items, skipped (items that became skipped), out_of_scope, finalized, stale, closed, started, queued (rounds left queued), revert_checked and revert_filed (pull requests the revert detector checked and decisions it filed; zero while it is off). With already_running true the counts are zero and started_at equals finished_at."
     },
     "error_body": {
       "type": "object",

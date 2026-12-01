@@ -364,6 +364,43 @@
       },
       "additionalProperties": false
     },
+    "revert": {
+      "type": "object",
+      "description": "The revert detector (global only, a safety key: not settable from the environment or a flag). Off by default.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Turns the revert step of a full poll on."
+        },
+        "window": {
+          "type": "string",
+          "default": "14d",
+          "pattern": "^(?:[1-9]|[1-8][0-9]|90)d$",
+          "description": "1 d to 90 d, as Nd: a revert must merge within this time after the reviewed PR."
+        },
+        "settle": {
+          "type": "string",
+          "default": "1d",
+          "pattern": "^(?:0|(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d)$",
+          "description": "0 or up to 7 d: how long a revert must have been merged before anything is filed."
+        },
+        "interval": {
+          "type": "string",
+          "default": "6h",
+          "pattern": "^(?:(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d)$",
+          "description": "1 h to 7 d: the time between two checks of one PR."
+        },
+        "max_checks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 3,
+          "description": "PRs checked per poll cycle."
+        }
+      },
+      "additionalProperties": false
+    },
     "retention": {
       "type": "object",
       "properties": {

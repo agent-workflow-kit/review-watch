@@ -186,6 +186,10 @@ _POLL_DEADLINE = re.compile(
     r"(?:[5-9]|[1-9][0-9]|1[01][0-9]|120)m|[12]h|"
     r"(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s"
 )
+# schemas/config.json revert.window, revert.settle and revert.interval patterns, verbatim.
+_REVERT_WINDOW = re.compile(r"(?:[1-9]|[1-8][0-9]|90)d")
+_REVERT_SETTLE = re.compile(r"0|(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d")
+_REVERT_INTERVAL = re.compile(r"(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d")
 _UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 
 
@@ -459,6 +463,26 @@ class Poll(_Model):
     ] = "20m"
 
 
+class Revert(_Model):
+    """The revert detector (#44, D-27): global only, off by default."""
+
+    enabled: bool = False
+    window: Annotated[
+        str, AfterValidator(_duration_form(_REVERT_WINDOW, "Nd with N from 1 to 90, no 0 lead"))
+    ] = "14d"
+    settle: Annotated[
+        str,
+        AfterValidator(
+            _duration_form(_REVERT_SETTLE, "0, Nh (1 to 168) or Nd (1 to 7), no 0 lead")
+        ),
+    ] = "1d"
+    interval: Annotated[
+        str,
+        AfterValidator(_duration_form(_REVERT_INTERVAL, "Nh (1 to 168) or Nd (1 to 7), no 0 lead")),
+    ] = "6h"
+    max_checks: Annotated[int, Field(ge=1, le=20)] = 3
+
+
 class Retention(_Model):
     closed: Duration = "90d"
     log: Duration = "180d"
@@ -642,6 +666,7 @@ class Settings(_Model):
     gate: Gate = Field(default_factory=Gate)
     limits: Limits = Field(default_factory=Limits)
     poll: Poll = Field(default_factory=Poll)
+    revert: Revert = Field(default_factory=Revert)
     retention: Retention = Field(default_factory=Retention)
     cron: Cron = Field(default_factory=Cron)
     forgectl_cmd: Cmd = Field(default_factory=lambda: ["forgectl"])
@@ -1341,7 +1366,9 @@ def load_config(
         prov[parts] = source
     flag_map = copy.deepcopy(dict(flags or {}))
     for key in flag_map:
-        if key in ("authors", "templates") or key.startswith(("authors.", "templates.")):
+        if key in ("authors", "templates", "revert") or key.startswith(
+            ("authors.", "templates.", "revert.")
+        ):  # safety keys: nothing a flag or the environment sets may turn the detector on
             raise ConfigError.one(key, "is global only and cannot be set by a flag", f"flag {key}")
     for key, value in flag_map.items():
         parts = tuple(key.split("."))

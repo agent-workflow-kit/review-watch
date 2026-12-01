@@ -955,6 +955,8 @@ EXPECTED_REQUIRED: dict[str, frozenset[str]] = {
             "new_items",
             "out_of_scope",
             "queued",
+            "revert_checked",
+            "revert_filed",
             "skipped",
             "stale",
             "started",
@@ -995,6 +997,7 @@ EXPECTED_REQUIRED: dict[str, frozenset[str]] = {
             "items",
             "last_poll",
             "out_of_scope",
+            "revert",
             "rounds",
             "skipped",
             "today",
@@ -1571,9 +1574,16 @@ def config_key_problems(config: dict[str, Any], text: str = INTERFACE) -> str:
             f"per-repo keys that are not global keys: {sorted(repo_keys - global_keys)}, "
             f"the prose says per repo only: {sorted(repo_only)}"
         )
-    if leaked := repo_keys & global_only:
+    # a section named whole (`revert`) stands for every key under it
+    leaked = {k for k in repo_keys if k in global_only or k.split(".")[0] in global_only}
+    if leaked:
         problems.append(f"global-only keys in the per-repo schema: {sorted(leaked)}")
-    if missing := global_only - global_keys:
+    covered = {
+        k
+        for k in global_only
+        if k in global_keys or any(g.startswith(f"{k}.") for g in global_keys)
+    }
+    if missing := global_only - covered:
         problems.append(f"global-only keys the global schema lacks: {sorted(missing)}")
     return "; ".join(problems)
 

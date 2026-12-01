@@ -323,7 +323,7 @@ repos:
 The safety model has three independent layers, and every one must say yes:
 
 1. **Hard rules**, built in, applied before any gate and whatever a gate says. A failing rule leaves the draft for a human, and `show` lists the failing codes in `auto_blocked_by`. Among them: never your own PR or a bot's; CI must be passing on the current head; no off-limits path; the tier within the limit; the review's own signals clean (full coverage, sandbox required, head not moved); the draft never edited or re-anchored; the draft's event must be `comment`. Anything that cannot be checked fails closed.
-2. **A gatectl policy**, called through `gatectl check`. Only an *enforced* `allow` with a decision id acts. A policy in `shadow` state never acts: it records what it would have decided so you can judge the policy first. Start there. Your accepts and rejects are filed back to gatectl as outcomes (agree or disagree), which builds the track record; `review-watch status` shows gatectl's recommendation per policy.
+2. **A gatectl policy**, called through `gatectl check`. Only an *enforced* `allow` with a decision id acts. A policy in `shadow` state never acts: it records what it would have decided so you can judge the policy first. Start there. Your accepts and rejects are filed back to gatectl as outcomes (agree or disagree), and, when the revert detector is on, so are reverts of approved PRs (disagree), which builds the track record; `review-watch status` shows gatectl's recommendation per policy.
 3. **pr-comment's own plan check.** The automatic post runs pr-comment's dry run first and then posts with `--expect-plan <sha>`, so what is posted is what was planned, at the head the gate decided on.
 
 Automatic approval is stricter still, and is off unless you also set `auto_approve.enabled`. It needs the PR author's `<host>:<account id>` in the global `auto_approve.trusted_author_ids`, every changed path to match the repo's `auto_approve.paths` (anchored globs, each containing a `/`; empty means never), a review verdict of `approve` with no blocker or major findings, tier 0, and enforced `allow` from both the post and the approve gate.
@@ -345,13 +345,28 @@ Other things to know:
 - The per-author `authors` rules (keyed `<host>:<account id>`, never a login) can only restrict: never start, never auto-post, never auto-approve, or lower tier limits.
 - By default only authors who belong (GitHub `OWNER`, `MEMBER` or `COLLABORATOR`, a GitLab non-fork head, or a login in `tiers.trusted_authors`) start a review automatically; others are kept as skipped and a human `rerun` starts them. `start.external_authors: review` removes that gate.
 
+## Revert detector
+
+Off by default. With `revert.enabled: true`, a full `poll` also looks at merged PRs whose approve gate said `allow` and checks whether a revert PR undid them. When it finds strong evidence it files one `gatectl outcome <decision id> disagree --signal revert` for the decision, so the approve policy's track record counts the miss. gatectl may then drop an enforced approve policy to `shadow` for that repo (announced through gatectl's own `post-state-change` hook); review-watch fires no hook of its own for it. The settings are global only and cannot come from the environment or a flag:
+
+```yaml
+revert:
+  enabled: true
+  window: 14d      # a revert must merge within this time after the reviewed PR
+  settle: 1d       # and must have been merged this long before anything is filed
+  interval: 6h     # time between two checks of one PR
+  max_checks: 3    # PRs checked per poll cycle
+```
+
+What counts as evidence, all read live from forgectl in one check: a merged PR titled `Revert "<the PR's title>"` in the same repository and base branch, merged after the original and within the window; its merge commit descends from the original's (`forgectl compare` says `ahead`); and its diff is exactly the inverse of the original's. Titles only select candidates and never prove anything. Nothing is filed for the post gate, for `deny` or `escalate` decisions, or when the gated head is not the head that merged, and every doubt (a failed or cut read, an unparsable diff, a missing gatectl, a revert that was itself reverted) files nothing. Titles and diffs are compared in memory and are never stored, logged or passed to another tool. A revert pushed straight to the base branch is not detected. `show` lists the result as `revert_outcome` on the approve gate record, and `status` counts the watches. See [Revert detector](docs/interface.md#revert-detector).
+
 ## State, files and housekeeping
 
 The state directory is `~/.local/state/review-watch/` (`XDG_STATE_HOME` is respected). It must be owned by you and not group or world writable; a symlink or a writable-by-others directory is refused with `state_unsafe`.
 
 | Path | What it is |
 |---|---|
-| `state.db` | SQLite store: items, rounds, draft revisions, events, leases, outbox |
+| `state.db` | SQLite store: items, rounds, draft revisions, events, leases, outbox, approvals, revert watches |
 | `audit.jsonl` | one record pair per state-changing action; never pruned |
 | `log.jsonl` | the public event log, pruned by `retention.log` |
 | `jobs/` | the empty working directory of every sibling child process |

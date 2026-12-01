@@ -4,7 +4,8 @@ Pinned to forgectl v0.56.2 (see ``tests/schemas/forgectl/README.md``). Run by th
 ``tests/faketools.py`` generates: ``python -I fake_forgectl.py <state_dir> <argv...>``. Stdlib
 only; never reads the network, a real forge or anything outside ``<state_dir>``.
 
-Modeled: ``--version``, ``prs``, ``show``, ``snapshot``, ``files``, ``whoami``, the global
+Modeled: ``--version``, ``prs``, ``show``, ``snapshot``, ``files``, ``diff``, ``compare``,
+``whoami``, the global
 flags, the PR grammar, the error envelope, exit codes and signal behavior. Any other command
 exits 99 with a line on stderr (a test bug, never a forgectl exit code); the other commands
 accept their real flags (so a call with ``--yes``, ``--expected-head`` and so on is still 99, not
@@ -53,7 +54,7 @@ READ_COMMANDS = (
 OTHER_COMMANDS = (
     "merge", "review", "comment", "reply", "resolve", "unresolve", "approve", "browse", "export",
 )  # fmt: skip
-MODELED = ("prs", "show", "snapshot", "files", "whoami")
+MODELED = ("prs", "show", "snapshot", "files", "whoami", "diff", "compare")
 MAX_DURATION_SECONDS = 100 * 365 * 86400.0  # surface.py: now - duration can never overflow
 
 GLOBAL_FLAGS = ("--json", "--verbose", "--quiet")
@@ -93,7 +94,8 @@ COMMAND_VALUES: dict[str, tuple[str, ...]] = {
     "browse": ("--focus", "--interval", "--result-file"),
     "export": ("--since",),
 }  # fmt: skip
-PR_COMMANDS = ("show", "snapshot", "files")
+PR_COMMANDS = ("show", "snapshot", "files", "diff", "compare")
+_SHA40_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
 
 SNAPSHOT_ONLY = (
     "review_requests", "teams_visible", "reviews", "latest_by_reviewer", "threads", "ci",
@@ -572,6 +574,45 @@ def cmd_whoami(world: World, args: Args) -> dict[str, Any]:
     return output
 
 
+def cmd_diff(world: World, doc: dict[str, Any]) -> dict[str, Any]:
+    """``diff <pr>``: the scenario's ``diffs[pr]`` (a text, or ``{diff, head_sha, base_sha,
+    merge_base_sha}``), else an empty diff at the PR's head. A refusal (``too_large``) is a
+    fault."""
+    entry = world.s.get("diffs", {}).get(doc["pr"], "")
+    if isinstance(entry, str):
+        entry = {"diff": entry}
+    return {
+        "pr": doc["pr"],
+        "head_sha": entry.get("head_sha", doc["head"]["sha"]),
+        "base_sha": entry.get("base_sha"),
+        "merge_base_sha": entry.get("merge_base_sha"),
+        "diff": entry["diff"],
+    }
+
+
+def cmd_compare(world: World, args: Args, doc: dict[str, Any]) -> dict[str, Any]:
+    """``compare [--no-diff] <pr> --from <sha> --to <sha>``: the status the scenario's
+    ``compares`` gives for the pair (``{from, to, status, diff?}``), else ``identical`` for equal
+    shas and ``unavailable`` for any other pair. ``diff`` is present unless ``--no-diff``: the
+    given text on ``ahead``, empty on ``identical``, null on the others."""
+    for flag in ("--from", "--to"):
+        if flag not in args.values:
+            raise usage(f"the following arguments are required: {flag}")
+        if not _SHA40_RE.fullmatch(args.values[flag]):
+            raise usage(f"{flag} takes a full 40-hex commit sha")
+    frm, to = args.values["--from"], args.values["--to"]
+    status, text = ("identical", "") if frm == to else ("unavailable", None)
+    for entry in world.s.get("compares", []):
+        if entry["from"] == frm and entry["to"] == to:
+            status, text = entry["status"], entry.get("diff", "")
+    out: dict[str, Any] = {"pr": doc["pr"], "from_sha": frm, "to_sha": to, "status": status}
+    if "--no-diff" not in args.flags:
+        out["diff"] = (text or "") if status in ("ahead", "identical") else None
+        if status == "identical":
+            out["diff"] = ""
+    return out
+
+
 def pr_arg(args: Args) -> PrRef:
     if not args.positional:
         raise usage("the following arguments are required: pr")
@@ -744,6 +785,10 @@ def run_main(argv: list[str]) -> int:
                 result = show_doc(doc)
             elif args.command == "snapshot":
                 result = snapshot_doc(doc, "--no-bodies" in args.flags)
+            elif args.command == "diff":
+                result = cmd_diff(world, doc)
+            elif args.command == "compare":
+                result = cmd_compare(world, args, doc)
             else:
                 default = {"pr": doc["pr"], "head_sha": doc["head"]["sha"], "files": [],
                            "files_complete": True, "changed_files": 0}  # fmt: skip

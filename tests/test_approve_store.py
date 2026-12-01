@@ -74,8 +74,9 @@ def test_migration_3_adds_the_table_and_keeps_every_row(tmp_path: Path) -> None:
     assert st.latest_version() >= 3
     # a store at version 2: the table and its index are gone, the ledger and version say 2
     con = sqlite3.connect(root / "state.db")
+    con.execute("DROP TABLE revert_watches")  # a later migration's table goes with it
     con.execute("DROP TABLE approvals")
-    con.execute("DELETE FROM schema_migrations WHERE version = 3")
+    con.execute("DELETE FROM schema_migrations WHERE version >= 3")
     con.execute("PRAGMA user_version = 2")
     con.commit()
     con.close()

@@ -52,6 +52,9 @@ from .store import Store, StoreError
 
 SLOTS: Final = ("post_gate", "approve_gate")
 SIGNAL: Final = "human"
+REVERT_SIGNAL: Final = "revert"
+REVERT_ACTOR: Final = "auto:review-watch"
+FINAL_REVERT_STATES: Final = ("filed", "failed", "not_found")
 # gatectl's own decision id grammar (the gate step stores nothing else)
 _DECISION_ID: Final = re.compile(r"gd-[a-z2-7]{12}")
 _ACTOR: Final = re.compile(r"human:[A-Za-z0-9._@-]{1,64}")
@@ -126,7 +129,32 @@ def outcome_args(decision_id: str, outcome: str, actor: str) -> list[str]:
     return ["outcome", decision_id, outcome, "--actor", actor, "--signal", SIGNAL, "--json"]
 
 
-def _parse(result: gateway.Result, decision_id: str, outcome: str) -> bool | None:
+def revert_args(decision_id: str) -> list[str]:
+    """``gatectl outcome <id> disagree --actor auto:review-watch --signal revert --json`` (the
+    revert detector, D-27). Nothing else can be filed this way: no ``agree``, no other signal or
+    actor and no ``--reason-file`` (no host text goes to gatectl)."""
+    if not _DECISION_ID.fullmatch(decision_id):
+        raise ValueError("bad decision id")
+    return [
+        "outcome", decision_id, "disagree", "--actor", REVERT_ACTOR, "--signal", REVERT_SIGNAL,
+        "--json",
+    ]  # fmt: skip
+
+
+def parse_revert_answer(result: gateway.Result, decision_id: str) -> bool | None:
+    """``changed`` of a valid answer to :func:`revert_args`, else None. Stricter than the human
+    path: the answer must repeat the signal and the actor too."""
+    return _parse(result, decision_id, "disagree", signal=REVERT_SIGNAL, actor=REVERT_ACTOR)
+
+
+def _parse(
+    result: gateway.Result,
+    decision_id: str,
+    outcome: str,
+    *,
+    signal: str | None = None,
+    actor: str | None = None,
+) -> bool | None:
     """``changed`` of a valid answer, else None (failed or off-contract)."""
     if result.outcome is not gateway.Outcome.EXITED or result.returncode != 0:
         return None
@@ -138,6 +166,10 @@ def _parse(result: gateway.Result, decision_id: str, outcome: str) -> bool | Non
         return None
     changed = doc.get("changed")
     if doc.get("decision_id") != decision_id or doc.get("outcome") != outcome:
+        return None
+    if signal is not None and doc.get("signal") != signal:
+        return None
+    if actor is not None and doc.get("actor") != actor:
         return None
     return changed if type(changed) is bool else None
 
@@ -219,7 +251,7 @@ def _file_one(
     try:
         attempt = writer.attempt(
             action="gate_outcome", actor=actor, target=pr, decision_id=decision_id,
-            inputs={"round": round_id, **who},
+            inputs={"round": round_id, "signal": SIGNAL, **who},
         )  # fmt: skip
     except (StoreError, OSError, ValueError):
         # Not audited, so not filed: the audit record announces every external action.
@@ -253,6 +285,7 @@ def _log(
 ) -> None:
     data: dict[str, Any] = {
         "round": round_id, "decision_id": decision_id, "outcome": outcome, "changed": changed,
+        "signal": SIGNAL,
     }  # fmt: skip
     if error is not None:
         data["error"] = error
@@ -292,4 +325,51 @@ def _store(store: Store, round_id: str, slot: str, done: Filed) -> None:
             return
 
 
-__all__ = ["Filed", "SLOTS", "ever_stale", "file_outcomes", "outcome_args", "outcome_for"]
+def set_revert_outcome(
+    store: Store,
+    round_id: str,
+    decision_id: str,
+    expect: Mapping[str, Any] | None,
+    new: Mapping[str, Any],
+) -> bool:
+    """Set the approve gate record's ``revert_outcome`` (the revert detector's once-only memory) by
+    a compare-and-set: the record must still name ``decision_id`` and hold exactly ``expect`` (None
+    for no field), and the round's ``rev`` must not have moved. True only when the write landed; a
+    lost race, a changed record or a store failure is False (the caller files nothing then). The
+    round is terminal for the lease-fenced writers, so this is its own write, like ``_store``."""
+    try:
+        with store.transaction():
+            found = store.conn.execute(_ROW, (round_id,)).fetchone()
+            if found is None or not found[0]:
+                return False
+            records = json.loads(found[0])
+            rec = records.get("approve_gate") if isinstance(records, dict) else None
+            if not isinstance(rec, dict) or rec.get("decision_id") != decision_id:
+                return False
+            if rec.get("revert_outcome") != (None if expect is None else dict(expect)):
+                return False
+            rec["revert_outcome"] = dict(new)
+            cur = store.conn.execute(
+                "UPDATE rounds SET gate_records = ?, rev = rev + 1, updated_at = ?"
+                " WHERE id = ? AND rev = ?",
+                (json.dumps(records), store.now(), round_id, found[1]),
+            )
+            return cur.rowcount == 1
+    except (StoreError, ValueError, RecursionError):
+        return False
+
+
+__all__ = [
+    "FINAL_REVERT_STATES",
+    "Filed",
+    "REVERT_ACTOR",
+    "REVERT_SIGNAL",
+    "SLOTS",
+    "ever_stale",
+    "file_outcomes",
+    "outcome_args",
+    "outcome_for",
+    "parse_revert_answer",
+    "revert_args",
+    "set_revert_outcome",
+]

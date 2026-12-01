@@ -209,6 +209,35 @@
           }
         }
       ]
+    },
+    "revert": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "revert.enabled."
+        },
+        "watching": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "found": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "filed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "watching",
+        "found",
+        "filed"
+      ],
+      "description": "The revert detector: whether it is on and the number of watch rows in each state (rows are kept while it is off)."
     }
   },
   "additionalProperties": false,
@@ -221,6 +250,7 @@
     "last_poll",
     "out_of_scope",
     "unmatched_repo_keys",
-    "gatectl"
+    "gatectl",
+    "revert"
   ]
 }

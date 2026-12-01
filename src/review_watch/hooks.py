@@ -57,7 +57,7 @@ Decisions (the interface leaves them open; each has a test):
   never hold it. A render failure sends the hook's default text and logs ``template_fallback``;
   a hook without a template gets exactly the 0.x payload.
 
-The poll cycle calls :func:`reconcile_attention` and ``OutboxDeliverer.run`` at step 12
+The poll cycle calls :func:`reconcile_attention` and ``OutboxDeliverer.run`` at step 13
 (``poll._hooks_step``), passing ``templates=settings.templates.by_hook()``.
 ``resume`` of a held round builds ``PreRoundRunner(..., escalation_is_allow=True)`` (``humanact``).
 """

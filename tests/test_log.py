@@ -50,6 +50,14 @@ EXAMPLES: dict[str, dict[str, Any]] = {
     "finalize": {"round": ROUND, "step": "drafted", "run_id": "rr-abcdefgh", "attempt": 1},
     "host_failed": {"host": "github.com", "code": "unreachable", "consecutive_failures": 2},
     "gate_outcome": {"round": ROUND, "decision_id": "d-1", "outcome": "agree"},
+    "revert_watch": {
+        "item": ITEM,
+        "pr": PR,
+        "from": None,
+        "to": "watching",
+        "reason": "merged",
+        "checks": 1,
+    },
     "item_renamed": {"item": ITEM, "pr": PR, "repo": "acme/widgets", "previous_repo": "acme/old"},
     "approval_state": {
         "item": ITEM,

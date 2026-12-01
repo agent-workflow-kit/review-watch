@@ -336,6 +336,7 @@ or a person at a terminal are for the #38 checklist or the manual steps below.
 | PR #103 auto post | dry run, `--expect-plan`, decision ids, `auto:` actor guard (every audit record's actor starts with `auto:`), `allow_auto_approve` | `test_enforced_gate_posts_automatically_through_dry_run_and_expect_plan`, `test_automatic_approve_is_blocked_while_pr_comment_allow_auto_approve_is_false` (the post-then-approve decision id order needs `allow_auto_approve: true` in pr-comment's config: manual step 13) |
 | PR #103 auto post | gatectl live: enforced versus shadow, outcome filing, `changed: false` | `test_shadow_gate_never_posts_automatically`, `test_outcomes_are_idempotent_and_a_disagree_drops_the_gate_to_shadow` |
 | TUI PR #36 | suspend and resume, SIGTERM 143, SIGHUP 129, ctrl+q, on macOS iTerm and Terminal | not automated: the macOS checklist (#38); the Linux pty half is `test_browse_exits_and_restores_the_terminal` and `test_browse_hands_the_terminal_to_a_real_editor_and_takes_it_back` |
+| #44 revert detector | `diff` of a merged PR works on both hosts, the default revert title is `Revert "<title>"` on both hosts, and `compare` of two merge commits answers `ahead` on GitLab (design, Live verification) | not automated: needs a sandbox PR merged and then reverted through each host's revert button; manual step 15 |
 
 ## Manual steps for what the suite does not automate
 
@@ -364,6 +365,11 @@ Run these once per release candidate, supervised, and note the result on #37.
     check that the post decision id comes first and the approve id second in pr-comment's audit.
 14. `jobsctl cancel --force` of a running job as a human on a terminal, and `jobsctl resolve --as
     failed` of an `exit_13` hold.
+15. The revert detector (#44), per host: merge a sandbox PR, revert it with the host's own button
+    and merge the revert, then check `forgectl diff` of both, `forgectl compare --no-diff <revert>
+    --from <merge commit> --to <revert's merge commit>` (`ahead`) and the revert's default title
+    (`Revert "<title>"`); with `revert.enabled`, `revert.settle: "0"` and an approve gate `allow`
+    at the merged head, `poll` files one `disagree --signal revert`; a second `poll` files none.
 
 ## First supervised run
 

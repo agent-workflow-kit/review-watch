@@ -145,6 +145,9 @@ INPUT_SPECS: Final[Mapping[str, Spec]] = {
     "posted_review_id": pattern_spec(
         r"^[A-Za-z0-9._:@/=+#][A-Za-z0-9._:@/=+#-]{0,127}$", max_length=128
     ),
+    "signal": enum_spec("human", "revert"),
+    "revert_pr": _log.PR_SPEC,
+    "revert_merge_commit_sha": pattern_spec(r"^[0-9a-f]{40}$"),
 }
 RESULT_SPECS: Final[Mapping[str, Spec]] = {
     "status": enum_spec(*STATUSES),

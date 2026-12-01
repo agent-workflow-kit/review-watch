@@ -94,6 +94,21 @@
         "posted_review_id": {
           "$ref": "defs.json#/$defs/review_id",
           "description": "approve: the id of the posted review the approval follows (absent on GitLab)."
+        },
+        "signal": {
+          "enum": [
+            "human",
+            "revert"
+          ],
+          "description": "gate_outcome: the signal filed with the outcome (human for accept and reject, revert for the revert detector)."
+        },
+        "revert_pr": {
+          "$ref": "defs.json#/$defs/pr",
+          "description": "gate_outcome, signal revert: the reference of the revert PR."
+        },
+        "revert_merge_commit_sha": {
+          "$ref": "defs.json#/$defs/sha",
+          "description": "gate_outcome, signal revert: the merge commit of the revert PR."
         }
       },
       "additionalProperties": false,

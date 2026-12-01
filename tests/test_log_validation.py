@@ -194,6 +194,9 @@ AUDIT_INPUTS: dict[str, Any] = {
     "actor_source": "flag",
     "stdin_tty": False,
     "posted_review_id": "gh:r:R_1",
+    "signal": "revert",
+    "revert_pr": PR,
+    "revert_merge_commit_sha": SHA,
 }
 AUDIT_RESULT: dict[str, Any] = {
     "status": "failed",
