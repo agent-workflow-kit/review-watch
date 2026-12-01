@@ -18,6 +18,8 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Final
 
+from .authorkeys import ACCOUNT_KEY
+
 DEFAULT_LIMIT: Final = 256
 ELLIPSIS: Final = "…"
 
@@ -164,17 +166,31 @@ GRAMMARS: Final[Mapping[str, re.Pattern[str]]] = {
     # forgectl schemas can emit; it cannot start with a dash (never option-like). A null review
     # id is handled by callers (is_valid_id(None) is False).
     "review_id": re.compile(r"[A-Za-z0-9._:@/=+#][A-Za-z0-9._:@/=+#-]{0,127}"),
+    # Config value grammars (schemas/defs.json and config.json). The loader's matchers use these
+    # objects, so there is one definition each. is_valid_id applies only the length cap below.
+    "repo_id": re.compile(_HOST_PORT_RE + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+"),
+    "login": re.compile(r"[A-Za-z0-9._@-]{1,256}"),
+    "policy": re.compile(r"[a-z0-9][a-z0-9_-]{0,63}"),
+    # <host>:<account id>; the authorkeys module owns it (config, hardrules, skiprules share it).
+    "account_id": ACCOUNT_KEY,
+    "queue": re.compile(r"[A-Za-z0-9._-]{1,64}"),
+    "skill": re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"),
+    # me.name and the actor name of a hook or an author entry.
+    "me_name": re.compile(r"[A-Za-z0-9._@-]{1,64}"),
 }
 
 # Hard cap on any identifier before a regex runs, so hostile input is never scanned at length.
 _MAX_ID_LENGTH: Final = 300
+# A repo id may be longer than any other identifier (defs.json repo_id, config.py limit).
+MAX_REPO_ID_CHARS: Final = 512
+_MAX_LENGTH: Final[Mapping[str, int]] = {"repo_id": MAX_REPO_ID_CHARS}
 _ROUND_NUMBER_DIGITS: Final = 9
 
 
 def is_valid_id(kind: str, value: object) -> bool:
     """True when ``value`` is a str that fully matches the grammar named ``kind``."""
     grammar = GRAMMARS[kind]
-    if not isinstance(value, str) or len(value) > _MAX_ID_LENGTH:
+    if not isinstance(value, str) or len(value) > _MAX_LENGTH.get(kind, _MAX_ID_LENGTH):
         return False
     if grammar.fullmatch(value) is None:
         return False

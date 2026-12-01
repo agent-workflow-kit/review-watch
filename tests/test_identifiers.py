@@ -8,12 +8,13 @@ from pathlib import Path
 import pytest
 
 from review_watch import sanitize as s
+from review_watch.authorkeys import ACCOUNT_KEY
 
 DEFS = json.loads((Path(__file__).parent.parent / "schemas" / "defs.json").read_text())["$defs"]
 
 # The schema grammars of these let a leading dash through; callers must bind them as
 # `--flag=value`, never as a separate argv word.
-DASH_LEADING_OK = {"instance", "decision_id"}
+DASH_LEADING_OK = {"instance", "decision_id", "login", "queue", "me_name"}
 
 HOSTILE = [
     "",
@@ -49,6 +50,13 @@ ACCEPT = {
     "pr_id": ["a", "123", "gh:org/repo=1+x_y.z-w", "A" + "b" * 127, "node.id.1"],
     "instance": ["a", "x:y/z=1+2_3.4-5", "-lead", "9" * 128],
     "review_id": ["1", "r-12:3@x/y=z+#1._", "a" * 128],
+    "repo_id": ["github.com/o/r", "gitlab.example.org:8443/g/sub/p.git", "h/a-b_c.d", "a/..x"],
+    "login": ["alice", "a.b_c@d-1", "-lead", "A" * 256],
+    "policy": ["default", "a", "0a_b-c", "a" * 64],
+    "account_id": ["github.com:1001", "gitlab.example.org:a/b_c=1+2", "a:" + "A" * 128],
+    "queue": ["reviews", "a.b_c-1", "A" * 64],
+    "skill": ["code-review", "a", "ns:skill.v2_x", "A" + "b" * 127],
+    "me_name": ["alice", "a.b_c@d-1", "A" * 64],
 }
 
 REJECT = {
@@ -114,6 +122,24 @@ REJECT = {
         ":a",
     ],
     "instance": ["a" * 129, "a b", "a\n", "a#b", "a,b", "é", "a*b"],
+    "repo_id": [
+        "github.com",
+        "github.com/",
+        "GitHub.com/o/r",
+        "github.com/o/..",
+        "github.com/o/./r",
+        "github.com//r",
+        "github.com/o/r\n",
+        "github.com/o r",
+        "github.com/o/é",
+        "/o/r",
+    ],
+    "login": ["", "a b", "a/b", "a:b", "a\n", "é", "A" * 257],
+    "policy": ["", "A", "-a", "_a", "a b", "a.b", "a\n", "a" * 65],
+    "account_id": ["a", "a:", ":1", "a:-1", "A.com:1", "a b:1", "a:1\n", "a:" + "A" * 129],
+    "queue": ["", "a b", "a/b", "a:b", "a@b", "a\n", "A" * 65],
+    "skill": ["", "-a", ".a", "a b", "a/b", "a@b", "a\n", "A" * 129],
+    "me_name": ["", "a b", "a/b", "a:b", "a\n", "é", "A" * 65],
     "review_id": [
         "-a",
         "--help",
@@ -182,6 +208,9 @@ SCHEMA_NAMES = {
     "decision_id": "decision_id",
     "pr_id": "pr_id",
     "instance": "instance",
+    "repo_id": "repo_id",
+    "policy": "policy_name",
+    "skill": "rr_skill",
 }
 
 
@@ -190,6 +219,23 @@ def test_patterns_match_defs_json(kind: str, name: str) -> None:
     pattern = DEFS[name]["pattern"]
     assert pattern.startswith("^") and pattern.endswith("$")
     assert s.GRAMMARS[kind].pattern == pattern[1:-1]
+
+
+def test_login_grammar_matches_defs_json() -> None:
+    assert DEFS["login"]["pattern"] == "^[A-Za-z0-9._@-]+$"
+    assert DEFS["login"]["maxLength"] == 256
+    assert s.GRAMMARS["login"].pattern == "[A-Za-z0-9._@-]{1,256}"
+
+
+def test_repo_id_cap_is_the_schema_cap_not_the_default() -> None:
+    long_ok = "github.com/" + "a" * (s.MAX_REPO_ID_CHARS - len("github.com/"))
+    assert s.is_valid_id("repo_id", long_ok)
+    assert not s.is_valid_id("repo_id", long_ok + "a")
+    assert not s.is_valid_id("pr_id", "a" * 301)
+
+
+def test_account_id_is_the_author_key_grammar() -> None:
+    assert s.GRAMMARS["account_id"] is ACCOUNT_KEY
 
 
 def test_review_id_cap_matches_schema() -> None:

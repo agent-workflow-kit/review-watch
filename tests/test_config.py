@@ -1457,3 +1457,20 @@ def test_pass_env_config_error_never_echoes_the_raw_name(tmp_path: Path, name: s
     text = str(e) + " ".join(str(p) for p in e.problems)
     assert name not in text
     assert len(text) < 2000
+
+
+def test_config_grammars_are_the_sanitize_grammars() -> None:
+    from review_watch import sanitize
+
+    for name, kind in {
+        "_HOST": "host",
+        "_REPO_ID": "repo_id",
+        "_LOGIN": "login",
+        "_POLICY": "policy",
+        "_ACCOUNT_ID": "account_id",
+        "_QUEUE": "queue",
+        "_SKILL": "skill",
+        "_ACTOR_NAME": "me_name",
+    }.items():
+        assert getattr(cfg, name) is sanitize.GRAMMARS[kind], name
+    assert cfg.MAX_REPO_ID_CHARS == sanitize.MAX_REPO_ID_CHARS
