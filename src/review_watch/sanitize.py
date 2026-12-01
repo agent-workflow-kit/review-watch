@@ -182,7 +182,7 @@ GRAMMARS: Final[Mapping[str, re.Pattern[str]]] = {
 # Hard cap on any identifier before a regex runs, so hostile input is never scanned at length.
 _MAX_ID_LENGTH: Final = 300
 # A repo id may be longer than any other identifier. This is the loader's cap; defs.json repo_id
-# has none (see todo #107 in config.py).
+# has none (see the todo(#107) in config.py).
 MAX_REPO_ID_CHARS: Final = 512
 MAX_HOST_CHARS: Final = 253
 MAX_PORT: Final = 65535
