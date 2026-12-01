@@ -30,7 +30,7 @@ import json
 import re
 import shutil
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, NoReturn, TypeGuard
@@ -144,6 +144,7 @@ def _ro_view(record: Mapping[str, Any]) -> tuple[str, int]:
     if (
         not isinstance(ro, dict)
         or set(ro) != _RO_KEYS
+        or not isinstance(ro["state"], str)
         or ro["state"] not in _RO_STATES
         or type(ro["attempts"]) is not int
         or not 0 <= ro["attempts"] <= MAX_ATTEMPTS
@@ -223,22 +224,24 @@ class Detector:
             if target.row is not None and target.row["state"] == "found" and not have_gatectl:
                 continue  # nothing could be filed: no read is spent on it
             self.report.checked += 1
-            got = discover.fetch_merged_read(
-                self.settings.forgectl_cmd, target.pr, target.pr_id,
-                health=self.health, cancel=self.cancel,
-            )  # fmt: skip
-            if isinstance(got, HostFailure):
-                self._cancelled(got)
-                self._failed(target, got.code)
-                continue
-            read.append((target, got))
+            with self._guarded(target):
+                got = discover.fetch_merged_read(
+                    self.settings.forgectl_cmd, target.pr, target.pr_id,
+                    health=self.health, cancel=self.cancel,
+                )  # fmt: skip
+                if isinstance(got, HostFailure):
+                    self._cancelled(got)
+                    self._failed(target, got.code)
+                    continue
+                read.append((target, got))
         pending: list[tuple[_Target, MergedRead, list[Decision]]] = []
         for target, got in read:
             if not self._go():
                 break
-            ready = self._settle(target, got)
-            if ready is not None:
-                pending.append((target, got, ready))
+            with self._guarded(target):
+                ready = self._settle(target, got)
+                if ready is not None:
+                    pending.append((target, got, ready))
         since: dict[str, datetime] = {}
         for target, got, _ in pending:
             assert got.merged_at is not None
@@ -249,8 +252,26 @@ class Detector:
                 break
             if self.health.skipped(target.host):
                 continue
-            self._evaluate(target, got, decisions, since[target.repo], have_gatectl)
+            with self._guarded(target):
+                self._evaluate(target, got, decisions, since[target.repo], have_gatectl)
         return self.report
+
+    @contextlib.contextmanager
+    def _guarded(self, target: _Target) -> Iterator[None]:
+        """Work on one pull request. Any unexpected failure (data from a host that broke an
+        assumption) becomes the warning ``internal`` and the normal failed-read stamp, so the
+        other pull requests are still served and the same one is not selected first for ever. A
+        store failure and a lost lease are not swallowed."""
+        try:
+            yield
+        except (CliError, StoreError):
+            raise
+        except Exception:  # noqa: BLE001 - fail closed on whatever a host's data provoked
+            self._warn(target, "internal")
+            with contextlib.suppress(ValueError, TypeError, OverflowError, KeyError):
+                self._save(
+                    target, None, next_check_at=self._later(), last_error="internal", count=1
+                )
 
     def _go(self) -> bool:
         """False once the step must stop (deadline); a cancelled step raises the lost lease."""
@@ -344,17 +365,19 @@ class Detector:
         for round_id, item_id, head, reanchored, raw in self.store.conn.execute(
             _PR_ROUNDS, (pr_id,)
         ).fetchall():
-            try:
+            try:  # one damaged row is skipped, never fatal to the step
                 records = json.loads(raw) if raw else None
-            except (ValueError, RecursionError):
+                rec = records.get("approve_gate") if isinstance(records, dict) else None
+                if not _record_ok(rec) or reanchored:
+                    continue
+                if merged_head is not None and not self._gated_at(round_id, head, merged_head):
+                    continue
+                state, attempts = _ro_view(rec)
+                out.append(
+                    Decision(round_id, item_id, str(rec["decision_id"]), state, attempts, rec)
+                )
+            except (ValueError, TypeError, KeyError, RecursionError, AttributeError):
                 continue
-            rec = records.get("approve_gate") if isinstance(records, dict) else None
-            if not _record_ok(rec) or reanchored:
-                continue
-            if merged_head is not None and not self._gated_at(round_id, head, merged_head):
-                continue
-            state, attempts = _ro_view(rec)
-            out.append(Decision(round_id, item_id, str(rec["decision_id"]), state, attempts, rec))
         return out
 
     def _gated_at(self, round_id: str, head: object, merged_head: str) -> bool:
@@ -472,8 +495,12 @@ class Detector:
         limit = got.merged_at + timedelta(
             seconds=parse_duration(self.cfg.window) + parse_duration(self.cfg.settle)
         )
-        found = target.row is not None and target.row["state"] == "found"
-        if self._now > limit and not found:
+        row = target.row
+        if row is not None and row["state"] == "found" and row["found_at"] is not None:
+            # a found row is not kept for ever by an unfinishable filing (a listing that stays cut)
+            found_at = datetime.strptime(row["found_at"], _TS).replace(tzinfo=UTC)
+            limit = found_at + timedelta(seconds=parse_duration(self.cfg.window))
+        if self._now > limit:
             self._save(target, "expired", state="expired", reason="expired", next_check_at=None,
                        last_error=None, count=1, **merged)  # fmt: skip
             return None
@@ -536,7 +563,7 @@ class Detector:
             found = None
         row = target.row
         if found is None:
-            self._gone(target, row)
+            self._gone(target, row, listing.complete)
             return
         self._found(target, got, found)
         if not self._settled(found):
@@ -553,13 +580,16 @@ class Detector:
         self._warn(target, code)
         self._save(target, None, next_check_at=self._later(), last_error=code)
 
-    def _gone(self, target: _Target, row: dict[str, Any] | None) -> None:
-        """No revert was proved this check."""
+    def _gone(self, target: _Target, row: dict[str, Any] | None, complete: bool) -> None:
+        """No revert was proved this check. Only a complete listing lets the watch expire: an
+        absence from a cut listing means nothing."""
         later = self._later()
         if row is not None and row["state"] == "found":
             self._save(target, "revert_gone", state="watching", reason="revert_gone",
                        revert_pr=None, revert_merge_commit_sha=None, found_at=None,
                        next_check_at=later, last_error=None)  # fmt: skip
+        if not complete:
+            return
         assert target.row is not None
         merged_at = datetime.strptime(target.row["merged_at"], _TS).replace(tzinfo=UTC)
         limit = merged_at + timedelta(
@@ -713,18 +743,25 @@ class Detector:
                 },
             )  # fmt: skip
         except (StoreError, OSError, ValueError):
+            # no call was made: the attempt is given back
             self._log(target, decision, found, None, "audit_unavailable")
-            self._settle_attempt(round_id, decision, filing, found, None, attempts)
+            self._warn(target, "audit_unavailable")
+            outcomes.set_revert_outcome(self.store, round_id, decision.decision_id, filing, expect)
             return
-        result: gateway.Result | None
+        result: gateway.Result | None = None
+        refused = False
         try:
             result = gateway.gatectl(
                 self.settings.gatectl_cmd,
                 outcomes.revert_args(decision.decision_id),
                 cancel=self.cancel,
             )
-        except (gateway.GatewayRefusal, CliError, OSError, ValueError):
-            result = None
+        except gateway.GatewayRefusal:
+            refused = True  # refused before any process started
+        except (CliError, OSError, ValueError):
+            result = None  # it may have started: the attempt stays spent
+        # a call was made unless the gateway refused it or the program never started
+        no_call = refused or (result is not None and result.returncode is None)
         changed = outcomes.parse_revert_answer(result, decision.decision_id) if result else None
         ok = changed is not None
         with contextlib.suppress(StoreError, OSError):
@@ -735,8 +772,13 @@ class Detector:
                     "outcome": "disagree" if ok else None,
                 }
             )  # fmt: skip
-        error = None if ok else _failure_code(result)
+        error = None if ok else ("refused" if refused else _failure_code(result))
         self._log(target, decision, found, changed, error)
+        if no_call:
+            assert error is not None
+            self._warn(target, error)
+            outcomes.set_revert_outcome(self.store, round_id, decision.decision_id, filing, expect)
+            return
         self._settle_attempt(round_id, decision, filing, found, result, attempts, changed)
 
     def _settle_attempt(

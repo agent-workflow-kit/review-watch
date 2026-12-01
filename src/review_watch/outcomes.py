@@ -330,13 +330,14 @@ def set_revert_outcome(
     round_id: str,
     decision_id: str,
     expect: Mapping[str, Any] | None,
-    new: Mapping[str, Any],
+    new: Mapping[str, Any] | None,
 ) -> bool:
     """Set the approve gate record's ``revert_outcome`` (the revert detector's once-only memory) by
     a compare-and-set: the record must still name ``decision_id`` and hold exactly ``expect`` (None
     for no field), and the round's ``rev`` must not have moved. True only when the write landed; a
     lost race, a changed record or a store failure is False (the caller files nothing then). The
-    round is terminal for the lease-fenced writers, so this is its own write, like ``_store``."""
+    round is terminal for the lease-fenced writers, so this is its own write, like ``_store``.
+    ``new`` None removes the field (a spent attempt given back when no call was made)."""
     try:
         with store.transaction():
             found = store.conn.execute(_ROW, (round_id,)).fetchone()
@@ -348,7 +349,10 @@ def set_revert_outcome(
                 return False
             if rec.get("revert_outcome") != (None if expect is None else dict(expect)):
                 return False
-            rec["revert_outcome"] = dict(new)
+            if new is None:
+                rec.pop("revert_outcome", None)
+            else:
+                rec["revert_outcome"] = dict(new)
             cur = store.conn.execute(
                 "UPDATE rounds SET gate_records = ?, rev = rev + 1, updated_at = ?"
                 " WHERE id = ? AND rev = ?",

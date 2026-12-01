@@ -598,9 +598,9 @@ def cmd_compare(world: World, args: Args, doc: dict[str, Any]) -> dict[str, Any]
     for flag in ("--from", "--to"):
         if flag not in args.values:
             raise usage(f"the following arguments are required: {flag}")
-        if not _SHA40_RE.fullmatch(args.values[flag]):
+        if not _SHA40_RE.fullmatch(args.values[flag].lower()):
             raise usage(f"{flag} takes a full 40-hex commit sha")
-    frm, to = args.values["--from"], args.values["--to"]
+    frm, to = args.values["--from"].lower(), args.values["--to"].lower()
     status, text = ("identical", "") if frm == to else ("unavailable", None)
     for entry in world.s.get("compares", []):
         if entry["from"] == frm and entry["to"] == to:

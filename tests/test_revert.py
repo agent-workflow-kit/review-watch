@@ -614,14 +614,21 @@ def test_the_audit_is_written_before_the_call_and_a_refused_audit_files_nothing(
     def boom(*a: Any, **k: Any) -> Any:
         raise OSError("audit disk is full")
 
+    real = audit.AuditWriter.attempt
     monkeypatch.setattr(audit.AuditWriter, "attempt", boom)
     w = mk()
     w.detect()
     assert filed(w) == 0
-    rec = w.record()["revert_outcome"]
-    assert (rec["state"], rec["attempts"]) == ("filing", 1)
+    assert "revert_outcome" not in w.record()  # no call was made: nothing was spent
     (event,) = w.events("gate_outcome")
     assert event["error"] == "audit_unavailable"
+    for n in range(1, 5):  # the audit stays broken for more checks than there are attempts
+        w.detect(epoch=lambda n=n: w.now + n * 7 * 3600)
+    assert filed(w) == 0 and "revert_outcome" not in w.record()
+    monkeypatch.setattr(audit.AuditWriter, "attempt", real)
+    w.detect(epoch=lambda: w.now + 40 * 3600)
+    rec = w.record()["revert_outcome"]
+    assert (rec["state"], rec["attempts"]) == ("filed", 1)
 
 
 def test_two_pollers_cannot_file_the_same_decision_twice(mk: Make) -> None:
@@ -816,13 +823,48 @@ def test_a_cancelled_step_raises_the_lost_lease(mk: Make) -> None:
 # --- hostile text, privacy, argv ---------------------------------------------------------------
 
 
-def test_no_title_ref_path_or_diff_line_is_stored_logged_or_passed_on(
-    mk: Make, capsys: pytest.CaptureFixture[str]
-) -> None:
+def _marked_world(mk: Make, fake_tools: Toolbox, kind: str) -> RevertWorld:
+    """A world whose title, file paths, base ref and head refs all hold MARKER, run into the
+    path ``kind`` (a success, or one of the ways a check ends without one)."""
     title = f"Add {MARKER} parser"
-    w = mk(title=title)
+    base = {**ff.snapshot(P_PR)["base"], "ref": f"release/{MARKER}"}
+    head = ff.snapshot(P_PR)["head"]
+    marked = f"src/{MARKER}/widget.py"
+    p_diff = P_DIFF.replace("src/widget.py", marked)
+    r_diff = R_DIFF.replace("src/widget.py", marked)
+    kw: dict[str, Any] = {
+        "title": title, "p_diff": p_diff, "r_diff": r_diff,
+        "p_over": {"base": base, "head": {**head, "sha": "1" * 40, "ref": f"feat/{MARKER}"}},
+        "r_over": {"base": base, "head": {**head, "sha": R_HEAD, "ref": f"revert/{MARKER}"}},
+    }  # fmt: skip
+    if kind == "diff_unparsed":
+        kw["r_diff"] = r_diff + "surprise\n"
+    elif kind == "refused":
+        kw["faults"] = (
+            ff.fault(command="diff", pr=R_PR, error=ff.error("refused", reason="too_large")),
+        )
+    elif kind == "last_error":
+        kw["gatectl_faults"] = (fg.fault(command="outcome", raw={"stdout": "", "exit": 1}),)
+    w = mk(**kw)
+    if kind == "listing_incomplete":
+        scenario = json.loads((w.forge.state_dir / "scenario.json").read_text())
+        scenario["hosts"]["github.com"]["complete"] = False
+        w.forge.set_scenario(scenario)
+    if kind == "tool_missing":
+        fake_tools.remove("gatectl")
+    return w
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["success", "diff_unparsed", "refused", "listing_incomplete", "tool_missing", "last_error"],
+)
+def test_no_title_ref_path_or_diff_line_is_stored_logged_or_passed_on(
+    mk: Make, fake_tools: Toolbox, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    w = _marked_world(mk, fake_tools, kind)
     w.poll()
-    assert filed(w) == 1
+    assert filed(w) == (1 if kind in ("success", "last_error") else 0)
     haystacks: list[bytes] = []
     for path in w.state_files():
         haystacks.append(path.read_bytes())
@@ -833,6 +875,8 @@ def test_no_title_ref_path_or_diff_line_is_stored_logged_or_passed_on(
             haystacks.append(json.dumps(list(call.argv)).encode())
             haystacks.append((call.stdin or "").encode())
             haystacks.append(json.dumps(dict(call.env)).encode())
+    for record in w.audit():
+        haystacks.append(json.dumps(record).encode())
     for blob in haystacks:
         assert MARKER.encode() not in blob
 
@@ -844,7 +888,7 @@ def test_no_title_ref_path_or_diff_line_is_stored_logged_or_passed_on(
 def test_a_hostile_title_is_only_compared(mk: Make, title: str) -> None:
     w = mk(title=title)
     w.poll()
-    assert filed(w) in (0, 1)  # decided on evidence alone; never an error
+    assert filed(w) == 1  # the titles match exactly and the evidence holds: one filing, no error
     for call in w.gatectl.calls:
         assert all(title not in a for a in call.argv if len(title) > 3)
 
@@ -975,3 +1019,270 @@ def test_the_events_validate_against_the_log_schema(mk: Make) -> None:
     assert any(r.get("event") == "revert_watch" for r in records)
     for record in records:
         assert_valid(record, "log")
+
+
+# --- review findings: structure of the inverse, damaged records, hostile times --------------------
+
+_BLANK_P = (
+    "diff --git a/src/widget.py b/src/widget.py\n--- a/src/widget.py\n+++ b/src/widget.py\n"
+    "@@ -4,2 +4,3 @@\n import os\n+\n tail\n"
+)
+_BLANK_R_ELSEWHERE = (
+    "diff --git a/src/widget.py b/src/widget.py\n--- a/src/widget.py\n+++ b/src/widget.py\n"
+    "@@ -88,3 +88,2 @@\n other\n-\n elsewhere\n"
+)
+_BLANK_R_SAME_PLACE = _BLANK_R_ELSEWHERE.replace(" other\n", " import os\n").replace(
+    " elsewhere\n", " tail\n"
+)
+
+
+def test_a_blank_line_removed_in_another_place_is_not_a_revert(mk: Make) -> None:
+    w = mk(p_diff=_BLANK_P, r_diff=_BLANK_R_ELSEWHERE)
+    w.poll()
+    assert filed(w) == 0
+    assert [c for c in w.forge_calls("diff") if c.extra.get("pr") == R_PR]  # it was compared
+
+
+def test_the_blank_line_removed_in_the_same_place_is_a_revert(mk: Make) -> None:
+    w = mk(p_diff=_BLANK_P, r_diff=_BLANK_R_SAME_PLACE)
+    w.poll()
+    assert filed(w) == 1
+
+
+_BAD_RECORDS: list[Any] = [
+    {"state": []}, {"state": {}}, {"state": 5}, {"state": ["filed"]}, {}, ["filed"], 5, "x", [],
+    {"state": "filing", "attempts": [], "revert_pr": None, "changed": None, "at": "x"},
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("stored", _BAD_RECORDS)
+def test_a_damaged_revert_outcome_of_any_type_is_final_and_never_fatal(
+    mk: Make, stored: Any
+) -> None:
+    w = mk(gate=gate_record(revert_outcome=stored))
+    _many(w, 1)  # another PR in the same cycle
+    doc = w.poll()
+    assert doc["errors"] == []
+    assert filed(w) == 0
+    assert w.record()["revert_outcome"] == stored
+    shown = {c.extra.get("pr") for c in w.forge_calls("show")}
+    assert f"{REPO}#40" in shown  # the other PR was processed too
+
+
+# the arithmetic of a hostile time overflows: both ends of the calendar
+_EXTREMES = ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"]
+
+
+@pytest.mark.parametrize("hostile", _EXTREMES)
+@pytest.mark.parametrize("which", ["p_merged_at", "r_merged_at", "r_listed_updated_at"])
+def test_a_hostile_timestamp_is_an_unreadable_pr_never_an_error(
+    mk: Make, hostile: str, which: str
+) -> None:
+    w = mk()
+    pr, field = {
+        "p_merged_at": (P_PR, "merged_at"),
+        "r_merged_at": (R_PR, "merged_at"),
+        "r_listed_updated_at": (R_PR, "updated_at"),
+    }[which]  # fmt: skip
+    w.replace_pr(pr, **{field: hostile})
+    doc = w.poll()
+    assert doc["errors"] == [] and filed(w) == 0
+    warns = [e for e in w.events("warning") if e["code"] == "revert_check_failed"]
+    if (which, hostile) == ("r_listed_updated_at", _EXTREMES[0]):
+        assert warns == []  # the fake host does not list a PR from the year 1 at all
+    else:
+        assert [e["key"] for e in warns] == ["lower_contract_mismatch"]
+    row = w.watch()
+    assert row is not None and row["next_check_at"] is not None
+
+
+@pytest.mark.parametrize("hostile", _EXTREMES)
+def test_a_pr_with_a_hostile_time_does_not_starve_the_next_one(mk: Make, hostile: str) -> None:
+    w = mk(revert_cfg='enabled: true\n  settle: "0"\n  max_checks: 1\n')
+    w.replace_pr(P_PR, merged_at=hostile)
+    other = ff.snapshot(
+        f"{REPO}#80", state="merged", title="Another change", updated_at=stamp(w.now - 3 * DAY),
+        head_sha="8" * 40, merge_commit_sha="7" * 40,
+    )  # fmt: skip
+    scenario = json.loads((w.forge.state_dir / "scenario.json").read_text())
+    w.set_world(prs=[*scenario["prs"], other])
+    w.seed_round(gate_record(decision_id="gd-aaaaaaaaaaac"), n=2, pr=f"{REPO}#80",
+                 pr_id=other["pr_id"], round_head="8" * 40, anchor_head="8" * 40,
+                 reviewer="github.com/9001")  # fmt: skip
+    first = w.poll()
+    assert first["errors"] == [] and first["revert_checked"] == 1
+    second = w.poll()
+    assert second["errors"] == [] and second["revert_checked"] == 1
+    shown = {c.extra.get("pr") for c in w.forge_calls("show")}
+    assert {P_PR, f"{REPO}#80"} <= shown
+
+
+def test_an_unexpected_failure_for_one_pr_is_a_bounded_warning_and_the_others_go_on(
+    mk: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = mk()
+    _many(w, 1)
+    real = revert.Detector._settle
+
+    def settle(self: revert.Detector, target: Any, got: Any) -> Any:
+        if target.pr == P_PR:
+            raise RuntimeError(f"secret text {MARKER}")
+        return real(self, target, got)
+
+    monkeypatch.setattr(revert.Detector, "_settle", settle)
+    doc = w.poll()
+    assert doc["errors"] == [] and filed(w) == 0
+    warns = [e for e in w.events("warning") if e["code"] == "revert_check_failed"]
+    assert [(e["key"], e["pr"]) for e in warns] == [("internal", P_PR)]
+    assert MARKER not in json.dumps(warns)
+    row = w.watch()
+    assert row is not None and row["last_error"] == "internal" and row["next_check_at"]
+    assert w.watch(ff.snapshot(f"{REPO}#40")["pr_id"]) is not None  # the other PR was settled
+
+
+# --- review findings: spending an attempt only when a call was made -----------------------------
+
+
+def _three_more_checks(w: RevertWorld) -> None:
+    for n in range(1, 5):
+        w.detect(epoch=lambda n=n: w.now + n * 7 * 3600)
+
+
+def test_a_refused_gateway_call_spends_nothing(mk: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    from review_watch import gateway
+
+    real = gateway.gatectl
+
+    def refuse(*a: Any, **k: Any) -> Any:
+        raise gateway.GatewayRefusal("refused: test")
+
+    w = mk()
+    monkeypatch.setattr(gateway, "gatectl", refuse)
+    w.detect()
+    _three_more_checks(w)
+    assert filed(w) == 0 and "revert_outcome" not in w.record()
+    assert [e["key"] for e in w.events("warning")].count("refused") >= 1
+    monkeypatch.setattr(gateway, "gatectl", real)
+    w.detect(epoch=lambda: w.now + 40 * 3600)
+    rec = w.record()["revert_outcome"]
+    assert (rec["state"], rec["attempts"]) == ("filed", 1)
+
+
+def test_a_gatectl_that_vanished_after_the_lookup_spends_nothing(
+    mk: Make, fake_tools: Toolbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = mk()
+    fake_tools.remove("gatectl")
+    monkeypatch.setattr(revert, "gatectl_found", lambda cmd: True)
+    w.detect()
+    _three_more_checks(w)
+    assert "revert_outcome" not in w.record()
+    row = w.watch()
+    assert row is not None and row["state"] == "found"
+    fake_tools.install("gatectl", fg.FAKE_SCRIPT, fg.world({POLICY: fg.policy()}))
+    w.detect(epoch=lambda: w.now + 40 * 3600)
+    assert w.record()["revert_outcome"]["state"] == "filed" and filed(w) == 1
+
+
+def test_a_restored_attempt_keeps_the_count_of_earlier_started_calls(
+    mk: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_watch import gateway
+
+    lost = fg.fault(command="outcome", nth=1, raw={"stdout": "", "exit": 1})
+    w = mk(gatectl_faults=(lost,))
+    w.detect()  # one started call whose answer was lost
+    assert w.record()["revert_outcome"]["attempts"] == 1
+
+    def refuse(*a: Any, **k: Any) -> Any:
+        raise gateway.GatewayRefusal("refused: test")
+
+    real = gateway.gatectl
+    monkeypatch.setattr(gateway, "gatectl", refuse)
+    _three_more_checks(w)
+    rec = w.record()["revert_outcome"]
+    assert (rec["state"], rec["attempts"]) == ("filing", 1)
+    monkeypatch.setattr(gateway, "gatectl", real)
+    w.detect(epoch=lambda: w.now + 40 * 3600)
+    rec = w.record()["revert_outcome"]
+    assert (rec["state"], rec["attempts"]) == ("filed", 2)
+
+
+# --- review findings: expiry --------------------------------------------------------------------
+
+
+def _cut(w: RevertWorld, complete: bool) -> None:
+    scenario = json.loads((w.forge.state_dir / "scenario.json").read_text())
+    scenario["hosts"]["github.com"]["complete"] = complete
+    w.forge.set_scenario(scenario)
+
+
+def test_only_a_complete_listing_lets_an_absence_expire_the_watch(mk: Make) -> None:
+    from datetime import UTC, datetime
+
+    from review_watch.store import Store
+
+    w = mk(r_title="Revert something else")
+    w.detect()
+    assert (w.watch() or {}).get("state") == "watching"
+
+    def lost() -> Any:
+        raise CliError("failed", "lost", reason="lease_lost")
+
+    with Store.open() as store:
+        det = revert.Detector(
+            store=store, loaded=w.loaded(), health=CycleHealth(), cancel=threading.Event(),
+            guard=lambda: None, lost=lost, epoch=lambda: w.now + 20 * DAY,
+        )  # fmt: skip
+        det._now = datetime.fromtimestamp(w.now + 20 * DAY, UTC)  # past window plus settle
+        target = det._target(w.p["pr_id"], None)
+        assert target is not None and target.row is not None
+        det._gone(target, target.row, False)  # a cut listing: the absence means nothing
+        assert target.row["state"] == "watching"
+        det._gone(target, target.row, True)
+        assert target.row["state"] == "expired"
+
+
+def test_a_found_row_that_cannot_be_filed_expires_a_window_after_it_was_found(mk: Make) -> None:
+    w = mk()
+    _cut(w, False)
+    w.poll()
+    row = w.watch()
+    assert row is not None and row["state"] == "found" and row["last_error"] == "listing_incomplete"
+    w.detect(epoch=lambda: w.now + 20 * DAY)  # more than a window after found_at
+    row = w.watch()
+    assert row is not None and row["state"] == "expired" and row["next_check_at"] is None
+    reads = len(w.forge_calls())
+    w.detect(epoch=lambda: w.now + 30 * DAY)
+    assert len(w.forge_calls()) == reads and filed(w) == 0
+
+
+# --- review findings: the documented warning keys -----------------------------------------------
+
+_KEYS = {
+    "lower_failed", "lower_contract_mismatch", "timeout", "rate_limited", "refused",
+    "diff_unparsed", "listing_incomplete", "tool_missing", "audit_unavailable", "internal",
+}  # fmt: skip
+
+
+def test_the_warning_keys_are_documented_and_gatectl_failed_is_not(mk: Make) -> None:
+    root = Path(__file__).resolve().parent.parent
+    schema = (root / "schemas" / "log.json").read_text(encoding="utf-8")
+    doc = (root / "docs" / "interface.md").read_text(encoding="utf-8")
+    lines = [x for x in doc.splitlines() if "`revert_check_failed`" in x]
+    assert lines
+    for key in _KEYS:
+        assert f"`{key}`" in "\n".join(lines) or key in schema, key
+        assert key in schema, key
+        assert any(f"`{key}`" in x for x in lines), key
+    assert "gatectl_failed" not in schema and "gatectl_failed" not in doc
+
+
+@pytest.mark.parametrize("kind", ["diff_unparsed", "refused", "listing_incomplete", "tool_missing"])
+def test_every_emitted_warning_key_is_a_documented_one(
+    mk: Make, fake_tools: Toolbox, kind: str
+) -> None:
+    w = _marked_world(mk, fake_tools, kind)
+    w.poll()
+    keys = {e["key"] for e in w.events("warning") if e["code"] == "revert_check_failed"}
+    assert keys and keys <= _KEYS

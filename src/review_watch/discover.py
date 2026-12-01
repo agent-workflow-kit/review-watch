@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from . import gateway, tiers
@@ -1099,6 +1099,9 @@ _REVERT_STATES: Final = frozenset({"open", "closed", "merged"})
 _COMPARE_STATUSES: Final = frozenset({"ahead", "behind", "diverged", "identical", "unavailable"})
 
 
+_ARITHMETIC_MARGIN_DAYS: Final = 1000  # far more than revert.window plus revert.settle
+
+
 def parse_instant(value: object) -> datetime | None:
     """A forgectl RFC 3339 time with an offset as an aware moment, else None."""
     if not _timestamp(value):
@@ -1108,7 +1111,15 @@ def parse_instant(value: object) -> datetime | None:
         moment = datetime.fromisoformat(value.replace("t", "T").replace("z", "Z"))
     except ValueError:
         return None
-    return moment if moment.tzinfo is not None else None
+    if moment.tzinfo is None:
+        return None
+    try:  # a moment at the edge of the calendar overflows in the detector's arithmetic: no evidence
+        utc = moment.astimezone(UTC)
+        utc + timedelta(days=_ARITHMETIC_MARGIN_DAYS)
+        utc - timedelta(days=_ARITHMETIC_MARGIN_DAYS)
+    except (OverflowError, ValueError):
+        return None
+    return moment
 
 
 @dataclass(frozen=True)

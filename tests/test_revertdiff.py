@@ -93,10 +93,10 @@ def test_a_simple_revert_matches() -> None:
     assert rd.is_exact_inverse(P, R)
 
 
-def test_context_and_hunk_numbers_are_ignored() -> None:
+def test_hunk_numbers_and_far_context_are_ignored() -> None:
     other = (
         "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -40,2 +90,2 @@ def f():\n"
-        " different\n-new\n+old\n more\n"
+        " c\n-new\n+old\n more\n"
     )
     assert rd.is_exact_inverse(P, other)
 
@@ -125,18 +125,19 @@ def test_a_different_path_is_no_evidence() -> None:
 
 
 def test_a_reordered_hunk_is_no_evidence() -> None:
-    p = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-1\n+2\n@@ -9 +9 @@\n-3\n+4\n"
-    r_ok = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-2\n+1\n@@ -9 +9 @@\n-4\n+3\n"
-    r_bad = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-4\n+3\n@@ -9 +9 @@\n-2\n+1\n"
+    h = "diff --git a/a b/a\n--- a/a\n+++ b/a\n"
+    p = h + "@@ -1 +1 @@\n k\n-1\n+2\n@@ -9 +9 @@\n k\n-3\n+4\n"
+    r_ok = h + "@@ -1 +1 @@\n k\n-2\n+1\n@@ -9 +9 @@\n k\n-4\n+3\n"
+    r_bad = h + "@@ -1 +1 @@\n k\n-4\n+3\n@@ -9 +9 @@\n k\n-2\n+1\n"
     assert rd.is_exact_inverse(p, r_ok)
     assert rd.verdict(p, r_bad) == rd.DIFFERENT
 
 
 def test_the_end_of_file_mark_must_be_on_both_sides() -> None:
     nl = "\\ No newline at end of file"
-    p = f"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n{nl}\n+y\n"
-    same = f"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-y\n+x\n{nl}\n"
-    other = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-y\n+x\n"
+    p = f"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n k\n-x\n{nl}\n+y\n"
+    same = f"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n k\n-y\n+x\n{nl}\n"
+    other = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n k\n-y\n+x\n"
     assert rd.is_exact_inverse(p, same)
     assert rd.verdict(p, other) == rd.DIFFERENT
 
@@ -167,17 +168,18 @@ def test_added_and_deleted_files_with_modes_invert() -> None:
 
 def test_a_mode_change_must_swap() -> None:
     head = "diff --git a/f b/f\n"
-    body = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n"
+    body = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n k\n"
     p = head + "old mode 100644\nnew mode 100755\n" + body + "-a\n+b\n"
     ok = head + "old mode 100755\nnew mode 100644\n" + body + "-b\n+a\n"
-    no_mode = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-b\n+a\n"
+    no_mode = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n k\n-b\n+a\n"
     assert rd.is_exact_inverse(p, ok)
     assert rd.verdict(p, no_mode) == rd.DIFFERENT
 
 
 def test_a_rename_with_edits_inverts() -> None:
-    p = "diff --git a/o b/n\nrename from o\nrename to n\n--- a/o\n+++ b/n\n@@ -1 +1 @@\n-a\n+b\n"
-    r = "diff --git a/n b/o\nrename from n\nrename to o\n--- a/n\n+++ b/o\n@@ -1 +1 @@\n-b\n+a\n"
+    hunk = "@@ -1 +1 @@\n k\n"
+    p = f"diff --git a/o b/n\nrename from o\nrename to n\n--- a/o\n+++ b/n\n{hunk}-a\n+b\n"
+    r = f"diff --git a/n b/o\nrename from n\nrename to o\n--- a/n\n+++ b/o\n{hunk}-b\n+a\n"
     assert rd.is_exact_inverse(p, r)
 
 
@@ -215,8 +217,9 @@ def test_a_duplicate_path_pair_is_unparsed() -> None:
 
 
 def test_quoted_paths_with_a_tab_and_trailing_tabs_compare_as_written() -> None:
-    p = 'diff --git "a/x\\ty" "b/x\\ty"\n--- "a/x\\ty"\t\n+++ "b/x\\ty"\t\n@@ -1 +1 @@\n-a\n+b\n'
-    r = 'diff --git "a/x\\ty" "b/x\\ty"\n--- "a/x\\ty"\t\n+++ "b/x\\ty"\t\n@@ -1 +1 @@\n-b\n+a\n'
+    head = 'diff --git "a/x\\ty" "b/x\\ty"\n--- "a/x\\ty"\t\n+++ "b/x\\ty"\t\n@@ -1 +1 @@\n k\n'
+    p = head + "-a\n+b\n"
+    r = head + "-b\n+a\n"
     assert rd.is_exact_inverse(p, r)
     other = r.replace("x\\ty", "x\\tz")
     assert rd.verdict(p, other) == rd.DIFFERENT
@@ -253,3 +256,59 @@ def test_the_module_keeps_nothing(tmp_path: Path) -> None:
     before = {p.name for p in tmp_path.iterdir()}
     rd.verdict(P, R)
     assert {p.name for p in tmp_path.iterdir()} == before
+
+
+HEAD = "diff --git a/f b/f\n--- a/f\n+++ b/f\n"
+
+
+def hunks(*bodies: str) -> str:
+    return HEAD + "".join(f"@@ -1 +1 @@\n{b}" for b in bodies)
+
+
+def test_two_hunks_folded_into_one_are_no_evidence() -> None:
+    p = hunks(" k\n-A\n+B\n", " k\n-C\n+D\n")
+    r = hunks(" k\n-B\n-D\n+A\n+C\n")
+    assert rd.verdict(p, r) == rd.DIFFERENT
+
+
+def test_a_blank_line_added_and_a_blank_line_removed_elsewhere_are_no_evidence() -> None:
+    p = hunks(" k\n+\n")
+    r = hunks(" z\n-\n")
+    assert rd.verdict(p, r) == rd.DIFFERENT
+    brace = hunks(" k\n+}\n")
+    assert rd.verdict(brace, hunks(" z\n-}\n")) == rd.DIFFERENT
+
+
+def test_a_genuine_multi_hunk_inverse_matches() -> None:
+    p = hunks(" k\n-A\n+B\n", " m\n-C\n+D\n")
+    r = hunks(" k\n-B\n+A\n", " m\n-D\n+C\n")
+    assert rd.verdict(p, r) == rd.INVERSE
+
+
+def test_blocks_must_pair_in_order_with_equal_context_between() -> None:
+    p = hunks(" k\n-A\n+B\n mid\n-C\n+D\n")
+    ok = hunks(" k\n-B\n+A\n mid\n-D\n+C\n")
+    swapped_blocks = hunks(" k\n-D\n+C\n mid\n-B\n+A\n")
+    other_mid = hunks(" k\n-B\n+A\n other\n-D\n+C\n")
+    assert rd.verdict(p, ok) == rd.INVERSE
+    assert rd.verdict(p, swapped_blocks) == rd.DIFFERENT
+    assert rd.verdict(p, other_mid) == rd.DIFFERENT
+
+
+def test_a_hunk_needs_an_equal_nonblank_anchor() -> None:
+    p = hunks(" k\n-A\n+B\n")
+    assert rd.verdict(p, hunks(" other\n-B\n+A\n")) == rd.DIFFERENT
+    assert rd.verdict(p, hunks("-B\n+A\n")) == rd.DIFFERENT
+    blank = hunks(" \n-A\n+B\n")
+    assert rd.verdict(blank, hunks(" \n-B\n+A\n")) == rd.DIFFERENT
+
+
+def test_an_anchor_after_the_changes_is_enough() -> None:
+    p = hunks("-A\n+B\n tail\n")
+    assert rd.verdict(p, hunks("-B\n+A\n tail\n")) == rd.INVERSE
+    assert rd.verdict(p, hunks("-B\n+A\n tails\n")) == rd.DIFFERENT
+
+
+def test_a_different_number_of_hunks_is_no_evidence() -> None:
+    p = hunks(" k\n-A\n+B\n", " m\n-C\n+D\n")
+    assert rd.verdict(p, hunks(" k\n-B\n+A\n")) == rd.DIFFERENT
