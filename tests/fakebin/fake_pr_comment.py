@@ -1,11 +1,13 @@
-"""Fake pr-comment: ``review`` and ``draft check``, faithful to pr-comment's contract.
+"""Fake pr-comment: ``review``, ``approve`` and ``draft check``, faithful to pr-comment's contract.
 
 Pinned to pr-comment v0.39.1 (see ``tests/schemas/pr-comment/README.md``). Run by the shim that
 ``tests/faketools.py`` generates: ``python -I fake_pr_comment.py <state_dir> <argv...>``. Stdlib
 only; never reads the network, a real forge or anything outside ``<state_dir>`` (and the draft
 file it is told to read).
 
-Modeled: ``--version``, ``draft check``, ``review`` (dry run and post) and the surface of every
+Modeled: ``--version``, ``draft check``, ``review`` and ``approve`` (dry run and post, the
+approve order: usage, read, pins, render, pre-check, plan binding, write; both pins are required
+outside an interactive run) and the surface of every
 command (global flags before, between and after the command words, the grammars of every value, the
 argparse rules of ``cli.py``: exact names, no abbreviations, a value that looks like an option
 needs ``--flag=value``, a scalar flag given twice with different values is an error), the actor and
@@ -14,7 +16,9 @@ order (read, state, head and base pins, re-anchoring, left-side check, pre-check
 run, confirmation, write), the dedupe keys and the idempotent replies of forgectl's dedupe hits,
 the automatic approval guard, the GitLab state step and body thread, the error envelope with the
 real ``landed`` and ``retry`` rules, exit codes and signal behavior. The other commands accept
-their real flags and exit 99 (not modeled). ``--help`` prints a short usage on stdout and exits 0.
+their real flags and exit 99 (not modeled). An approval's body is the attribution line and the
+marker (and the ``--body-file`` text between them, neutralized), a simplification like the review's.
+``--help`` prints a short usage on stdout and exits 0.
 
 Deliberate simplifications (never a reason to relax a test): the plan's bodies come from a small
 renderer (attribution line, marker, neutralized characters and mentions, finding entries); it
@@ -1914,14 +1918,7 @@ class Review:
             n = state["seq"]
             count = len(self.inline)
             override = pr.get("ids", {})
-            if gitlab:
-                ids = [f"gl:n:{n * 100 + i}" for i in range(count + 1)]
-                threads = [thread_id(n, i) for i in range(count + 1)]
-                review_id = None
-            else:
-                ids = [f"gh:rc:RC_{n}_{i}" for i in range(count)]
-                threads = []
-                review_id = f"gh:r:R_{n}"
+            ids, threads, review_id = self.new_ids(n, count)
             entry = {
                 "event": event,
                 "review_id": override.get("review_id", review_id),
@@ -1962,6 +1959,16 @@ class Review:
                 entry["body_thread_resolved"] = True
                 out["body_thread"] = (True, thread)
         return out
+
+    def new_ids(self, n: int, count: int) -> tuple[list[str], list[str], str | None]:
+        """The ids a new write gets: (ids, thread ids, review id)."""
+        if self.backend == "gitlab":
+            return (
+                [f"gl:n:{n * 100 + i}" for i in range(count + 1)],
+                [thread_id(n, i) for i in range(count + 1)],
+                None,
+            )
+        return [f"gh:rc:RC_{n}_{i}" for i in range(count)], [], f"gh:r:R_{n}"
 
     # the documents ---------------------------------------------------------------------------
     def reanchored_draft(self) -> dict[str, Any] | None:
@@ -2040,6 +2047,217 @@ class Review:
             warnings=wrote["warnings"],
             body_thread_resolved=resolved,
             body_thread_id=thread,
+            plan=None,
+        )
+        return doc
+
+
+class Approve(Review):
+    """One ``approve`` run: the order of docs/interface.md, Approve order (usage, read with the
+    pins, render, pre-check, plan binding, dry run, confirmation, write). It reuses the review's
+    host model (the dedupe store, the GitLab state step, the pre-check) with no draft."""
+
+    def __init__(
+        self,
+        run: fakecommon.FakeRun,
+        args: Args,
+        ctx: RunContext,
+        world: World,
+        fault: dict[str, Any] | None,
+        stdin_bytes: bytes | None = None,
+    ) -> None:
+        super().__init__(run, args, ctx, world, {}, fault)
+        self.stdin_bytes = stdin_bytes
+        self.approving = True
+        self.event = "approve"
+        self.body = self.read_body()
+
+    def read_body(self) -> str:
+        """``--body-file``: text after the pipeline's step 1; blank counts as no body."""
+        path = self.args.get("--body-file")
+        if path is None:
+            return ""
+        try:
+            if path == "-":
+                raw = (self.stdin_bytes or b"")[: MAX_TEXT_BYTES + 1]
+            else:
+                with open(path, "rb") as f:
+                    raw = f.read(MAX_TEXT_BYTES + 1)
+        except OSError:
+            raise usage("the body file cannot be read") from None
+        if len(raw) > MAX_TEXT_BYTES:
+            raise Fail("body_too_large", "the body is over 64 KiB")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise usage("the body file is not UTF-8") from None
+        if has_forbidden(text):
+            raise usage("the body holds a control character", "invalid_text")
+        return "" if is_blank_text(text) else normalize_lines(text)
+
+    def require_pins(self) -> None:
+        """Usage step: outside an interactive run both pins are required (exit 2), and so is the
+        head for an automatic actor."""
+        if not self.ctx.interactive:
+            for flag in ("--expected-head", "--expected-base"):
+                if self.args.get(flag) is None:
+                    raise usage(f"{flag} is required outside an interactive run")
+        if self.actor.startswith("auto:") and self.args.get("--expected-head") is None:
+            raise usage("--expected-head is required to approve as an automatic actor")
+
+    def read(self) -> None:  # type: ignore[override]
+        pr = self.world.show(self.args.positional[0])
+        self.pr, self.backend = pr, pr["backend"]
+        if pr["state"] != "open":
+            raise refused("not_open", "the pull request is not open", {"state": pr["state"]})
+        expected_head = self.args.get("--expected-head")
+        expected_base = self.args.get("--expected-base")
+        self.head_b = expected_head if expected_head is not None else pr["head_sha"]
+        self.base = expected_base if expected_base is not None else pr["base_ref"]
+        if pr["head_sha"] != self.head_b:
+            raise refused(
+                "stale_head", "the head is not the one expected", {"head_sha": pr["head_sha"]}
+            )
+        if pr["base_ref"] != self.base:
+            raise refused(
+                "stale_base",
+                "the base branch is not the one expected",
+                {"base_ref": pr["base_ref"]},
+            )
+        self.head_a = self.head_b
+        self.guard(expected_head)
+
+    def guard(self, expected: str | None) -> None:
+        if not self.actor.startswith("auto:"):
+            return
+        if not self.world.config.get("allow_auto_approve", False):
+            raise refused(
+                "auto_approve_disabled",
+                "automatic approval is not enabled for this repository (allow_auto_approve)",
+            )
+        if not self.decision_ids:
+            raise refused(
+                "auto_approve_disabled",
+                "an automatic approval needs a --decision-id from the caller",
+            )
+
+    def render(self) -> None:  # type: ignore[override]
+        pr, head, base = self.pr, self.head_b, self.base
+        raw = json.dumps(
+            [pr.get("pr_id", pr["pr"]), "approve", head, base, self.body],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        self.key = self.args.get("--dedupe-key") or (
+            "prc:approve:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+        )
+        self.slot = slot(pr["pr"], self.key)
+        neut = Neutralizer(
+            self.world.config.get("mentions_allow", []) + list(self.args.get("--allow-mention", []))
+        )
+        sha12 = head[:12]
+        if self.actor.startswith("human:"):
+            attribution = (
+                f"Drafted with AI assistance · posted by `{self.actor[6:]}` after review · {sha12}"
+            )
+        else:
+            attribution = (
+                f"Posted automatically under policy `{self.actor[5:]}` · no human review · {sha12}"
+            )
+        attribution = neut.mentions(attribution)
+        text = attribution + "\n\n"
+        if self.body:
+            text += neut.untrusted(self.body).rstrip("\n") + "\n\n"
+        text += MARKER
+        text, n, r = forgectl_neutralize(text)
+        self.neutralized_lines, self.markers_removed = n, r
+        self.bodies = [{"role": "body", "text": text}]
+        self.mentions_neutralized = neut.names[:100]
+        self.inline, self.inline_comments, self.moved, self.file_level = [], [], [], []
+        self.degraded: list[dict[str, str]] = []
+        self.follow_ups = []
+        self.plan_hash = plan_sha256(
+            {
+                "pr": pr["pr"],
+                "action": "approve",
+                "event": "approve",
+                "head_sha": head,
+                "base_ref": base,
+                "dedupe_key": self.key,
+                "to": None,
+                "actor": self.actor,
+                "decision_id": self.decision_ids,
+                "bodies": self.bodies,
+                "inline_comments": [],
+                "follow_ups": [],
+            }
+        )
+
+    def command(self) -> list[str]:
+        out = [
+            "forgectl",
+            "approve",
+            self.pr["pr"],
+            "--body-file",
+            "-",
+            f"--expected-head={self.head_b}",
+            f"--expected-base={self.base}",
+            f"--dedupe-key={self.key}",
+            "--json",
+            "--yes",
+            f"--actor={self.actor}",
+            *(f"--decision-id={d}" for d in self.decision_ids),
+        ]
+        if "forgectl" in self.override:
+            out.append("--override-escalation")
+        return out
+
+    def new_ids(self, n: int, count: int) -> tuple[list[str], list[str], str | None]:
+        if self.backend == "gitlab":
+            return [f"gl:n:{n * 100}"], [], None
+        return [f"gh:r:R_{n}"], [], f"gh:r:R_{n}"
+
+    def result(self, wrote: dict[str, Any] | None, hint: bool | None, dry: bool) -> dict[str, Any]:  # type: ignore[override]
+        doc: dict[str, Any] = {
+            "pr": self.pr["pr"],
+            "action": "approve",
+            "dry_run": dry,
+            "event": "approve",
+            "dedupe_key": self.key,
+            "head_sha": self.head_b,
+            "base_ref": self.base,
+            "mentions_neutralized": self.mentions_neutralized,
+            "plan_sha256": self.plan_hash,
+            "neutralized_lines": self.neutralized_lines,
+            "markers_removed": self.markers_removed,
+            "warnings": [],
+        }
+        if dry:
+            doc.update(
+                ids=[],
+                thread_ids=[],
+                review_id=None,
+                already_posted=True if hint else None,
+                follow_up_done=None,
+                head_verified=None,
+                plan={
+                    "plan_sha256": self.plan_hash,
+                    "bodies": [{**b, "bytes": len(b["text"].encode("utf-8"))} for b in self.bodies],
+                    "inline_comments": [],
+                    "commands": [self.command()],
+                    "follow_ups": [],
+                },
+            )
+            return doc
+        assert wrote is not None
+        doc.update(
+            ids=wrote["ids"],
+            thread_ids=wrote["thread_ids"],
+            review_id=wrote["review_id"],
+            already_posted=wrote["already_posted"],
+            follow_up_done=wrote["follow_up_done"],
+            head_verified=wrote["head_verified"],
+            warnings=wrote["warnings"],
             plan=None,
         )
         return doc
@@ -2313,6 +2531,70 @@ def run_review(
     return 0
 
 
+def run_approve(
+    run: fakecommon.FakeRun,
+    args: Args,
+    ctx: RunContext,
+    scenario: dict[str, Any],
+    fault: dict[str, Any] | None,
+    json_mode: bool,
+    stdin_bytes: bytes | None = None,
+) -> int:
+    approval = Approve(run, args, ctx, World(scenario), fault, stdin_bytes)
+    approval.require_pins()
+    found = approval.world.lookup(args.positional[0])
+    backend = None if found is None else found["backend"]
+    if fault is not None and fault.get("stage", "call") == "read":
+        apply_fault(run, fault, backend, json_mode, landing=None)
+    approval.read()
+    approval.render()
+    entry = snapshot(run.state_dir, scenario)["keys"].get(approval.slot)
+    approval.precheck(entry)
+    hint = entry is not None
+    call_fault = fault if fault is not None and fault.get("stage", "call") == "call" else None
+    if approval.dry_run and call_fault is not None:
+        apply_fault(run, call_fault, backend, json_mode, landing=None)
+    expect = args.get("--expect-plan")
+    if expect is not None and expect != approval.plan_hash:
+        raise refused(
+            "plan_changed",
+            "the plan changed since it was previewed",
+            {"plan_sha256": approval.plan_hash},
+        )
+    if approval.dry_run:
+        doc = approval.result(None, hint, True)
+        fakecommon.write_text(sys.stdout, dumps(doc) + "\n") if json_mode else None
+        return 0
+    if "--yes" not in args.flags:
+        if ctx.interactive:
+            raise RuntimeError("the interactive confirmation dialog is not modeled")
+        raise Fail(
+            "confirmation_required",
+            "confirmation required: run on a terminal to answer, or pass --yes",
+        )
+    install_write_signals(json_mode)
+    if call_fault is not None:
+        box: dict[str, Any] = {}
+
+        def land() -> None:
+            with posted_state(run, scenario) as state:
+                try:
+                    box["wrote"] = approval.write(state, tolerate=True)
+                except Fail:
+                    pass
+
+        def outcome() -> dict[str, Any]:
+            return approval.result(box["wrote"], None, False) if "wrote" in box else {}
+
+        apply_fault(run, call_fault, backend, json_mode, landing=land, outcome=outcome)
+    with posted_state(run, scenario) as state:
+        wrote = approval.write(state)
+    doc = approval.result(wrote, None, False)
+    if json_mode:
+        fakecommon.write_text(sys.stdout, dumps(doc) + "\n")
+    return 0
+
+
 def install_write_signals(json_mode: bool) -> None:
     """A signal during the write: forgectl is signalled, its result is unknown (exit 12)."""
 
@@ -2429,6 +2711,7 @@ def main(argv: list[str]) -> int:
                 pr_text = args.positional[0]
         mode = {
             "review": "dry_run" if "--dry-run" in args.flags else "write",
+            "approve": "dry_run" if "--dry-run" in args.flags else "write",
             "draft check": "check",
         }.get(args.command, "write")
         # The call is recorded before stdin is read, so a caller that holds the pipe open never
@@ -2439,7 +2722,7 @@ def main(argv: list[str]) -> int:
         if reads_stdin(args):
             stdin_bytes = run.read_stdin(MAX_DRAFT_BYTES + 1)
             record_stdin(run, run.stdin_seen or "")
-        if args.command not in ("review", "draft check"):
+        if args.command not in ("review", "approve", "draft check"):
             fakecommon.write_text(
                 sys.stderr, f"fake pr-comment: not modeled: command {args.command}\n"
             )
@@ -2447,6 +2730,8 @@ def main(argv: list[str]) -> int:
         fault = run.matching_fault(command=args.command, pr=pr_text, host=host_text, mode=mode)
         if args.command == "draft check":
             return run_check(run, args, json_mode, quiet, stdin_bytes, fault)
+        if args.command == "approve":
+            return run_approve(run, args, ctx, scenario, fault, json_mode, stdin_bytes)
         raw = read_draft_bytes(args.get("--draft-file"), stdin_bytes)
         return run_review(run, args, ctx, scenario, raw, fault, json_mode)
     except Fail as err:

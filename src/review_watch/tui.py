@@ -30,7 +30,7 @@ from .sanitize import dumps_ascii, is_valid_id, sanitize_text
 
 MAX_RESULT_BYTES: Final = 64 * 1024
 MAX_DONE: Final = 500
-RESULT_ACTIONS: Final = frozenset({"accept", "edit", "reject", "rerun", "resume"})
+RESULT_ACTIONS: Final = frozenset({"accept", "approve", "edit", "reject", "rerun", "resume"})
 _PATH_MAX: Final = 4096
 _TMP_ATTEMPTS: Final = 8
 

@@ -942,17 +942,19 @@ def pr_comment(
     cancel: threading.Event | None = None,
     graceful: bool = False,
 ) -> Result:
-    """Run pr-comment: draft check 300 s, review 600 s, ``--version`` 30 s. ``graceful``: a
-    timeout or cancel sends SIGTERM to pr-comment first and kills its group only after
-    ``TERM_GRACE`` seconds (the default kills at once)."""
+    """Run pr-comment: draft check 300 s, review and approve 600 s, ``--version`` 30 s.
+    ``graceful``: a timeout or cancel sends SIGTERM to pr-comment first and kills its group only
+    after ``TERM_GRACE`` seconds (the default kills at once)."""
     if list(args) == ["--version"]:
         return _version(cmd, cwd=cwd, cancel=cancel)
     if _word(args) == "draft" and _word(args, 1) == "check":
         timeout = TIMEOUT_PR_COMMENT_CHECK
-    elif _word(args) == "review":
+    elif _word(args) in ("review", "approve"):
         timeout = TIMEOUT_PR_COMMENT_REVIEW
     else:
-        raise GatewayRefusal("pr-comment: only 'draft check' and 'review' have a fixed timeout")
+        raise GatewayRefusal(
+            "pr-comment: only 'draft check', 'review' and 'approve' have a fixed timeout"
+        )
     return _tool(cmd, args, timeout, stdin=stdin, cwd=cwd, cancel=cancel, graceful=graceful)
 
 

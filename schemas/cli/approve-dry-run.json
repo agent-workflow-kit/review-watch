@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-watch/cli/approve-dry-run.json",
+  "title": "approve --dry-run --json",
+  "description": "Exit 0 prints the plan and plan_sha256. A refused dry run prints only the error envelope (cli/error.json).",
+  "type": "object",
+  "properties": {
+    "dry_run": {
+      "const": true
+    },
+    "round": {
+      "$ref": "../defs.json#/$defs/round_id"
+    },
+    "head_sha": {
+      "$ref": "../defs.json#/$defs/sha",
+      "description": "The head the approval is pinned to."
+    },
+    "plan": {
+      "type": "object",
+      "properties": {
+        "plan_sha256": {
+          "$ref": "../defs.json#/$defs/sha256"
+        }
+      },
+      "required": [
+        "plan_sha256"
+      ],
+      "additionalProperties": true,
+      "x-untrusted": true,
+      "description": "pr-comment's dry-run plan (the bodies, the commands); untrusted, only plan_sha256 is relied on."
+    },
+    "plan_sha256": {
+      "$ref": "../defs.json#/$defs/sha256"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "dry_run",
+    "round",
+    "head_sha",
+    "plan",
+    "plan_sha256"
+  ]
+}

@@ -565,6 +565,20 @@ CHECKS: list[Check] = [
         "",
     ),
     Check(
+        "approve result",
+        "### Result objects",
+        lambda t: brace_fields(first(r"\| `approve` \| `(\{.*?\})`; with", t)),
+        "cli/approve",
+        "",
+    ),
+    Check(
+        "approve dry-run result",
+        "### Result objects",
+        lambda t: brace_fields(first(r"\| `approve` \|[^\n]*with `--dry-run` `(\{.*?\})`", t)),
+        "cli/approve-dry-run",
+        "",
+    ),
+    Check(
         "reject result",
         "### Result objects",
         lambda t: brace_fields(first(r"\| `reject` \| `(\{.*?\})`", t)),
@@ -957,6 +971,8 @@ EXPECTED_REQUIRED: dict[str, frozenset[str]] = {
     "accept dry-run result": frozenset(
         ["approve", "dry_run", "origin", "plan", "plan_sha256", "round"]
     ),
+    "approve result": frozenset(["approval", "approved_with_review", "changed", "round"]),
+    "approve dry-run result": frozenset(["dry_run", "head_sha", "plan", "plan_sha256", "round"]),
     "reject result": frozenset(
         [
             "changed",
@@ -1260,12 +1276,13 @@ def test_command_schemas_are_the_commands_of_the_prose() -> None:
     table = table_rows(section(INTERFACE, "### Result objects"))
     commands = {c for row in table if len(row) == 2 for c in codes(row[0])}
     aliases = {"cron": ["cron-install", "cron-uninstall"], "browse": ["browse-result"]}
-    expected = {"error", "accept-dry-run", "show-draft"}
+    expected = {"error", "accept-dry-run", "approve-dry-run", "show-draft"}
     for command in commands:
         expected.update(aliases.get(command, [command]))
     on_disk = {n.removeprefix("cli/") for n in schema_names() if n.startswith("cli/")}
     assert on_disk == expected
     assert "--dry-run" in section(INTERFACE, "### `accept`")
+    assert "--dry-run" in section(INTERFACE, "### `approve`")
     assert "--draft" in section(INTERFACE, "### `show`")
 
 

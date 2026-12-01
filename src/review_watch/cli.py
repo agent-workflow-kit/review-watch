@@ -35,6 +35,7 @@ from types import TracebackType
 from typing import Any, Final, NoReturn
 
 from . import __version__
+from .approval import approve_command
 from .command import CommandResult, Context, Handler
 from .config import LoadedConfig, load_config
 from .cron import cron_command
@@ -342,6 +343,16 @@ def _accept(b: _Builder) -> None:
     b.hooks()
 
 
+def _approve(b: _Builder) -> None:
+    b.positional("id", "round id or item id")
+    b.dry_run()
+    b.value("--override-escalation", _text, "SCOPE", "override an escalation of this scope")
+    b.yes()
+    b.value(
+        "--expect-plan", _sha256, "SHA256", "approve only the plan with this hash (needs --yes)"
+    )
+
+
 def _reject(b: _Builder) -> None:
     b.positional("id", "round id or item id")
     b.value("--reason-file", _text, "PATH|-", "why (a file or stdin)")
@@ -406,6 +417,7 @@ COMMANDS: Final[dict[str, tuple[str, Callable[[_Builder], None]]]] = {
     "show": ("show one item and round", _show),
     "edit": ("edit a draft", _edit),
     "accept": ("post a draft", _accept),
+    "approve": ("approve an already posted review", _approve),
     "reject": ("reject an item or a round", _reject),
     "rerun": ("start another round", _rerun),
     "resume": ("continue a held or escalated round", _resume),
@@ -454,6 +466,7 @@ HANDLERS["status"] = status_command
 HANDLERS["logs"] = logs_command
 HANDLERS["edit"] = edit_command
 HANDLERS["accept"] = with_flag_hooks(accept_command, pre_round=False)
+HANDLERS["approve"] = approve_command
 # Registration: one line per command, added by the issue that owns it (import above, line here).
 HANDLERS["reject"] = with_flag_hooks(reject_command, pre_round=False)
 HANDLERS["rerun"] = with_flag_hooks(rerun_command, pre_round=True)

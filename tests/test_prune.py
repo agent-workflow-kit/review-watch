@@ -851,6 +851,7 @@ def test_export_round_trips_every_action_input_and_result_key(rw: Cli) -> None:
         "intent_decision_ids": ["d1"],
         "actor_source": "flag",
         "stdin_tty": False,
+        "posted_review_id": "gh:r:R_1",
     }
     assert set(sample) == set(audit.INPUT_SPECS)
     results: dict[str, Any] = {

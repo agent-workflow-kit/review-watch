@@ -79,6 +79,32 @@ def test_accept_with_approve_posts_and_approves(world: LiveWorld) -> None:
     assert approved_by_me(world, seeded.pr)
 
 
+def test_approve_approves_a_posted_review_at_its_head_and_a_rerun_is_a_no_op(
+    world: LiveWorld,
+) -> None:
+    """#43: `accept` posts a `comment` review, then `approve --dry-run`, `approve --yes
+    --expect-plan` approves the same head on the real host (both hosts), and a rerun of `approve`
+    is `changed: false` with no new write. No gate outcome is filed."""
+    seeded = seed_drafted_round(world, world.factory())
+    out, _ = world.rw_json("accept", seeded.round_id, "--yes", *HUMAN)
+    assert out.code == 0, out.describe()
+    assert not approved_by_me(world, seeded.pr)
+    out, dry = world.rw_json("approve", seeded.round_id, "--dry-run", *HUMAN)
+    assert out.code == 0, out.describe()
+    assert not approved_by_me(world, seeded.pr), "a dry run changes nothing on the host"
+    out, doc = world.rw_json(
+        "approve", seeded.round_id, "--yes", "--expect-plan", dry["plan_sha256"], *HUMAN
+    )
+    assert out.code == 0, out.describe()
+    assert doc["changed"] is True and doc["approval"]["state"] == "approved"
+    assert approved_by_me(world, seeded.pr)
+    again_out, again = world.rw_json("approve", seeded.round_id, "--yes", *HUMAN)
+    assert again_out.code == 0 and again["changed"] is False, again_out.describe()
+    pairs = [r for r in audit(world) if r["action"] == "approve"]
+    assert sorted(r["phase"] for r in pairs) == ["attempted", "outcome"]
+    assert not [r for r in audit(world) if r["action"] == "gate_outcome"]
+
+
 def test_accept_without_yes_and_without_a_tty_exits_13_and_records_nothing(
     world: LiveWorld,
 ) -> None:

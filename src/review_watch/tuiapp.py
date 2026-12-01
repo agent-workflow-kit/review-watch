@@ -49,6 +49,7 @@ tab     switch between the list and the findings
 enter   open a finding in full
 a       accept (the plan is shown in full first)
 A       accept with --reanchor
+p       approve a posted review (the plan is shown in full first)
 e       edit the draft in your editor
 x       reject
 R       rerun the item
@@ -238,6 +239,7 @@ class BrowseApp(App[BrowseResult]):
         Binding("o", "open_selected", "open"),
         Binding("a", "accept", "accept"),
         Binding("A", "accept_reanchor", "reanchor"),
+        Binding("p", "approve", "approve"),
         Binding("e", "edit", "edit"),
         Binding("x", "reject", "reject"),
         Binding("R", "rerun", "rerun"),
@@ -565,6 +567,51 @@ class BrowseApp(App[BrowseResult]):
         self.background(
             f"accept {target} (plan)",
             lambda: self.backend.run("accept", target, "--dry-run", *flag),
+            planned,
+        )
+
+    def action_approve(self) -> None:
+        """Approve the posted review of the selected round: the same plan, dialog and
+        ``--yes --expect-plan`` as ``accept``; the command decides whether it may (it is a thin
+        client), and refuses anything but a posted round."""
+        target = self._need(self._round_id(), "approve (the item has no round)")
+        if target is None:
+            return
+        latest = _round_of(self.current) if self.current else None
+        if latest is None or latest.get("state") != "posted":
+            self.say("nothing to approve: the round is not posted", error=True)
+            return
+
+        def planned(plan: Outcome) -> None:
+            if not plan.ok:
+                self.say(plan.message, error=True)
+                return
+            data = plan.data if isinstance(plan.data, dict) else {}
+            if data.get("changed") is False:  # no plan: it is approved already
+                self.say("nothing to approve: it is approved already")
+                return
+            sha = data.get("plan_sha256")
+            if not isinstance(sha, str) or len(sha) != 64:
+                self.say("the plan has no checksum: not approving", error=True)
+                return
+            body = plain("\n".join(plan.lines), None, multiline=True)
+
+            def confirmed(yes: bool | None) -> None:
+                if not yes:
+                    self.say("not approved")
+                    return
+                self.background(
+                    f"approve {target}",
+                    lambda: self.backend.run("approve", target, "--yes", "--expect-plan", sha),
+                    lambda out: self.record("approve", target, out),
+                )
+
+            self.push_screen(ConfirmDialog(f"review-watch approve {target}", body, "Approve?"),
+                             confirmed)  # fmt: skip
+
+        self.background(
+            f"approve {target} (plan)",
+            lambda: self.backend.run("approve", target, "--dry-run"),
             planned,
         )
 

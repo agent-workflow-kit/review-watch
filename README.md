@@ -103,9 +103,17 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
    ```
 
    `reject` ends the round (and rejects the item). `rerun` creates another round at the PR's current head (`--force` skips the per-PR round cap); it refuses a bot's or your own PR (exit 20 `not_rerunnable`). `resume` answers an escalation: a review session that asked a question needs `--prompt-file`; a held round is released without one. `rerun` and `resume` only change state: `poll` is the only command that launches a review.
-7. Run `poll` on a schedule (next section).
+7. Approve a review that was posted without its approval. `approve` runs `pr-comment approve` at the head and base the review was posted on, after showing the plan; it never changes the posted review, and only a `comment` review of the item's latest round can be approved (a moved head or base exits 20 `stale_head` or `retargeted`: `rerun` instead):
 
-`accept`, `edit`, `reject`, `rerun` and `resume` are human-only: without a terminal they need an explicit `--actor human:<name>`, and the ones that ask for confirmation need `--yes` or a terminal (otherwise exit 13). Every command that prints data takes `--json`. `--dry-run` previews `accept`, `reject`, `rerun`, `resume`, `cron` and `prune`.
+   ```sh
+   review-watch approve rw-abcd2345 --dry-run
+   review-watch approve rw-abcd2345
+   ```
+
+   A review posted with `accept --approve` is approved already (the command exits 0 with `changed: false`). An approval that was cut short is finished by running the same command again, after the 630-second wait. `approve` files no gate outcome and fires no hook, and `poll` never approves anything on its own.
+8. Run `poll` on a schedule (next section).
+
+`accept`, `approve`, `edit`, `reject`, `rerun` and `resume` are human-only: without a terminal they need an explicit `--actor human:<name>`, and the ones that ask for confirmation need `--yes` or a terminal (otherwise exit 13). Every command that prints data takes `--json`. `--dry-run` previews `accept`, `approve`, `reject`, `rerun`, `resume`, `cron` and `prune`.
 
 ### Browse
 
@@ -123,6 +131,7 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
 | `tab` | switch between the list and the findings |
 | `a` | accept (a dialog shows the dry-run plan in full first) |
 | `A` | accept with `--reanchor` |
+| `p` | approve a posted review (a dialog shows the dry-run plan in full first) |
 | `e` | edit (suspends the UI and runs `edit`) |
 | `x` | reject |
 | `R` | rerun |
@@ -379,6 +388,7 @@ The full table and the error reasons are in [`docs/interface.md`](docs/interface
 - **A review is started but nothing is drafted.** `show <id>` prints the round's state, run id and failure. A round that asked a question is `escalated`: answer with `resume <id> --prompt-file F`.
 - **`accept` exits 13.** There is no terminal and no `--yes`. Run it in a terminal, or pass `--yes --actor human:<name>` after reading `--dry-run`.
 - **`accept` exits 20 `stale_head`.** The PR moved after the draft. Use `accept --reanchor`, or `rerun`.
+- **`approve` exits 20 `not_posted` or `base_ref_unsupported`.** Only the latest round of a posted item, in state `posted`, can be approved. A base branch name outside the plain characters review-watch passes to pr-comment (letters, digits, `.`, `_`, `-`, `/`) is refused: approve that PR with `pr-comment approve` directly.
 - **`edit` exits 12 `tool_missing`.** Neither `$VISUAL` nor `$EDITOR` is set. The editor must stay in the foreground: use `code --wait`, not `code`.
 - **A cron `poll` cannot find a tool or a login.** Cron's environment is minimal: see [Run on a schedule](#run-on-a-schedule).
 - **Rounds wait and never start.** `status` shows `waiting_slot` (capacity), `daily_limit` (the day's `limits.rounds_per_day`), `held` (a `pre-round` escalation: `resume`), `submit_failed` or `retry_wait`.
@@ -389,7 +399,7 @@ The full table and the error reasons are in [`docs/interface.md`](docs/interface
 - Hosts, PR titles and bodies, and the review model's output are untrusted. Text from them travels only in files or on stdin, never in argv or the environment, and everything a terminal or the TUI shows is sanitized.
 - Hook payloads never hold PR text or model text. A hook command is your own text; do not paste untrusted values into it.
 - review-watch never runs a sandboxed process itself: reviews run in review-run's sandbox, and the review account's credentials stay with forgectl.
-- The human-only checks (`accept`, `edit`, `reject`, `rerun`, `resume`) are advisory against another process of the same user that claims `--actor human:<name>`; the audit records how the actor was determined.
+- The human-only checks (`accept`, `approve`, `edit`, `reject`, `rerun`, `resume`) are advisory against another process of the same user that claims `--actor human:<name>`; the audit records how the actor was determined.
 - A login in `tiers.trusted_authors` is not an identity: if an account is renamed or deleted and the login is registered again, the new owner inherits the trust. Prefer `auto_approve.trusted_author_ids` (account ids), and prune the login list.
 - The residual risks, such as a prompt-injected review session steering its own draft, are listed in [`docs/interface.md`](docs/interface.md#residual-risks).
 - Never put a token, a password or a real host you are not willing to publish into an example or an issue. The examples here use `example.com` names.

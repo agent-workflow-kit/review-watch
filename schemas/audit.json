@@ -44,7 +44,8 @@
         "reject",
         "rerun",
         "resume",
-        "gate_outcome"
+        "gate_outcome",
+        "approve"
       ]
     },
     "inputs": {
@@ -89,6 +90,10 @@
         },
         "stdin_tty": {
           "type": "boolean"
+        },
+        "posted_review_id": {
+          "$ref": "defs.json#/$defs/review_id",
+          "description": "approve: the id of the posted review the approval follows (absent on GitLab)."
         }
       },
       "additionalProperties": false,

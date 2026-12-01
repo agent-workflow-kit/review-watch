@@ -51,6 +51,15 @@ EXAMPLES: dict[str, dict[str, Any]] = {
     "host_failed": {"host": "github.com", "code": "unreachable", "consecutive_failures": 2},
     "gate_outcome": {"round": ROUND, "decision_id": "d-1", "outcome": "agree"},
     "item_renamed": {"item": ITEM, "pr": PR, "repo": "acme/widgets", "previous_repo": "acme/old"},
+    "approval_state": {
+        "item": ITEM,
+        "round": ROUND,
+        "pr": PR,
+        "from": None,
+        "to": "approving",
+        "reason": "call_started",
+        "uncertain": False,
+    },
     "warning": {"code": "previous_unavailable", "round": ROUND},
 }
 

@@ -28,6 +28,7 @@ COMMANDS = [
     "show",
     "edit",
     "accept",
+    "approve",
     "reject",
     "rerun",
     "resume",
@@ -55,6 +56,7 @@ STUBBED = [
         "prune",
         "edit",
         "accept",
+        "approve",
         "reject",
         "rerun",
         "resume",
@@ -70,6 +72,8 @@ VALID = {
     "edit": ["edit", "rw-aaaaaaaa", "--draft-file", "-", "--base-revision", "1"],
     "accept": ["accept", "rw-aaaaaaaa#1", "--reanchor", "--dry-run", "--approve"]
     + ["--override-escalation=scope", "--yes", "--expect-plan", "a" * 64],
+    "approve": ["approve", "rw-aaaaaaaa#1", "--dry-run", "--override-escalation=scope", "--yes"]
+    + ["--expect-plan", "a" * 64],
     "reject": ["reject", "rw-aaaaaaaa", "--reason-file", "-", "--dry-run", "--yes"],
     "rerun": ["rerun", "rw-aaaaaaaa", "--force", "--dry-run", "--yes"],
     "resume": ["resume", "rw-aaaaaaaa#1", "--prompt-file", "-", "--dry-run", "--yes"],

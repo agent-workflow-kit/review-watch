@@ -193,6 +193,7 @@ AUDIT_INPUTS: dict[str, Any] = {
     "intent_decision_ids": ["d-1", "d-2"],
     "actor_source": "flag",
     "stdin_tty": False,
+    "posted_review_id": "gh:r:R_1",
 }
 AUDIT_RESULT: dict[str, Any] = {
     "status": "failed",

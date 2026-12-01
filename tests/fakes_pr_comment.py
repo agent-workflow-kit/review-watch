@@ -1,7 +1,7 @@
 """Scenario builders for the fake pr-comment (tests/fakebin/fake_pr_comment.py).
 
-The fake models the two commands review-watch runs, ``review`` (dry run and post) and
-``draft check``, plus ``--version``. The other commands accept their real flags and exit 99
+The fake models the commands review-watch runs, ``review`` and ``approve`` (dry run and write)
+and ``draft check``, plus ``--version``. The other commands accept their real flags and exit 99
 (not modeled). A scenario is one JSON document (``world(...)``):
 
 - ``version``: what ``--version`` prints after ``pr-comment ``.
@@ -244,6 +244,28 @@ def review_args(
     args += ["--actor", actor, *(f"--decision-id={d}" for d in decision_ids)]
     args += ["--expected-head", head]
     if plan is not None:
+        args += ["--yes", "--expect-plan", plan]
+    args.append("--json")
+    return args
+
+
+def approve_args(
+    *,
+    pr: str = GH_PR,
+    head: str = HEAD,
+    base: str = "main",
+    actor: str = HUMAN,
+    plan: str | None = None,
+    override: str | None = None,
+) -> list[str]:
+    """The ``pr-comment approve`` argv of the dry run (``plan`` None) or the approval, exactly as
+    the interface table of ``approve`` spells it (no body file, no decision id, no dedupe key)."""
+    args = ["approve", pr, "--expected-head", head, f"--expected-base={base}", "--actor", actor]
+    if plan is None:
+        args.append("--dry-run")
+    else:
+        if override is not None:
+            args.append(f"--override-escalation={override}")
         args += ["--yes", "--expect-plan", plan]
     args.append("--json")
     return args

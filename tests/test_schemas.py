@@ -28,6 +28,7 @@ NAMES = schema_names()
 OPEN_OBJECTS: dict[str, set[str]] = {
     # pr-comment's or gatectl's own documents, passed through; their schemas are pinned elsewhere
     "cli/accept-dry-run": {"/properties/plan"},
+    "cli/approve-dry-run": {"/properties/plan"},
     "cli/show-draft": {"<root>"},
     "cli/status": {"/properties/gatectl/oneOf/1/items/properties/stats"},
     # `details` is an open object by design (Error envelope)
