@@ -34,11 +34,12 @@ from pydantic import (
     model_validator,
 )
 
-from review_watch.authorkeys import AUTHOR_KEYS, MAX_AUTHORS
+from review_watch.authorkeys import AUTHOR_KEYS, MAX_ACCOUNT_KEY_CHARS, MAX_AUTHORS
 from review_watch.gateway import pass_env_refusal
 from review_watch.noticetext import TEMPLATE_HOOKS, TemplateError, compile_template
 from review_watch.pathmatch import validate_allowlist_glob, validate_glob
-from review_watch.sanitize import GRAMMARS
+from review_watch.sanitize import GRAMMARS, check_host_limits
+from review_watch.sanitize import MAX_HOST_CHARS as _MAX_HOST_CHARS
 from review_watch.sanitize import MAX_REPO_ID_CHARS as _MAX_REPO_ID_CHARS
 
 TOOL = "review-watch"
@@ -164,7 +165,7 @@ class ConfigError(Exception):
 # loader's handles to them, never copies.
 _HOST = GRAMMARS["host"]
 _REPO_ID = GRAMMARS["repo_id"]
-MAX_HOST_CHARS = 253
+MAX_HOST_CHARS = _MAX_HOST_CHARS
 MAX_REPO_ID_CHARS = _MAX_REPO_ID_CHARS
 _LOGIN = GRAMMARS["login"]
 _POLICY = GRAMMARS["policy"]
@@ -272,13 +273,7 @@ def _timezone(value: str) -> str:
     return value
 
 
-def _host_limits(host: str) -> None:
-    """Name at most 253 characters, port 1 to 65535 (the grammar allows 1 to 5 digits)."""
-    name, _, port = host.partition(":")
-    if len(name) > MAX_HOST_CHARS:
-        raise ValueError(f"the host name must be at most {MAX_HOST_CHARS} characters")
-    if port and not 1 <= int(port) <= 65535:
-        raise ValueError("the port must be 1 to 65535")
+_host_limits = check_host_limits
 
 
 def _host(value: str) -> str:
@@ -304,7 +299,16 @@ AllowGlob = Annotated[str, AfterValidator(validate_allowlist_glob)]
 Globs = Annotated[list[Glob], AfterValidator(_unique)]
 Login = Annotated[str, AfterValidator(_matcher(_LOGIN, "an account login"))]
 Policy = Annotated[str, AfterValidator(_matcher(_POLICY, "a gatectl policy name"))]
-AccountId = Annotated[str, AfterValidator(_matcher(_ACCOUNT_ID, "<host>:<account id>"))]
+
+
+def _account_id(value: str) -> str:
+    # schemas/config.json host_account_id maxLength; is_valid_id enforces the same cap.
+    if len(value) > MAX_ACCOUNT_KEY_CHARS:
+        raise ValueError(f"must be at most {MAX_ACCOUNT_KEY_CHARS} characters")
+    return _matcher(_ACCOUNT_ID, "<host>:<account id>")(value)
+
+
+AccountId = Annotated[str, AfterValidator(_account_id)]
 Duration = Annotated[str, AfterValidator(_duration)]
 Cmd = Annotated[
     list[Annotated[str, Field(min_length=1, max_length=4096), AfterValidator(_no_control)]],

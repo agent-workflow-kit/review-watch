@@ -13,7 +13,9 @@ from review_watch.authorkeys import ACCOUNT_KEY
 DEFS = json.loads((Path(__file__).parent.parent / "schemas" / "defs.json").read_text())["$defs"]
 
 # The schema grammars of these let a leading dash through; callers must bind them as
-# `--flag=value`, never as a separate argv word.
+# `--flag=value`, never as a separate argv word. Exception: queue is bound as two argv words
+# (launch.py), because jobsctl's interface does not document `--queue=VALUE` and its own queue
+# grammar ([a-z0-9][a-z0-9_-]{0,63}) refuses a leading dash anyway, so jobsctl exits 2.
 DASH_LEADING_OK = {"instance", "decision_id", "login", "queue", "me_name"}
 
 HOSTILE = [
@@ -227,7 +229,7 @@ def test_login_grammar_matches_defs_json() -> None:
     assert s.GRAMMARS["login"].pattern == "[A-Za-z0-9._@-]{1,256}"
 
 
-def test_repo_id_cap_is_the_schema_cap_not_the_default() -> None:
+def test_repo_id_cap_is_512_not_the_default() -> None:
     long_ok = "github.com/" + "a" * (s.MAX_REPO_ID_CHARS - len("github.com/"))
     assert s.is_valid_id("repo_id", long_ok)
     assert not s.is_valid_id("repo_id", long_ok + "a")
@@ -322,3 +324,55 @@ def test_host_cap_is_a_flat_defensive_bound() -> None:
 def test_none_is_never_a_valid_id() -> None:
     for kind in s.GRAMMARS:
         assert not s.is_valid_id(kind, None)
+
+
+def test_repo_id_applies_the_host_limits_the_loader_applies() -> None:
+    assert not s.is_valid_id("repo_id", "github.com:99999/o/r")
+    assert not s.is_valid_id("repo_id", "a" * 300 + "/o/r")
+    assert s.is_valid_id("repo_id", "github.com:65535/o/r")
+
+
+def test_account_id_cap_agrees_between_is_valid_id_and_the_loader() -> None:
+    from review_watch import config as cfg
+
+    key = "a" * 172 + ":" + "b" * 128
+    assert len(key) == 301
+    assert not s.is_valid_id("account_id", key)
+    with pytest.raises(ValueError):
+        cfg._account_id(key)
+    ok = key[1:]
+    assert s.is_valid_id("account_id", ok)
+    assert cfg._account_id(ok) == ok
+
+
+_CONFIG_SCHEMA = json.loads((Path(__file__).parent.parent / "schemas" / "config.json").read_text())
+
+
+def _walk(node: object):  # type: ignore[no-untyped-def]
+    yield node
+    children = node.values() if isinstance(node, dict) else node if isinstance(node, list) else []
+    for child in children:
+        yield from _walk(child)
+
+
+def test_queue_grammar_matches_config_schema() -> None:
+    node = next(
+        v
+        for v in _walk(_CONFIG_SCHEMA)
+        if isinstance(v, dict) and v.get("default") == "reviews" and "pattern" in v
+    )
+    assert s.GRAMMARS["queue"].pattern == node["pattern"][1:-1]
+
+
+def test_me_name_grammar_matches_defs_json_actor_name() -> None:
+    pattern = DEFS["actor"]["pattern"]
+    prefix = "^(human|auto):"
+    assert pattern.startswith(prefix) and pattern.endswith("$")
+    assert s.GRAMMARS["me_name"].pattern == pattern[len(prefix) : -1]
+
+
+def test_account_id_grammar_matches_config_schema() -> None:
+    pattern = _CONFIG_SCHEMA["$defs"]["host_account_id"]["pattern"]
+    suffix = r"(?![\s\S])"
+    assert pattern.startswith("^") and pattern.endswith(suffix)
+    assert s.GRAMMARS["account_id"].pattern == pattern[1 : -len(suffix)]

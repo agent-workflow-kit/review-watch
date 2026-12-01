@@ -13,6 +13,8 @@ import re
 from typing import Final
 
 MAX_AUTHORS: Final = 1000
+# schemas/config.json host_account_id maxLength.
+MAX_ACCOUNT_KEY_CHARS: Final = 300
 AUTHOR_KEYS: Final = ("start", "auto_post", "auto_approve", "max_post_tier", "max_approve_tier")
 
 _HOST_PART: Final = r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?"

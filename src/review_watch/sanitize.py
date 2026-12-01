@@ -18,7 +18,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Final
 
-from .authorkeys import ACCOUNT_KEY
+from .authorkeys import ACCOUNT_KEY, MAX_ACCOUNT_KEY_CHARS
 
 DEFAULT_LIMIT: Final = 256
 ELLIPSIS: Final = "…"
@@ -181,10 +181,27 @@ GRAMMARS: Final[Mapping[str, re.Pattern[str]]] = {
 
 # Hard cap on any identifier before a regex runs, so hostile input is never scanned at length.
 _MAX_ID_LENGTH: Final = 300
-# A repo id may be longer than any other identifier (defs.json repo_id, config.py limit).
+# A repo id may be longer than any other identifier. This is the loader's cap; defs.json repo_id
+# has none (see todo #107 in config.py).
 MAX_REPO_ID_CHARS: Final = 512
-_MAX_LENGTH: Final[Mapping[str, int]] = {"repo_id": MAX_REPO_ID_CHARS}
+MAX_HOST_CHARS: Final = 253
+MAX_PORT: Final = 65535
+_MAX_LENGTH: Final[Mapping[str, int]] = {
+    "repo_id": MAX_REPO_ID_CHARS,
+    "account_id": MAX_ACCOUNT_KEY_CHARS,
+}
 _ROUND_NUMBER_DIGITS: Final = 9
+
+
+def check_host_limits(host: str) -> None:
+    """Raise ValueError unless a host that matches the grammar has a name of at most 253
+    characters and a port of 1 to 65535 (the grammar allows 1 to 5 digits). One check for the
+    config loader and ``is_valid_id`` of a repo id."""
+    name, _, port = host.partition(":")
+    if len(name) > MAX_HOST_CHARS:
+        raise ValueError(f"the host name must be at most {MAX_HOST_CHARS} characters")
+    if port and not 1 <= int(port) <= MAX_PORT:
+        raise ValueError(f"the port must be 1 to {MAX_PORT}")
 
 
 def is_valid_id(kind: str, value: object) -> bool:
@@ -198,6 +215,12 @@ def is_valid_id(kind: str, value: object) -> bool:
         # A flat defensive bound (253-character name, ':' and a 5-digit port), not a per-label
         # check: the grammar above already limits what a label may contain.
         return len(value) <= 261
+    if kind == "repo_id":
+        try:
+            check_host_limits(value.split("/", 1)[0])
+        except ValueError:
+            return False
+        return True
     if kind == "round_id":
         number = value.rsplit("#", 1)[1]
         # Stricter than defs.json: rounds count from 1, no leading zeros, bounded digits.
