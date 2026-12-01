@@ -503,8 +503,59 @@ _V3: Final = Migration(
     ),
 )
 
+# Issue #44 (revert detector, D-27): one watch row per pull request. ``pr_id`` is the identity
+# (the host-global id; a PR has one row however many items it has); ``item_id`` is the PR's newest
+# item and goes to NULL when that item is pruned (``prune`` deletes the row with the last item of
+# the ``pr_id``). No title, ref name or diff text is ever stored: ``repo`` and ``pr`` are the
+# store's own identifiers, the rest are enums, shas, stamps and error codes. ``rev`` is the row's
+# compare-and-set counter.
+_V4: Final = Migration(
+    4,
+    "revert_watches: one revert watch per pull request",
+    (
+        """CREATE TABLE revert_watches (
+            pr_id TEXT PRIMARY KEY,
+            item_id TEXT REFERENCES items (id) ON DELETE SET NULL,
+            repo TEXT NOT NULL,
+            pr TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (
+                state IN ('watching', 'found', 'filed', 'expired', 'ineligible')
+            ),
+            reason TEXT CHECK (
+                reason IS NULL OR reason IN
+                    ('merged', 'not_merged', 'no_decision', 'revert_found', 'revert_gone',
+                     'filed', 'expired')
+            ),
+            merged_at TEXT,
+            merged_head_sha TEXT CHECK (merged_head_sha IS NULL OR length(merged_head_sha) = 40),
+            merge_commit_sha TEXT CHECK (
+                merge_commit_sha IS NULL OR length(merge_commit_sha) = 40
+            ),
+            revert_pr TEXT,
+            revert_merge_commit_sha TEXT CHECK (
+                revert_merge_commit_sha IS NULL OR length(revert_merge_commit_sha) = 40
+            ),
+            found_at TEXT,
+            checks INTEGER NOT NULL DEFAULT 0 CHECK (typeof(checks) = 'integer' AND checks >= 0),
+            next_check_at TEXT,
+            last_error TEXT,
+            rev INTEGER NOT NULL DEFAULT 0 CHECK (typeof(rev) = 'integer' AND rev >= 0),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK (
+                state <> 'found' OR (
+                    revert_pr IS NOT NULL AND revert_merge_commit_sha IS NOT NULL
+                    AND found_at IS NOT NULL
+                )
+            )
+        )""",
+        "CREATE INDEX revert_watches_due ON revert_watches (state, next_check_at)",
+        "PRAGMA user_version = 4",
+    ),
+)
+
 # Append-only: never edit or reorder a released migration; add the next number.
-MIGRATIONS: tuple[Migration, ...] = (_V1, _V2, _V3)
+MIGRATIONS: tuple[Migration, ...] = (_V1, _V2, _V3, _V4)
 
 
 def latest_version() -> int:
@@ -1465,3 +1516,69 @@ class Store:
         stamp = check_ts(ts) if ts is not None else self._now()
         with self.transaction():
             return self.conn.execute(_OUTBOX_DELIVER, (stamp, event_id)).rowcount > 0
+
+
+# --- revert watches (migration 4, issue #44) ---------------------------------------------
+
+REVERT_WATCH_COLUMNS: Final = (
+    "item_id", "repo", "pr", "state", "reason", "merged_at", "merged_head_sha",
+    "merge_commit_sha", "revert_pr", "revert_merge_commit_sha", "found_at", "checks",
+    "next_check_at", "last_error",
+)  # fmt: skip
+_WATCH_SELECT: Final = (
+    "SELECT pr_id, " + ", ".join(REVERT_WATCH_COLUMNS) + ", rev, created_at, updated_at"
+    " FROM revert_watches WHERE pr_id = ?"
+)
+_WATCH_INSERT: Final = (
+    "INSERT INTO revert_watches (pr_id, " + ", ".join(REVERT_WATCH_COLUMNS) + ", rev,"
+    " created_at, updated_at) VALUES (?, "
+    + ", ".join("?" * len(REVERT_WATCH_COLUMNS))
+    + ", 0, ?, ?)"
+)
+_WATCH_UPDATE: Final = (
+    "UPDATE revert_watches SET "
+    + ", ".join(f"{c} = ?" for c in REVERT_WATCH_COLUMNS)
+    + ", rev = rev + 1, updated_at = ? WHERE pr_id = ? AND rev = ?"
+)
+_UNIQUE_VIOLATIONS: Final = frozenset({1555, 2067})  # PRIMARYKEY, UNIQUE
+
+
+def get_revert_watch(conn: sqlite3.Connection, pr_id: str) -> dict[str, Any] | None:
+    """The watch row of a pull request (``pr_id``, the columns, ``rev``, ``created_at``,
+    ``updated_at``), or None when it has none."""
+    row = conn.execute(_WATCH_SELECT, (pr_id,)).fetchone()
+    if row is None:
+        return None
+    names = ("pr_id", *REVERT_WATCH_COLUMNS, "rev", "created_at", "updated_at")
+    return dict(zip(names, row, strict=True))
+
+
+def put_revert_watch(
+    store: Store, pr_id: str, values: Mapping[str, str | int | None], *, expected_rev: int | None
+) -> bool:
+    """Insert (``expected_rev`` None) or update the watch iff its ``rev`` is still as read.
+    ``values`` names every column of :data:`REVERT_WATCH_COLUMNS`. True when the write landed;
+    False when another writer got there first (a lost compare-and-set). A value the table's
+    ``CHECK`` or type rules refuse is a :class:`StoreInputError`."""
+    if not isinstance(values, Mapping) or set(values) != set(REVERT_WATCH_COLUMNS):
+        raise StoreInputError("values must name every revert watch column")
+    for column, value in values.items():
+        if value is not None and type(value) not in (str, int):
+            raise StoreInputError(f"value for {column} must be a str, an int or None")
+    if not isinstance(pr_id, str) or not pr_id or len(pr_id) > 256:
+        raise StoreInputError("pr_id is not valid")
+    row = [values[c] for c in REVERT_WATCH_COLUMNS]
+    with store.transaction():
+        stamp = store.now()
+        try:
+            if expected_rev is None:
+                store.conn.execute(_WATCH_INSERT, [pr_id, *row, stamp, stamp])
+                return True
+            cur = store.conn.execute(_WATCH_UPDATE, [*row, stamp, pr_id, expected_rev])
+            return cur.rowcount == 1
+        except sqlite3.IntegrityError as error:
+            if getattr(error, "sqlite_errorcode", 0) in _UNIQUE_VIOLATIONS:
+                return False
+            raise StoreInputError(f"write violates a revert watch constraint: {error}") from error
+        except (sqlite3.DataError, OverflowError) as error:
+            raise StoreInputError(f"write value out of range: {error}") from error

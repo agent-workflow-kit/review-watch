@@ -300,6 +300,11 @@ def _apply(conn: sqlite3.Connection, item_id: str, action: str) -> None:
         "DELETE FROM prs WHERE pr_id = ? AND NOT EXISTS (SELECT 1 FROM items WHERE pr_id = ?)",
         (pr_id, pr_id),
     )
+    conn.execute(  # a revert watch (migration 4) ends with the last item of its pull request
+        "DELETE FROM revert_watches WHERE pr_id = ?"
+        " AND NOT EXISTS (SELECT 1 FROM items WHERE pr_id = ?)",
+        (pr_id, pr_id),
+    )
 
 
 def _prune_items(store: Store, cut: Cutoffs, dry_run: bool, report: Report) -> None:

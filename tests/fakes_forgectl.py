@@ -12,6 +12,10 @@ A scenario is one JSON document (``world(...)``):
 - ``prs``: full snapshot documents (``snapshot(...)``). ``show`` and ``prs`` are projections of
   them, as in forgectl, so one document cannot disagree with itself.
 - ``files``: ``{pr: files document}`` (a default empty one otherwise).
+- ``diffs``: ``{pr: text | {diff, head_sha, base_sha, merge_base_sha}}`` for ``diff`` (an empty
+  diff at the PR's head otherwise); ``too_large`` and the like are faults.
+- ``compares``: ``[{from, to, status, diff?}]`` for ``compare`` (``identical`` for equal shas and
+  ``unavailable`` for any other pair otherwise).
 - ``faults``: ordered; the first whose ``when`` (``command``, ``host``, ``pr``, ``nth``, the
   call's number among calls that match the rest) matches wins. A fault does one of: ``error``
   (a forgectl error with its envelope and exit), ``raw`` (an off-contract answer, for contract
@@ -293,6 +297,8 @@ def world(
     prs: Iterable[Mapping[str, Any]] = (),
     *,
     files: Mapping[str, Any] | None = None,
+    diffs: Mapping[str, Any] | None = None,
+    compares: Iterable[Mapping[str, Any]] = (),
     faults: Iterable[Mapping[str, Any]] = (),
     version: str = VERSION,
     now: str | None = None,
@@ -302,6 +308,8 @@ def world(
         "hosts": dict(hosts) if hosts is not None else {"github.com": host()},
         "prs": [dict(p) for p in prs],
         "files": dict(files or {}),
+        "diffs": dict(diffs or {}),
+        "compares": [dict(c) for c in compares],
         "faults": [dict(f) for f in faults],
     }
     if now is not None:

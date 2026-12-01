@@ -693,10 +693,9 @@ _SHA40 = "a" * 40
         ("resolve", PR7, "--thread", "gh:rt:x", "--yes"),
         ("unresolve", PR7, "--thread", "gh:rt:x"),
         ("approve", PR7, "--expected-head", _SHA40, "--allow-self", "--body-file", "f"),
-        ("compare", PR7, "--from", _SHA40, "--to", _SHA40, "--no-diff"),
         ("snapshots", PR7, "--bulk-only", "--lookup"),
         ("snapshots", "-"),
-        ("diff", PR7), ("comments", PR7), ("reviews", PR7), ("ci", PR7),
+        ("comments", PR7), ("reviews", PR7), ("ci", PR7),
         ("access", "github.com/acme/widgets", "bob"),
         ("poll",),
         ("browse", "--focus", PR7, "--interval", "0", "--result-file", "out"),
@@ -822,3 +821,15 @@ def test_two_repositories_never_share_a_pr_id() -> None:
     b = ff.snapshot("github.com/acme/gadgets#7")["pr_id"]
     assert a != b
     assert a == ff.snapshot("github.com/acme/widgets#7")["pr_id"]  # stable for one PR
+
+
+def test_compare_lowercases_the_shas_like_the_real_tool(two_hosts: FakeTool) -> None:
+    low_a, low_b = "a" * 40, "b" * 40
+    two_hosts.set_scenario(
+        {**json.loads((two_hosts.state_dir / "scenario.json").read_text()),
+         "compares": [{"from": low_a, "to": low_b, "status": "ahead"}]}
+    )  # fmt: skip
+    got = run("--json", "compare", "--no-diff", PR7, "--from", low_a.upper(), "--to", low_b.upper())
+    assert got.returncode == 0, got.stderr
+    answer = doc(got)
+    assert (answer["from_sha"], answer["to_sha"], answer["status"]) == (low_a, low_b, "ahead")

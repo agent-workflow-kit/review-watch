@@ -323,6 +323,10 @@ POLICY_SPEC: Final = pattern_spec(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 FAILURE_CODE_SPEC: Final = pattern_spec(CODE_PATTERN)
 REASON_SPEC: Final = pattern_spec(CODE_PATTERN)
 ITEM_STATES: Final = ("open", "skipped", "posted", "rejected", "closed")
+REVERT_STATES: Final = ("watching", "found", "filed", "expired", "ineligible")
+REVERT_REASONS: Final = (
+    "merged", "not_merged", "no_decision", "revert_found", "revert_gone", "filed", "expired",
+)  # fmt: skip
 ROUND_STATES: Final = (
     "queued", "running", "escalated", "drafted", "stale", "posting", "posted", "failed",
     "rejected", "closed",
@@ -425,6 +429,17 @@ EVENT_SPECS: Final[Mapping[str, Mapping[str, Spec]]] = {
         "outcome": enum_spec("agree", "disagree"),
         "changed": bool_spec(nullable=True),
         "error": FAILURE_CODE_SPEC.optional(),
+        "signal": enum_spec("human", "revert"),
+        "revert_pr": PR_SPEC,
+    },
+    "revert_watch": {
+        "item": ITEM_SPEC,
+        "pr": PR_SPEC,
+        "from": enum_spec(*REVERT_STATES, nullable=True),
+        "to": enum_spec(*REVERT_STATES),
+        "reason": enum_spec(*REVERT_REASONS),
+        "revert_pr": PR_SPEC,
+        "checks": uint_spec(),
     },
     "item_renamed": {
         "item": ITEM_SPEC,
@@ -465,6 +480,7 @@ EVENT_REQUIRED: Final[Mapping[str, tuple[str, ...]]] = {
     "finalize": ("round", "step"),
     "host_failed": ("host", "code"),
     "gate_outcome": ("round", "decision_id", "outcome"),
+    "revert_watch": ("item", "pr", "from", "to", "reason", "checks"),
     "item_renamed": ("item", "pr", "repo"),
     "approval_state": ("item", "round", "pr", "from", "to", "reason", "uncertain"),
     "warning": ("code",),

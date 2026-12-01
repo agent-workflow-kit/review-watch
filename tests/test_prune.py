@@ -852,6 +852,9 @@ def test_export_round_trips_every_action_input_and_result_key(rw: Cli) -> None:
         "actor_source": "flag",
         "stdin_tty": False,
         "posted_review_id": "gh:r:R_1",
+        "signal": "revert",
+        "revert_pr": "github.com/a/b#2",
+        "revert_merge_commit_sha": "e" * 40,
     }
     assert set(sample) == set(audit.INPUT_SPECS)
     results: dict[str, Any] = {

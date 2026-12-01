@@ -19,7 +19,8 @@ One cycle (interface: Detection and the poll cycle), in this order:
    (``post.poll_posting``), gate the drafts and post the allowed ones (``autopost.AutoStep``),
    then start: create a round per wanted item (``start``), recompute ``queue_reason``
    (``Rounds.release_wait``, ``DailyLimit.settle``) and submit the queued rounds
-   (``Launcher.launch_queued``);
+   (``Launcher.launch_queued``), then the opt-in revert detector (``revert.Detector``: off by
+   default, at most ``revert.max_checks`` pull requests, nothing after the deadline);
 8. persist what ``status`` and the next cycle read, alert on a host that keeps failing;
 9. the full cycle only: ``reconcile_attention`` and one ``OutboxDeliverer`` pass (the hooks);
 10. copy the item events into ``log.jsonl`` (``logsync``) and write the cycle record.
@@ -37,9 +38,9 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 
-from . import autopost, discover, hooks, logsync, pollstate, post, snapshots, staleness
+from . import autopost, discover, hooks, logsync, pollstate, post, revert, snapshots, staleness
 from .command import CommandResult, Context
 from .config import LoadedConfig, Settings, parse_duration
 from .dailylimit import DailyLimit
@@ -115,6 +116,8 @@ class Recorded:
     finalized: int = 0
     started: int = 0
     created: int = 0
+    revert_checked: int = 0
+    revert_filed: int = 0
     hook_runs: hooks.DeliveryReport | None = None
     unapplied: set[str] = field(default_factory=set)  # pr_ids whose snapshot could not be applied
 
@@ -455,6 +458,8 @@ def build_report(
         "closed": rec.closed,
         "started": rec.started,
         "queued": queued,
+        "revert_checked": rec.revert_checked,
+        "revert_filed": rec.revert_filed,
         "errors": rec.errors,
         "already_running": False,
         "deadline_hit": deadline_hit,
@@ -476,6 +481,8 @@ def _already_running(clocks: Clocks) -> dict[str, Any]:
         "closed": 0,
         "started": 0,
         "queued": 0,
+        "revert_checked": 0,
+        "revert_filed": 0,
         "errors": [],
         "already_running": True,
         "deadline_hit": False,
@@ -902,6 +909,46 @@ def _start_step(
     rec.health_expired = health.expired()
 
 
+def _revert_step(
+    loaded: LoadedConfig,
+    store: Store,
+    rec: Recorded,
+    repo: str | None,
+    clocks: Clocks,
+    cancel: threading.Event,
+    guard: Callable[[], None],
+) -> None:
+    """The revert detector (``revert.Detector``), after the start step: off by default, budgeted by
+    ``revert.max_checks``, never starts a check after the deadline, files nothing on a doubt. A
+    rate limit it met is a pause for the next cycles, like every other read's."""
+    health = rec.health
+    assert health is not None
+    if not loaded.settings.revert.enabled:
+        return
+    guard()
+
+    def lost() -> NoReturn:
+        raise _lost(cancel)
+
+    detector = revert.Detector(
+        store=store, loaded=loaded, health=health, cancel=cancel, guard=guard, lost=lost,
+        epoch=clocks.epoch,
+    )  # fmt: skip
+    try:
+        report = detector.run(repo)
+    finally:
+        rec.revert_checked = detector.report.checked
+        rec.revert_filed = detector.report.filed
+        now = clocks.epoch()
+        for host in loaded.settings.hosts:
+            if health.blocked_code(host) != "rate_limited" or host in rec.paused:
+                continue
+            after = health.blocked_retry_after(host)
+            if after is not None and host not in rec.new_pauses:
+                rec.new_pauses[host] = now + after
+    rec.checks_deadline_hit = rec.checks_deadline_hit or report.deferred
+
+
 def _alert_failing_hosts(
     store: Store, settings: Settings, guard: Callable[[], None], rec: Recorded
 ) -> None:
@@ -949,7 +996,7 @@ def _hooks_step(
     guard: Callable[[], None],
     cancel: threading.Event,
 ) -> None:
-    """Step 12: close the crash window of the creation attentions, then one delivery pass. The
+    """Step 13: close the crash window of the creation attentions, then one delivery pass. The
     deadline does not stop it: a cycle that ran out of time still tells you what it found."""
     guard()
     hooks.reconcile_attention(store, recorder)
@@ -1066,6 +1113,11 @@ def _cycle(
             clocks,
             cancel,
             guard,
+        )
+        _step(
+            rec,
+            "revert",
+            lambda: _revert_step(loaded, store, rec, repo, clocks, cancel, guard),
         )
     queued = int(store.conn.execute(_QUEUED).fetchone()[0])
     report = build_report(rec, clocks.now(), queued, deadline_hit=_deadline_hit(rec))

@@ -275,6 +275,9 @@ def _show_lines(
             gate_line = _gate_line(label, rnd[key])
             if gate_line is not None:
                 lines.append(gate_line)
+        revert_line = _revert_line(rnd["approve_gate"])
+        if revert_line is not None:
+            lines.append(revert_line)
         if rnd["auto_blocked_by"]:
             lines.append(
                 "  auto blocked by: " + ", ".join(_s(c, 64) for c in rnd["auto_blocked_by"])
@@ -292,6 +295,17 @@ def _show_lines(
         lines.extend(_hook_lines(hooks))
     lines.append("next: " + (", ".join(actions) if actions else "nothing"))
     return lines
+
+
+def _revert_line(record: object) -> str | None:
+    """``revert outcome: <state>`` of the approve gate record (the revert detector's memory), or
+    None when it has none. Only the enum and the attempt count are printed."""
+    found = record.get("revert_outcome") if isinstance(record, dict) else None
+    if not isinstance(found, dict):
+        return None
+    attempts = found.get("attempts")
+    count = attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else "?"
+    return f"  revert outcome: {_s(found.get('state'), 16)} ({count} call(s))"
 
 
 # --- status -------------------------------------------------------------------------------
@@ -362,6 +376,9 @@ def status_command(ctx: Context) -> CommandResult:
             pollstate.get_json(conn, pollstate.META_LAST_POLL), pollstate.consecutive_failures(conn)
         )
         repos = [r[0] for r in conn.execute("SELECT DISTINCT repo FROM items ORDER BY repo")]
+        watches = dict(
+            conn.execute("SELECT state, count(*) FROM revert_watches GROUP BY state").fetchall()
+        )
         unmatched = pollstate.unmatched_repo_keys(
             list(settings.repos),
             list(settings.hosts),
@@ -379,6 +396,12 @@ def status_command(ctx: Context) -> CommandResult:
         "out_of_scope": out_of_scope,
         "unmatched_repo_keys": unmatched,
         "gatectl": gatectl,
+        "revert": {
+            "enabled": settings.revert.enabled,
+            "watching": int(watches.get("watching", 0)),
+            "found": int(watches.get("found", 0)),
+            "filed": int(watches.get("filed", 0)),
+        },
     }
     return CommandResult(data, _status_lines(data, undecided))
 
@@ -413,6 +436,11 @@ def _status_lines(data: dict[str, Any], undecided: dict[str, int]) -> list[str]:
         lines.append(f"undecided ({_s(why, 64)}): {count}")
     for key in data["unmatched_repo_keys"]:
         lines.append(f"config key matches no seen repo: {_s(key)}")
+    rev = data["revert"]
+    lines.append(
+        f"revert detector: {'on' if rev['enabled'] else 'off'}, watching {rev['watching']}, "
+        f"found {rev['found']}, filed {rev['filed']}"
+    )
     stats = data["gatectl"]
     if isinstance(stats, str):
         lines.append("gatectl: " + stats)

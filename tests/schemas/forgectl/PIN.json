@@ -3,6 +3,14 @@
   "tag": "v0.56.2",
   "commit": "d7746e8d0d702f07c068a4cab9782614a02f6e8f",
   "files": {
+    "cli/compare.json": {
+      "source": "schemas/cli/compare.json",
+      "sha256": "8a0574070088605e6e4f5670176d1f8dacfbc15830e85a89c968d4cdc6e4680e"
+    },
+    "cli/diff.json": {
+      "source": "schemas/cli/diff.json",
+      "sha256": "1a9c490b41f073fafb0ce987fee04545f1119d93cd567b95f57581206b85996d"
+    },
     "cli/error.json": {
       "source": "schemas/cli/error.json",
       "sha256": "a0c60a7dc8dca5bf4d2778d6596e2c9aebd1950f74ff65af2091847d8cf9ce88"
@@ -30,6 +38,22 @@
     "defs.json": {
       "source": "schemas/defs.json",
       "sha256": "f673676cf68da077a26f4adefd679e1d65837d3b5ead3a3bd72ca3cf161cff27"
+    },
+    "golden/compare-github-ahead.json": {
+      "source": "tests/golden/compare/github-ahead.json",
+      "sha256": "44abf6d1a8953bd5b5c360c8872c9dd6ef7367726f6446e082695d4954cfbb49"
+    },
+    "golden/compare-gitlab-ahead.json": {
+      "source": "tests/golden/compare/gitlab-ahead.json",
+      "sha256": "802860384658a87cc5c1d805e4fadb3fdf1dd6e4ad7cb5b8025a3f38c3aff7ab"
+    },
+    "golden/diff-github-open.json": {
+      "source": "tests/golden/diff/github-open.json",
+      "sha256": "c4a54409b58d9258966111baae81f471a92da2138f2063dfd813d37ce8c857f9"
+    },
+    "golden/diff-gitlab-open.json": {
+      "source": "tests/golden/diff/gitlab-open.json",
+      "sha256": "757987e7c9d0328f289831f3500219219f62d800856a07d9161b8e80454b021c"
     },
     "golden/files-github-complete.json": {
       "source": "tests/golden/files/github-complete.json",

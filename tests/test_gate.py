@@ -579,9 +579,10 @@ def test_hostile_or_unparseable_output_is_a_gate_error(
     w.step()
     rec = w.row()["records"]["post_gate"]
     assert rec["error"] == "gate_error" and not gate.acts(rec, POST)
+    # every field of the schema but the revert detector's optional memory
     assert set(rec) == set(
         json.loads(Path("schemas/defs.json").read_text())["$defs"]["gate"]["properties"]
-    )
+    ) - {"revert_outcome"}
 
 
 GONE = object()  # a key the test removes from the answer

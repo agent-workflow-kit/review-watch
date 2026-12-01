@@ -41,6 +41,12 @@
     "queued": {
       "$ref": "../defs.json#/$defs/poll_report/properties/queued"
     },
+    "revert_checked": {
+      "$ref": "../defs.json#/$defs/poll_report/properties/revert_checked"
+    },
+    "revert_filed": {
+      "$ref": "../defs.json#/$defs/poll_report/properties/revert_filed"
+    },
     "errors": {
       "$ref": "../defs.json#/$defs/poll_report/properties/errors"
     },
@@ -65,6 +71,8 @@
     "closed",
     "started",
     "queued",
+    "revert_checked",
+    "revert_filed",
     "errors",
     "already_running",
     "deadline_hit"

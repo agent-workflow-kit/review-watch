@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from review_watch import outcomes
+from review_watch import gateway, outcomes
 from review_watch.store import Store
 from tests import fakes_gatectl as fg
 from tests import fakes_pr_comment as fpc
@@ -618,6 +618,9 @@ def test_each_filing_is_one_audit_pair_and_one_log_event(make: Callable[..., AEn
     events = gate_events(w)
     assert [(e["outcome"], e["changed"]) for e in events] == [("agree", True), ("agree", True)]
     assert all("error" not in e for e in events)
+    # the human filings say so: signal human (the revert detector's say revert)
+    assert {e["signal"] for e in events} == {"human"} and all("revert_pr" not in e for e in events)
+    assert {r["inputs"]["signal"] for r in pairs} == {"human"}
 
 
 def outcome_inputs(w: AEnv) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -680,3 +683,74 @@ def test_the_outcome_calls_carry_ids_and_enums_only(make: Callable[..., AEnv]) -
         assert list(call.argv[1:]) == [
             "outcome", gd, "agree", "--actor", "human:me", "--signal", "human", "--json"
         ]  # fmt: skip
+
+
+# --- the revert filing's builder, parser and memory writer (#44) -------------------------------
+
+
+def test_the_revert_argv_is_exactly_one_checked_command() -> None:
+    assert outcomes.revert_args(ID) == [
+        "outcome", ID, "disagree", "--actor", "auto:review-watch", "--signal", "revert", "--json",
+    ]  # fmt: skip
+    for bad in ("", "gd-a b", "gd-AAAAAAAAAAAB", "gd-aaaaaaaaaaab\n", "--signal", "gd-aaaaaaaaaaa",
+                "gd-aaaaaaaaaaab --reason-file x"):  # fmt: skip
+        with pytest.raises(ValueError):
+            outcomes.revert_args(bad)
+
+
+def _answer(**kw: Any) -> gateway.Result:
+    doc: dict[str, Any] = {
+        "decision_id": ID, "outcome": "disagree", "signal": "revert", "actor": "auto:review-watch",
+        "changed": True, "effective_outcome": "disagree", "miss": "unsafe", "state_change": None,
+    }  # fmt: skip
+    doc.update(kw)
+    doc = {k: v for k, v in doc.items() if v is not _MISSING}
+    return gateway.Result(("gatectl",), gateway.Outcome.EXITED, 0, stdout=json.dumps(doc))
+
+
+_MISSING = object()
+
+
+def test_the_revert_parser_takes_the_good_answer_and_reads_only_changed() -> None:
+    assert outcomes.parse_revert_answer(_answer(), ID) is True
+    assert outcomes.parse_revert_answer(_answer(changed=False), ID) is False
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"decision_id": "gd-bbbbbbbbbbbb"},
+        {"outcome": "agree"},
+        {"signal": "human"},
+        {"signal": _MISSING},
+        {"actor": "human:me"},
+        {"actor": _MISSING},
+        {"changed": "true"},
+        {"changed": 1},
+        {"changed": None},
+        {"changed": _MISSING},
+    ],
+)
+def test_the_revert_parser_refuses_a_wrong_or_missing_field(kw: dict[str, Any]) -> None:
+    assert outcomes.parse_revert_answer(_answer(**kw), ID) is None
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        gateway.Result(("g",), gateway.Outcome.EXITED, 1, stdout="{}"),
+        gateway.Result(("g",), gateway.Outcome.EXITED, 0, stdout="not json"),
+        gateway.Result(("g",), gateway.Outcome.EXITED, 0, stdout="[]"),
+        gateway.Result(("g",), gateway.Outcome.EXITED, 0, stdout='{"changed": NaN}'),
+        gateway.Result(("g",), gateway.Outcome.TIMEOUT, None),
+        gateway.Result(("g",), gateway.Outcome.NOT_FOUND, None),
+    ],
+)
+def test_the_revert_parser_refuses_a_failed_or_unreadable_call(result: gateway.Result) -> None:
+    assert outcomes.parse_revert_answer(result, ID) is None
+
+
+def test_the_human_parser_stays_as_loose_as_before() -> None:
+    doc = {"decision_id": ID, "outcome": "agree", "changed": False}
+    res = gateway.Result(("g",), gateway.Outcome.EXITED, 0, stdout=json.dumps(doc))
+    assert outcomes._parse(res, ID, "agree") is False
