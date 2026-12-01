@@ -93,12 +93,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from review_watch.authorkeys import ACCOUNT_KEY as _ACCOUNT_ID
 from review_watch.authorkeys import is_account_key, valid_host, valid_id
 from review_watch.config import _LOGIN
 from review_watch.discover import Identity, ascii_lower
@@ -160,14 +159,12 @@ _BELONGING_ASSOCIATIONS: Final = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 # --- config -----------------------------------------------------------------------------------
 
 
-def _entries(name: str, value: object, grammar: Any) -> frozenset[str]:
+def _entries(name: str, value: object, accepts: Callable[[str], bool]) -> frozenset[str]:
     if not isinstance(value, (list, tuple, set, frozenset)):
         raise ValueError(f"{name} must be a list of strings: {value!r}")
     out: set[str] = set()
     for e in value:
-        if type(e) is not str or grammar.fullmatch(e) is None:
-            raise ValueError(f"{name} has an invalid entry: {e!r}")
-        if grammar is _ACCOUNT_ID and not is_account_key(e):
+        if type(e) is not str or not accepts(e):
             raise ValueError(f"{name} has an invalid entry: {e!r}")
         out.add(e)
     return frozenset(out)
@@ -227,8 +224,10 @@ class SkipConfig:
         authors: Mapping[str, object],
     ) -> SkipConfig:
         """``authors`` is required (no default): the GLOBAL per-author map, ``{}`` for 0.x."""
-        logins = _entries("tiers.trusted_authors", trusted_authors, _LOGIN)
-        ids = _entries("auto_approve.trusted_author_ids", trusted_author_ids, _ACCOUNT_ID)
+        logins = _entries(
+            "tiers.trusted_authors", trusted_authors, lambda e: _LOGIN.fullmatch(e) is not None
+        )
+        ids = _entries("auto_approve.trusted_author_ids", trusted_author_ids, is_account_key)
         return cls(
             external_authors,
             frozenset(ascii_lower(a) for a in logins),

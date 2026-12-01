@@ -2,9 +2,9 @@
 (or a ``schemas/defs.json`` definition) and the loader, and both must give the expected verdict.
 
 Documents are JSON text (valid YAML), so what the schema sees is what the loader reads. The
-schema is checked with the Python ``jsonschema`` package, whose ``pattern`` is ``re.search``; the
-cases avoid a trailing newline, which ``$`` would let through there (the patterns that matter use
-``(?![\\s\\S])`` instead).
+schema is checked with the Python ``jsonschema`` package, whose ``pattern`` is ``re.search``, so a
+pattern ending in ``$`` would let a trailing newline through; the patterns end in ``(?![\\s\\S])``
+and the cases include a trailing newline.
 """
 
 from __future__ import annotations
@@ -86,7 +86,40 @@ SCHEDULES = [
     ("* * * * *x", False),
     (" * * * * *", False),
     ("0 " * 4 + "a" * 130, False),
+    # Non-ASCII letters that fold to ASCII ones under Unicode case-insensitive matching.
+    ("* * * \u017fep *", False),
+    ("* * * * \u017fat", False),
+    ("* * * * fr\u0130", False),
+    ("* * * * fr\u0131", False),
+    ("* * * * *\n", False),
 ]
+
+MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+DAYS = "sun mon tue wed thu fri sat".split()
+
+
+def _case_variants(name: str) -> list[str]:
+    return [name, name.upper(), name.capitalize(), name[0] + name[1:].upper()]
+
+
+NAMED_SCHEDULES = (
+    [(f"* * * {v} *", True) for m in MONTHS for v in _case_variants(m)]
+    + [(f"* * * {v}-{v} *", True) for m in MONTHS for v in _case_variants(m)[:1]]
+    + [(f"* * * * {v}", True) for d in DAYS for v in _case_variants(d)]
+    + [(f"* * * * {v},{v}-{v}", True) for d in DAYS for v in _case_variants(d)[:1]]
+    + [(f"* * {m} * *", False) for m in MONTHS]
+    + [(f"* * * * {m}", False) for m in MONTHS]
+    + [(f"* * * {d} *", False) for d in DAYS]
+    + [(f"* * {d} * *", False) for d in DAYS]
+)
+
+
+@pytest.mark.parametrize(("schedule", "expected"), NAMED_SCHEDULES)
+def test_cron_every_month_and_day_name(tmp_path: Path, schedule: str, expected: bool) -> None:
+    from review_watch import cron
+
+    both(tmp_path, doc_with(("cron", "schedule"), schedule), expected)
+    assert cron.valid_schedule(schedule) is expected
 
 
 @pytest.mark.parametrize(("schedule", "expected"), SCHEDULES)
@@ -119,6 +152,8 @@ DURATIONS = [
     ("s", False),
     ("", False),
     (" 1s", False),
+    ("1s\n", False),
+    ("0\n", False),
 ]
 
 
@@ -156,6 +191,8 @@ HOSTS = [
     (LONG_NAME + ".bbbbbb", False),
     ("Git.example.com", False),
     ("", False),
+    (f"{HOST}\n", False),
+    (f"{HOST}:80\n", False),
 ]
 
 
@@ -183,6 +220,7 @@ def _repo_cases() -> list[tuple[str, bool]]:
         (f"{HOST}/", False),
         (f"{HOST}/a//b", False),
         (f"{HOST}/a b", False),
+        (f"{HOST}/a/b\n", False),
     ]
     return out
 
@@ -397,3 +435,81 @@ def test_log_specs_apply_the_host_and_repo_limits() -> None:
         else:
             with pytest.raises(lg.LogRecordInvalid):
                 spec.check(value)
+
+
+# --- pr carries the host, port and repository caps of repo_id (#107) -----------------------
+
+
+def _pr_cases() -> list[tuple[str, bool]]:
+    out = [(f"{host}/team/service#5", ok) for host, ok in HOSTS if host and "\n" not in host]
+    tail = "/" + "p" * 8
+    fill = 512 - len(HOST) - len(tail)
+    out += [
+        (HOST + tail + "/" + "q" * (fill - 1) + "#1", True),
+        (HOST + tail + "/" + "q" * (fill - 1) + "#1234567890", True),
+        (HOST + tail + "/" + "q" * fill + "#1", False),
+        (f"{HOST}/a/b#0", False),
+        (f"{HOST}/a/b#12345678901", False),
+        (f"{HOST}/a/b#5\n", False),
+        (f"{HOST}/a/../b#5", False),
+    ]
+    return out
+
+
+PRS = _pr_cases()
+
+
+def test_pr_cases_hit_the_cap_exactly() -> None:
+    assert any(len(p.split("#")[0]) == 512 and ok for p, ok in PRS)
+    assert any(len(p.split("#")[0]) == 513 and not ok for p, ok in PRS)
+
+
+@pytest.mark.parametrize(("value", "expected"), PRS)
+def test_pr_in_defs(value: str, expected: bool) -> None:
+    assert (not sh.errors(value, "defs", "pr")) is expected
+
+
+@pytest.mark.parametrize(("value", "expected"), PRS)
+def test_pr_in_hooks(value: str, expected: bool) -> None:
+    from review_watch import hooks
+
+    if expected:
+        assert hooks._base("post-draft", "round", "x", None, value, None, None, None)["pr"] == value
+    else:
+        with pytest.raises(hooks.HookConfigError):
+            hooks._base("post-draft", "round", "x", None, value, None, None, None)
+
+
+@pytest.mark.parametrize(("value", "expected"), PRS)
+def test_pr_in_log(value: str, expected: bool) -> None:
+    from review_watch import log as lg
+
+    if expected:
+        assert lg.PR_SPEC.check(value) == value
+    else:
+        with pytest.raises(lg.LogRecordInvalid):
+            lg.PR_SPEC.check(value)
+
+
+# --- documented gaps: the loader is stricter than the schema -------------------------------------
+
+
+@pytest.mark.parametrize("hook", ["pre-round", "post-draft"])
+@pytest.mark.parametrize("value", [30.0, 1.0, 600.0])
+def test_known_gap_hook_timeout_float_with_integral_value(
+    tmp_path: Path, hook: str, value: float
+) -> None:
+    """JSON Schema counts 30.0 as an integer; the loader refuses a float (fail closed)."""
+    doc = {"hosts": [HOST], "hooks": {hook: [{"cmd": "true", "timeout": value}]}}
+    assert (schema_ok(doc), loader_ok(tmp_path, doc)) == (True, False)
+
+
+def test_known_gap_integral_float_per_repo_integer(tmp_path: Path) -> None:
+    doc = repo_doc(f"{HOST}/team/service", {"max_rounds": 5.0})
+    assert (schema_ok(doc), loader_ok(tmp_path, doc)) == (True, False)
+
+
+def test_per_repo_allow_forks_zero_is_refused_by_both(tmp_path: Path) -> None:
+    for value in (0, 1, "false"):
+        doc = repo_doc(f"{HOST}/team/service", {"tiers": {"allow_forks": value}})
+        both(tmp_path / str(value), doc, False)

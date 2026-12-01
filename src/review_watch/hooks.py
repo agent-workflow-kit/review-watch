@@ -83,7 +83,7 @@ from .items import ItemRow, Items
 from .leases import HEARTBEAT_SECONDS, Heartbeat, Lease, LeaseHeld, LeaseLost, Leases
 from .log import LogWriter
 from .rounds import Attention, Created, NotCreated, PreRoundRequest, PreRoundResult, RoundRow
-from .sanitize import is_valid_id, sanitize_text
+from .sanitize import check_pr_limits, is_valid_id, sanitize_text
 from .store import (
     OutboxEvent,
     Store,
@@ -174,6 +174,16 @@ _SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
 _DRAFT_RE: Final = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
 _ACTOR_RE: Final = re.compile(r"(human|auto):[A-Za-z0-9._@-]{1,64}")
 _TIER_REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _valid_pr(pr: str) -> bool:
+    if _PR_RE.fullmatch(pr) is None:
+        return False
+    try:
+        check_pr_limits(pr)
+    except ValueError:
+        return False
+    return True
 
 
 class HookConfigError(StoreInputError):
@@ -285,7 +295,7 @@ def _base(
     head_sha: str | None,
 ) -> dict[str, Any]:
     _need(repo is None or is_valid_id("repo_id", repo), "repo")
-    _need(pr is None or _PR_RE.fullmatch(pr) is not None, "pr")
+    _need(pr is None or _valid_pr(pr), "pr")
     _need(item is None or is_valid_id("item_id", item), "item")
     _need(n is None or _is_int(n, 1, 999_999_999), "n")
     _need(head_sha is None or _SHA_RE.fullmatch(head_sha) is not None, "head_sha")

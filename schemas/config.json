@@ -641,7 +641,7 @@
     "repos": {
       "type": "object",
       "patternProperties": {
-        "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+$": {
+        "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+(?![\\s\\S])": {
           "type": "object",
           "properties": {
             "max_rounds": {
@@ -882,7 +882,7 @@
   "$defs": {
     "host": {
       "type": "string",
-      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?$",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?![\\s\\S])",
       "description": "Lowercase host, optional :port. The name is at most 253 characters and the port 1 to 65535.",
       "allOf": [
         {
@@ -892,7 +892,7 @@
     },
     "duration": {
       "type": "string",
-      "pattern": "^(?:0|[0-9]{1,9}(?:ms|s|m|h|d))$",
+      "pattern": "^(?:0|[0-9]{1,9}(?:ms|s|m|h|d))(?![\\s\\S])",
       "description": "0 or an integer of at most 9 digits and a unit (ms, s, m, h, d)."
     },
     "glob": {
@@ -968,7 +968,7 @@
     },
     "repo_id": {
       "type": "string",
-      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+$",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+(?![\\s\\S])",
       "description": "host/<full project path>; at most 512 characters, the host as for host.",
       "maxLength": 512,
       "allOf": [
@@ -995,7 +995,7 @@
           ]
         }
       ],
-      "description": "A bare integer is seconds (1 to 600); a duration must be more than 0 and at most 600 s (0 is refused)."
+      "description": "A bare integer is seconds (1 to 600); a duration must be more than 0 and at most 600 s (0 is refused). Known JSON Schema limitation: a float with an integral value such as 30.0 validates as an integer here, but the loader refuses any float (fail closed)."
     }
   }
 }

@@ -1205,8 +1205,8 @@ def test_constants_equal_the_schemas() -> None:
     details = schema_helpers.load_schema("hooks/post-attention")["properties"]["details"]
     assert tuple(details["properties"]["kind"]["oneOf"][0]["enum"]) == hooks._KINDS
     assert tuple(details["properties"]["code"]["oneOf"][0]["enum"]) == hooks._CODES
-    assert defs["pr"]["pattern"] == f"^{hooks._PR_RE.pattern}$"
-    assert defs["repo_id"]["pattern"] == f"^{sanitize.GRAMMARS['repo_id'].pattern}$"
+    assert defs["pr"]["pattern"] == f"^{hooks._PR_RE.pattern}(?![\\s\\S])"
+    assert defs["repo_id"]["pattern"] == f"^{sanitize.GRAMMARS['repo_id'].pattern}(?![\\s\\S])"
     assert defs["sha"]["pattern"] == f"^{hooks._SHA_RE.pattern}$"
     assert defs["draft_id"]["pattern"] == f"^{hooks._DRAFT_RE.pattern}$"
     assert defs["actor"]["pattern"] == f"^{hooks._ACTOR_RE.pattern}$"

@@ -219,8 +219,10 @@ SCHEMA_NAMES = {
 @pytest.mark.parametrize(("kind", "name"), sorted(SCHEMA_NAMES.items()))
 def test_patterns_match_defs_json(kind: str, name: str) -> None:
     pattern = DEFS[name]["pattern"]
-    assert pattern.startswith("^") and pattern.endswith("$")
-    assert s.GRAMMARS[kind].pattern == pattern[1:-1]
+    assert pattern.startswith("^")
+    end = "(?![\\s\\S])" if pattern.endswith("(?![\\s\\S])") else "$"
+    assert pattern.endswith(end)
+    assert s.GRAMMARS[kind].pattern == pattern[1 : -len(end)]
 
 
 def test_login_grammar_matches_defs_json() -> None:

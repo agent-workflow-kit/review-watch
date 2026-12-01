@@ -186,7 +186,8 @@ def _cron_field(names: str | None) -> str:
 # Five fields; month names only in field 4 and day names only in field 5 (case-insensitive).
 # schemas/config.json cron.schedule is this grammar with each letter spelled as a class.
 CRON_SCHEDULE = re.compile(  # the one grammar for cron.schedule, --schedule and the block parser
-    " ".join(_cron_field(n) for n in (None, None, None, _MONTHS, _DAYS)), re.IGNORECASE
+    " ".join(_cron_field(n) for n in (None, None, None, _MONTHS, _DAYS)),
+    re.IGNORECASE | re.ASCII,  # ASCII: U+017F, U+0130 and U+0131 must not fold to s, i
 )
 _TZ = re.compile(r"[A-Za-z0-9._/+-]{1,64}")
 _DURATION = re.compile(r"([0-9]{1,9})(ms|s|m|h|d)")
@@ -608,6 +609,14 @@ class RepoTiers(_Model):
     trusted_authors: Any = None
 
     _trusted_refused = field_validator("trusted_authors")(_refuse("is global only"))
+
+    @field_validator("allow_forks", mode="before")
+    @classmethod
+    def _bool_only(cls, value: object) -> object:
+        # Literal[False] compares by equality, so 0 would pass; the schema allows only false.
+        if value is not None and type(value) is not bool:
+            raise ValueError("must be false or null")
+        return value
 
 
 class RepoAutoPost(_Model):

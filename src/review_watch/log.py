@@ -55,7 +55,12 @@ from pathlib import Path
 from typing import IO, Any, Final
 
 from review_watch import store as _store
-from review_watch.sanitize import check_host_limits, dumps_ascii, sanitize_text
+from review_watch.sanitize import (
+    check_host_limits,
+    check_pr_limits,
+    dumps_ascii,
+    sanitize_text,
+)
 from review_watch.store import (
     StateUnsafe,
     StoreError,
@@ -324,7 +329,7 @@ _HOST: Final = (
 )
 PR_RE: Final = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
-    r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}$"
+    r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}(?![\s\S])"
 )
 CODE_PATTERN: Final = r"^[a-z][a-z0-9_]{0,63}$"
 
@@ -332,7 +337,6 @@ TS_SPEC: Final = Spec(
     "ts",
     pattern=re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"),
 )
-PR_SPEC: Final = Spec("pattern", pattern=PR_RE)
 ITEM_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}$")
 ROUND_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}#[1-9][0-9]{0,8}$")
 RUN_SPEC: Final = pattern_spec(r"^rr-[a-z2-7]{8}$")
@@ -342,15 +346,27 @@ _PORT_LIMIT: Final = (
 # The limits the grammar cannot carry (schemas/defs.json host and repo_id allOf): a host name of
 # at most 253 characters, a port of 1 to 65535, a repo id of at most 512 characters.
 HOST_SPEC: Final = pattern_spec(
-    "^" + _HOST + "$",
+    "^" + _HOST + r"(?![\s\S])",
     extra={"allOf": [{"pattern": r"^[^:]{1,253}(?::" + _PORT_LIMIT + r")?(?![\s\S])"}]},
     limits=check_host_limits,
 )
 REPO_SPEC: Final = pattern_spec(
-    "^" + _HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+$",
+    "^" + _HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+(?![\s\S])",
     max_length=512,
     extra={"allOf": [{"pattern": r"^[^:/]{1,253}(?::" + _PORT_LIMIT + r")?/"}]},
     limits=lambda value: check_host_limits(value.split("/", 1)[0]),
+)
+PR_SPEC: Final = Spec(
+    "pattern",
+    pattern=PR_RE,
+    max_length=523,
+    extra={
+        "allOf": [
+            {"pattern": r"^[^:/]{1,253}(?::" + _PORT_LIMIT + r")?/"},
+            {"pattern": r"^[^#]{1,512}#"},
+        ]
+    },
+    limits=check_pr_limits,
 )
 DECISION_ID_SPEC: Final = pattern_spec(r"^[A-Za-z0-9._:@/-]{1,128}$")
 DECISION_IDS_SPEC: Final = array_spec(DECISION_ID_SPEC, max_items=16)

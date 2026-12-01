@@ -203,6 +203,15 @@ def check_host_limits(host: str) -> None:
         raise ValueError(f"the port must be 1 to {MAX_PORT}")
 
 
+def check_pr_limits(pr: str) -> None:
+    """Raise ValueError unless a PR reference that matches the grammar has a repository part of
+    at most 512 characters and a host within ``check_host_limits`` (the caps of a repo id)."""
+    repo = pr.rsplit("#", 1)[0]
+    if len(repo) > MAX_REPO_ID_CHARS:
+        raise ValueError(f"the repository must be at most {MAX_REPO_ID_CHARS} characters")
+    check_host_limits(repo.split("/", 1)[0])
+
+
 def is_valid_id(kind: str, value: object) -> bool:
     """True when ``value`` is a str that fully matches the grammar named ``kind``."""
     grammar = GRAMMARS[kind]

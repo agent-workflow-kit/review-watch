@@ -14,8 +14,8 @@ from typing import Any
 
 import pytest
 
+from review_watch import authorkeys, discover, skiprules, snapshots
 from review_watch import config as cfgmod
-from review_watch import discover, skiprules, snapshots
 from review_watch.skiprules import (
     MISSING,
     MyRequest,
@@ -349,7 +349,8 @@ def test_config_rejects_unknown_modes_and_bad_entries() -> None:
 
 def test_config_grammar_is_the_config_modules_grammar() -> None:
     assert skiprules._LOGIN is cfgmod._LOGIN
-    assert skiprules._ACCOUNT_ID is cfgmod._ACCOUNT_ID
+    assert skiprules.is_account_key is authorkeys.is_account_key
+    assert cfgmod._ACCOUNT_ID is authorkeys.ACCOUNT_KEY
 
 
 def test_config_from_settings() -> None:
