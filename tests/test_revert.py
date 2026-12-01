@@ -800,7 +800,7 @@ def test_a_rate_limit_in_the_poll_cycle_is_stored_as_a_pause(mk: Make) -> None:
 
     with Store.open() as store:
         pauses = pollstate.get_json(store.conn, pollstate.META_PAUSE)
-    assert isinstance(pauses, dict) and "github.com" in pauses
+    assert isinstance(pauses, dict) and set(pauses) == {"github.com"}
 
 
 def test_a_paused_host_is_not_asked(mk: Make) -> None:
