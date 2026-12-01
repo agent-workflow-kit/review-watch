@@ -32,10 +32,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from . import gateway, tiers
-from .config import MAX_REPO_ID_CHARS, Settings
+from .config import Settings
 from .errors import CliError, from_gateway_result, safe_line
 from .pathmatch import Glob, InvalidPath, compile_repo_id
-from .sanitize import GRAMMARS, LowerContractMismatch, validate_id
+from .sanitize import GRAMMARS, MAX_REPO_ID_CHARS, LowerContractMismatch, validate_id
 
 TOOL: Final = "forgectl"
 # The forgectl release the pinned schemas and the fake are taken from. Any patch of its major and
@@ -86,8 +86,13 @@ _VERSION_RES: Final = {
     name: re.compile(re.escape(name) + " " + _VERSION_NUMBERS) for name in PINNED
 }
 _HOST_RE: Final = GRAMMARS["host"]
-_REPO_ID_RE: Final = re.compile(_HOST_RE.pattern + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
-_PR_RE: Final = re.compile(_REPO_ID_RE.pattern + r"#[1-9][0-9]{0,9}")
+_REPO_ID_RE: Final = GRAMMARS["repo_id"]
+# The dot-segment exclusion ends at "/" or "#" (as defs.json pr does), not "$".
+_PR_RE: Final = re.compile(
+    _HOST_RE.pattern + r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}"
+)
+# Local on purpose: a looser, different grammar from sanitize's account_id (a bare forgectl
+# account id, not <host>:<id>); it fails closed.
 _ACCOUNT_ID_RE: Final = re.compile(r"[A-Za-z0-9:/_=-]{1,128}")
 _SHA_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _TS_RE: Final = re.compile(

@@ -1225,3 +1225,17 @@ def test_the_fakes_prs_output_is_schema_valid(fake_tools: Toolbox) -> None:
     install(fake_tools, ff.world(prs=[gh_pr(1), gh_pr(2, draft=True)]))
     result = gateway.forgectl(CMD, ["--json", "prs", "--host", GH, "--review-requested-from", "me"])
     assert_valid(json.loads(result.stdout), "forgectl", "cli/prs")
+
+
+@pytest.mark.parametrize("pr", ["github.com/o/..#5", "github.com/o/.#5"])
+def test_pr_pattern_rejects_dot_segments_before_the_number(pr: str) -> None:
+    assert discover._PR_RE.fullmatch(pr) is None
+
+
+def test_pr_pattern_accepts_a_normal_pr_and_dotted_names() -> None:
+    assert discover._PR_RE.fullmatch("github.com/o/r#5") is not None
+    assert discover._PR_RE.fullmatch("github.com/o/r.x#5") is not None
+
+
+def test_repo_pattern_is_the_shared_repo_id_grammar() -> None:
+    assert discover._REPO_ID_RE is discover.GRAMMARS["repo_id"]
