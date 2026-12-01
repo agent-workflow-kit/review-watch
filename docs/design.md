@@ -297,8 +297,10 @@ Gate scope sub-options: (i) approve gate only (recommended): an `allow` to appro
 
 ### Open questions
 
-1. **Gate scope.** The recommendation files for the approve gate only. Filing for the post gate too would also count reverts against the policy that lets review-watch post a review unread, and could drop an enforced post policy to shadow. Recommendation: approve gate only; the post gate can be added later as a config value without a break.
-2. **A notification.** The recommendation fires no hook; a filed revert (and gatectl's drop to shadow, which gatectl announces through its own `post-state-change` hook) is visible in `show`, `status` and the log. A `post-attention` reason `reverted` would tell the user at once but adds a reason to a closed list that notifiers route on. Recommendation: no hook in this version.
+1. **Gate scope. DECIDED (coordinator, 2026-12-01): approve gate only.** The recommendation files for the approve gate only. Filing for the post gate too would also count reverts against the policy that lets review-watch post a review unread, and could drop an enforced post policy to shadow. Recommendation: approve gate only; the post gate can be added later as a config value without a break.
+2. **A notification. DECIDED (coordinator, 2026-12-01): no notification, hook or `post-attention` reason in this version.** The recommendation fires no hook; a filed revert (and gatectl's drop to shadow, which gatectl announces through its own `post-state-change` hook) is visible in `show`, `status` and the log. A `post-attention` reason `reverted` would tell the user at once but adds a reason to a closed list that notifiers route on. Recommendation: no hook in this version. Note: gatectl itself may drop an enforced approve policy to shadow for the repo, announced through its own `post-state-change` hook, when the miss count crosses its threshold; the detector is opt-in and off by default.
+3. **Placement. DECIDED (coordinator, 2026-12-01): option A**, an opt-in step at the end of a full `poll`, capped by `revert.max_checks`, default off.
+4. **Requests to forgectl. DECIDED (coordinator, 2026-12-01):** the commit listing after a sha and the structured per-file diff stay documented in this design only, as items for umbrella issue #40 (posted there as one comment).
 
 ### Schema and prose changes when it is implemented
 
