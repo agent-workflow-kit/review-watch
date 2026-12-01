@@ -34,9 +34,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 from review_watch.authorkeys import (
-    ACCOUNT_KEY,
     AUTHOR_KEYS,
     MAX_AUTHORS,
+    is_account_key,
     valid_host,
     valid_id,
 )
@@ -211,7 +211,7 @@ def compile_authors(authors: object) -> Mapping[str, AuthorLimits]:
         raise ValueError(f"authors has more than {MAX_AUTHORS} entries")
     out: dict[str, AuthorLimits] = {}
     for key, entry in authors.items():
-        if type(key) is not str or ACCOUNT_KEY.fullmatch(key) is None:
+        if not is_account_key(key):
             raise ValueError(f"authors keys must be <host>:<account id>: {key!r}")
         out[key] = entry if isinstance(entry, AuthorLimits) else AuthorLimits.from_entry(entry)
     return MappingProxyType(out)

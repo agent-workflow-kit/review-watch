@@ -181,8 +181,7 @@ GRAMMARS: Final[Mapping[str, re.Pattern[str]]] = {
 
 # Hard cap on any identifier before a regex runs, so hostile input is never scanned at length.
 _MAX_ID_LENGTH: Final = 300
-# A repo id may be longer than any other identifier. This is the loader's cap; defs.json repo_id
-# has none (see the todo(#107) in config.py).
+# A repo id may be longer than any other identifier (schemas/defs.json repo_id maxLength).
 MAX_REPO_ID_CHARS: Final = 512
 MAX_HOST_CHARS: Final = 253
 MAX_PORT: Final = 65535
@@ -212,9 +211,11 @@ def is_valid_id(kind: str, value: object) -> bool:
     if grammar.fullmatch(value) is None:
         return False
     if kind == "host":
-        # A flat defensive bound (253-character name, ':' and a 5-digit port), not a per-label
-        # check: the grammar above already limits what a label may contain.
-        return len(value) <= 261
+        try:
+            check_host_limits(value)
+        except ValueError:
+            return False
+        return True
     if kind == "repo_id":
         try:
             check_host_limits(value.split("/", 1)[0])

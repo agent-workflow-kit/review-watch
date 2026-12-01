@@ -154,7 +154,7 @@ retention:
   log: 180d          # prune drops log.jsonl records and events of finished items older than this; the audit is never pruned
 
 cron:
-  schedule: "*/5 * * * *"   # five fields of [0-9*/,-] or month and day names
+  schedule: "*/5 * * * *"   # five cron fields; names only as month (4) and day (5)
   env_file: null     # sourced before poll in the cron line, for example ~/.config/review-watch/env
 
 # Sibling tool commands: an argv list run without a shell. Use absolute paths under cron.

@@ -99,7 +99,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from review_watch.authorkeys import ACCOUNT_KEY as _ACCOUNT_ID
-from review_watch.authorkeys import valid_host, valid_id
+from review_watch.authorkeys import is_account_key, valid_host, valid_id
 from review_watch.config import _LOGIN
 from review_watch.discover import Identity, ascii_lower
 from review_watch.hardrules import AuthorLimits, compile_authors
@@ -167,6 +167,8 @@ def _entries(name: str, value: object, grammar: Any) -> frozenset[str]:
     for e in value:
         if type(e) is not str or grammar.fullmatch(e) is None:
             raise ValueError(f"{name} has an invalid entry: {e!r}")
+        if grammar is _ACCOUNT_ID and not is_account_key(e):
+            raise ValueError(f"{name} has an invalid entry: {e!r}")
         out.add(e)
     return frozenset(out)
 
@@ -212,7 +214,7 @@ class SkipConfig:
             if type(a) is not str or _LOGIN.fullmatch(a) is None or a != ascii_lower(a):
                 raise ValueError(f"tiers.trusted_authors entry must be a folded login: {a!r}")
         for i in self.trusted_author_ids:
-            if type(i) is not str or _ACCOUNT_ID.fullmatch(i) is None:
+            if not is_account_key(i):
                 raise ValueError(f"trusted_author_ids entries must be <host>:<account id>: {i!r}")
 
     @classmethod

@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import IO, Any, Final
 
 from review_watch import store as _store
-from review_watch.sanitize import dumps_ascii, sanitize_text
+from review_watch.sanitize import check_host_limits, dumps_ascii, sanitize_text
 from review_watch.store import (
     StateUnsafe,
     StoreError,
@@ -151,6 +151,9 @@ class Spec:
     max_items: int | None = None
     item: Spec | None = None
     fields: Mapping[str, Spec] = field(default_factory=lambda: {})
+    # Extra schema keywords (a pattern's limits in an ``allOf``) and the code check they stand for.
+    extra: Mapping[str, Any] = field(default_factory=lambda: {})
+    limits: Callable[[str], None] | None = None
 
     def optional(self) -> Spec:
         return Spec(**{**self.__dict__, "nullable": True})
@@ -179,6 +182,11 @@ class Spec:
             or self.pattern.fullmatch(value) is None
         ):
             raise LogRecordInvalid(f"{name} is not valid")
+        if self.limits is not None:
+            try:
+                self.limits(value)
+            except ValueError:
+                raise LogRecordInvalid(f"{name} is not valid") from None
         return value
 
     def _check_ts(self, value: object, name: str) -> str:
@@ -242,6 +250,7 @@ class Spec:
                 out["pattern"] = self.pattern.pattern
             if self.max_length is not None:
                 out["maxLength"] = self.max_length
+            out.update(self.extra)
         elif self.kind == "int":
             out = {"type": "integer"}
             if self.minimum is not None:
@@ -274,10 +283,22 @@ def enum_spec(*values: Any, nullable: bool = False) -> Spec:
 
 
 def pattern_spec(
-    pattern: str, *, nullable: bool = False, max_length: int | None = None, in_schema: bool = True
+    pattern: str,
+    *,
+    nullable: bool = False,
+    max_length: int | None = None,
+    in_schema: bool = True,
+    extra: Mapping[str, Any] | None = None,
+    limits: Callable[[str], None] | None = None,
 ) -> Spec:
     return Spec(
-        "pattern", nullable, pattern=re.compile(pattern), max_length=max_length, in_schema=in_schema
+        "pattern",
+        nullable,
+        pattern=re.compile(pattern),
+        max_length=max_length,
+        in_schema=in_schema,
+        extra=extra or {},
+        limits=limits,
     )
 
 
@@ -315,8 +336,22 @@ PR_SPEC: Final = Spec("pattern", pattern=PR_RE)
 ITEM_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}$")
 ROUND_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}#[1-9][0-9]{0,8}$")
 RUN_SPEC: Final = pattern_spec(r"^rr-[a-z2-7]{8}$")
-HOST_SPEC: Final = pattern_spec("^" + _HOST + "$")
-REPO_SPEC: Final = pattern_spec("^" + _HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+$")
+_PORT_LIMIT: Final = (
+    r"0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+)
+# The limits the grammar cannot carry (schemas/defs.json host and repo_id allOf): a host name of
+# at most 253 characters, a port of 1 to 65535, a repo id of at most 512 characters.
+HOST_SPEC: Final = pattern_spec(
+    "^" + _HOST + "$",
+    extra={"allOf": [{"pattern": r"^[^:]{1,253}(?::" + _PORT_LIMIT + r")?(?![\s\S])"}]},
+    limits=check_host_limits,
+)
+REPO_SPEC: Final = pattern_spec(
+    "^" + _HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+$",
+    max_length=512,
+    extra={"allOf": [{"pattern": r"^[^:/]{1,253}(?::" + _PORT_LIMIT + r")?/"}]},
+    limits=lambda value: check_host_limits(value.split("/", 1)[0]),
+)
 DECISION_ID_SPEC: Final = pattern_spec(r"^[A-Za-z0-9._:@/-]{1,128}$")
 DECISION_IDS_SPEC: Final = array_spec(DECISION_ID_SPEC, max_items=16)
 POLICY_SPEC: Final = pattern_spec(r"^[a-z0-9][a-z0-9_-]{0,63}$")

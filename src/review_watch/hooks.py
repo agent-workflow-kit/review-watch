@@ -169,7 +169,6 @@ _COVERAGE: Final = ("full", "partial")
 _SEVERITIES: Final = ("blocker", "major", "minor", "nit", "info", "unspecified")
 
 _HOST = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?"
-_REPO_RE: Final = re.compile(_HOST + r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+")
 _PR_RE: Final = re.compile(_HOST + r"(?:/(?!\.\.?(?:/|#))[A-Za-z0-9._-]+)+#[1-9][0-9]{0,9}")
 _SHA_RE: Final = re.compile(r"[0-9a-f]{40}")
 _DRAFT_RE: Final = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
@@ -285,7 +284,7 @@ def _base(
     n: int | None,
     head_sha: str | None,
 ) -> dict[str, Any]:
-    _need(repo is None or _REPO_RE.fullmatch(repo) is not None, "repo")
+    _need(repo is None or is_valid_id("repo_id", repo), "repo")
     _need(pr is None or _PR_RE.fullmatch(pr) is not None, "pr")
     _need(item is None or is_valid_id("item_id", item), "item")
     _need(n is None or _is_int(n, 1, 999_999_999), "n")
@@ -312,7 +311,7 @@ def pre_round_payload(*, repo: str, request: PreRoundRequest) -> dict[str, Any]:
     _need(_is_int(request.n, 1, 999_999_999), "n")
     object_id = f"{request.item}#{request.n}"
     _need(is_valid_id("round_id", object_id), "object_id")
-    _need(_REPO_RE.fullmatch(repo) is not None, "repo")
+    _need(is_valid_id("repo_id", repo), "repo")
     _need(_is_int(request.tier, 0, 3), "tier")
     _need(request.trigger in _TRIGGERS, "trigger")
     _need(type(request.forced) is bool, "forced")

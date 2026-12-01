@@ -316,9 +316,12 @@ def test_mismatch_attributes_hold_no_raw_text() -> None:
     assert len(err.field) < 600
 
 
-def test_host_cap_is_a_flat_defensive_bound() -> None:
-    assert s.is_valid_id("host", "a" * 261)
-    assert not s.is_valid_id("host", "a" * 262)
+def test_host_applies_the_schema_limits() -> None:
+    assert s.is_valid_id("host", "a" * 253)
+    assert s.is_valid_id("host", "a" * 253 + ":65535")
+    assert not s.is_valid_id("host", "a" * 254)
+    assert not s.is_valid_id("host", "a" * 253 + ":65536")
+    assert not s.is_valid_id("host", "a.example:0")
 
 
 def test_none_is_never_a_valid_id() -> None:
