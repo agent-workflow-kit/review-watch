@@ -1,7 +1,7 @@
 {
   "tool": "forgectl",
-  "tag": "v0.56.2",
-  "commit": "d7746e8d0d702f07c068a4cab9782614a02f6e8f",
+  "tag": "v0.57.0",
+  "commit": "d359dfb4d3f2abe24aa8b06a5bb6c8a141b104a4",
   "files": {
     "cli/compare.json": {
       "source": "schemas/cli/compare.json",
@@ -29,7 +29,7 @@
     },
     "cli/snapshot.json": {
       "source": "schemas/cli/snapshot.json",
-      "sha256": "b92348a1b4ee02f0a390ff07c6a5d1ce23127445473a39e42ba33321c15df9a9"
+      "sha256": "b46e1e82b8875f2de22a1df5f84f398b2a34b04c4dcbb4a38e3ccf4384e5b6e3"
     },
     "cli/whoami.json": {
       "source": "schemas/cli/whoami.json",
@@ -37,7 +37,7 @@
     },
     "defs.json": {
       "source": "schemas/defs.json",
-      "sha256": "f673676cf68da077a26f4adefd679e1d65837d3b5ead3a3bd72ca3cf161cff27"
+      "sha256": "16337eaf03291a3b4d811acc3be33515846a14df201901aacb07d5109bbf36de"
     },
     "golden/compare-github-ahead.json": {
       "source": "tests/golden/compare/github-ahead.json",
@@ -81,7 +81,7 @@
     },
     "golden/snapshot-github-open.json": {
       "source": "tests/golden/snapshot/github-open.json",
-      "sha256": "e7909235e3bbda5c151de3d2e75db1d4b394e7f7422f961acbe6991094b4f347"
+      "sha256": "8108ec18d88cd7accfdd85f218e464d34379aa4af0811ba444eb9ce2a7243bbe"
     },
     "golden/snapshot-gitlab-open.json": {
       "source": "tests/golden/gitlab/snapshot-open.json",

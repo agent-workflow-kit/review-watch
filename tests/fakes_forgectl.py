@@ -41,7 +41,7 @@ from typing import Any
 from tests.faketools import FAKEBIN, FakeTool, Toolbox
 
 FAKE_SCRIPT = FAKEBIN / "fake_forgectl.py"
-VERSION = "0.56.2"  # the forgectl release the schemas and the fake are pinned to
+VERSION = "0.57.0"  # the forgectl release the schemas and the fake are pinned to
 SHA = "3f8a1c0d5e7b9a2c4d6e8f0a1b3c5d7e9f0a1b2c"
 ME = "reviewer"
 ME_ID = "1001"
@@ -96,9 +96,15 @@ def request(login: str, state: str = "outstanding", **fields: Any) -> dict[str, 
 
 
 def review(
-    login: str, state: str = "commented", *, submitted_at: str = T0, commit_sha: str | None = SHA
+    login: str,
+    state: str = "commented",
+    *,
+    submitted_at: str = T0,
+    commit_sha: str | None = SHA,
+    minimized: bool = False,
 ) -> dict[str, Any]:
-    """A GitHub review object (``snapshot(reviews=[...])``)."""
+    """A GitHub review object (``snapshot(reviews=[...])``); ``minimized`` is forgectl 0.57's
+    ``isMinimized`` (the host hid the review)."""
     return {
         "id": f"gh:r:{re.sub('[^A-Za-z0-9]', '', login)}1",
         "author": {"login": login, "id": f"u-{login}", "is_bot": False},
@@ -106,6 +112,7 @@ def review(
         "commit_sha": commit_sha,
         "submitted_at": submitted_at,
         "body": "",
+        "minimized": minimized,
     }
 
 

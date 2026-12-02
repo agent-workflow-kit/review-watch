@@ -236,7 +236,7 @@ def test_a_fake_cannot_take_the_name_of_a_shell_env_or_interpreter(
 
 REVIEW_RUN_EXIT = {
     "usage": 2, "config_invalid": 2, "not_found": 10, "ambiguous": 21, "vetoed": 11,
-    "escalated": 13, "refused": 20, "failed": 12, "internal": 1,
+    "escalated": 13, "refused": 20, "failed": 12, "unavailable": 23, "internal": 1,
 }  # fmt: skip
 JOBSCTL_EXIT = {
     "usage": 2, "config_invalid": 2, "tui_missing": 2, "not_found": 10, "unknown_queue": 10,
@@ -267,6 +267,8 @@ def _error_fault(code: str, tool: str) -> dict[str, Any]:
     extra = {}
     if code == "refused":
         extra["reason"] = "not_open"
+    if code == "unavailable":
+        extra["reason"] = "store_absent"
     if code in ("vetoed", "escalated"):
         extra["hook"] = "pre-run"
     return fr.error(code, **extra)

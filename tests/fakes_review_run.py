@@ -52,7 +52,7 @@ from typing import Any
 from tests.faketools import FAKEBIN, FakeTool, Toolbox
 
 FAKE_SCRIPT = FAKEBIN / "fake_review_run.py"
-VERSION = "0.23.0"  # the review-run release the schemas and the fake are pinned to
+VERSION = "0.33.6"  # the review-run release the schemas and the fake are pinned to
 
 
 def _load() -> ModuleType:

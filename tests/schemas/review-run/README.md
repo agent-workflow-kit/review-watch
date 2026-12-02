@@ -1,7 +1,7 @@
 # Pinned review-run contract
 
 Copies of the sibling `review-run` repository's schemas and golden outputs, taken from the
-release tag `v0.23.0` (commit `cf38dfe3946fd4a381a6766d27154186c3bf3997`) with
+release tag `v0.33.6` (commit `b3a1a85d230779a493a0d509dc70ce5bb6c111c0`) with
 `git show <tag>:<path>`, never from a working tree. They are test data: nothing imports them at
 run time.
 

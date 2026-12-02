@@ -29,15 +29,16 @@ def res(outcome: Outcome = Outcome.EXITED, code: int | None = 0, out: str = "") 
 
 
 CASES = [
-    (res(out="forgectl 0.56.2\n"), K.OK, "0.56.2"),
-    (res(out="forgectl 0.56.0"), K.OK, "0.56.0"),
-    (res(out="forgectl 0.57.0\n"), K.WRONG_VERSION, "0.57.0"),
+    (res(out="forgectl 0.57.0\n"), K.OK, "0.57.0"),
+    (res(out="forgectl 0.57.3"), K.OK, "0.57.3"),
+    (res(out="forgectl 0.58.0\n"), K.WRONG_VERSION, "0.58.0"),
+    (res(out="forgectl 0.56.2\n"), K.WRONG_VERSION, "0.56.2"),
     (res(out="forgectl 1.56.2\n"), K.WRONG_VERSION, "1.56.2"),
-    (res(out="forgectl 0.56.2\nx\n"), K.UNPARSEABLE, None),
+    (res(out="forgectl 0.57.0\nx\n"), K.UNPARSEABLE, None),
     (res(out="nonsense"), K.UNPARSEABLE, None),
     (res(out=""), K.UNPARSEABLE, None),
     (res(out="forgectl 0.056.2\n"), K.UNPARSEABLE, None),
-    (res(code=2, out="forgectl 0.56.2\n"), K.NONZERO, None),
+    (res(code=2, out="forgectl 0.57.0\n"), K.NONZERO, None),
     (res(Outcome.NOT_FOUND, None), K.MISSING, None),
     (res(Outcome.TIMEOUT, None), K.TIMEOUT, None),
     (res(Outcome.OUTPUT_TOO_LARGE, None), K.OVER_CAP, None),

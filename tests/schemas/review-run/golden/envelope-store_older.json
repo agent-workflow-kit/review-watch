@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "unavailable",
+    "message": "closed message",
+    "reason": "store_older"
+  }
+}

@@ -1,4 +1,4 @@
-"""The fake review-run against review-run v0.23.0's behavior, item by item (review round 1)."""
+"""The fake review-run against review-run v0.33.6's behavior, item by item (review round 1)."""
 
 from __future__ import annotations
 

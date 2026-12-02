@@ -25,8 +25,8 @@ L3 (workflow). It works fully standalone at a terminal; Linux, WSL and macOS.
 | Tool | Needed for | Supported version |
 |---|---|---|
 | Python | review-watch itself | 3.12 or newer |
-| `forgectl` | listing review requests, PR facts, credentials (required) | 0.56.x |
-| `review-run` | running the reviews (required) | 0.23.x |
+| `forgectl` | listing review requests, PR facts, credentials (required) | 0.57.x |
+| `review-run` | running the reviews (required) | 0.33.x |
 | `pr-comment` | validating drafts and posting (required) | 0.39.x |
 | `jobsctl` | the review job queue (optional) | 0.36.x |
 | `gatectl` | policies for automatic posting (optional; without it nothing is automatic) | 0.34.x |

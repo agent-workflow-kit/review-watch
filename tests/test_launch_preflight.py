@@ -27,7 +27,7 @@ def raw(stdout: str, exit_code: int = 0) -> list:
     return [fr.fault(command="--version", raw={"stdout": stdout, "exit": exit_code})]
 
 
-@pytest.mark.parametrize("version", ["0.23.0", "0.23.1", "0.23.40"])
+@pytest.mark.parametrize("version", ["0.33.0", "0.33.6", "0.33.40"])
 def test_review_run_patches_of_the_pinned_minor_launch(
     tmp_path: Path, fake_tools: Toolbox, version: str
 ) -> None:
@@ -37,7 +37,7 @@ def test_review_run_patches_of_the_pinned_minor_launch(
     assert len(versions(e.rr)) == 1
 
 
-@pytest.mark.parametrize("version", ["0.22.9", "0.24.0", "1.0.0", "0.9.0", "0.22.99"])
+@pytest.mark.parametrize("version", ["0.23.0", "0.32.9", "0.34.0", "1.0.0", "0.9.0", "0.32.99"])
 def test_review_run_other_minor_blocks_without_running(
     tmp_path: Path, fake_tools: Toolbox, version: str
 ) -> None:
@@ -54,12 +54,12 @@ def test_review_run_other_minor_blocks_without_running(
 @pytest.mark.parametrize(
     ("stdout", "code"),
     [
-        ("", 0), ("review-run\n", 0), ("review-run 0.23\n", 0), ("review-run 0.23.0.1\n", 0),
-        ("forgectl 0.23.0\n", 0), ("review-run 0.23.0 extra\n", 0), ("review-run 00.23.0\n", 0),
-        ("review-run 0.23.0\nmore\n", 0), ("\x1b[31mreview-run 0.23.0\x1b[0m\n", 0),
-        ("review-run 0.23.0\x00\n", 0), ("review-run \xff0.23.0\n", 0),
-        ("review-run 0.23.9999999\n", 0), ("review-run " + "9" * 5000 + ".0.0\n", 0),
-        ("x" * 100_000, 0), ("review-run 0.23.0\n", 3), ("", 127),
+        ("", 0), ("review-run\n", 0), ("review-run 0.33\n", 0), ("review-run 0.33.6.1\n", 0),
+        ("forgectl 0.33.6\n", 0), ("review-run 0.33.6 extra\n", 0), ("review-run 00.33.6\n", 0),
+        ("review-run 0.33.6\nmore\n", 0), ("\x1b[31mreview-run 0.33.6\x1b[0m\n", 0),
+        ("review-run 0.33.6\x00\n", 0), ("review-run \xff0.33.6\n", 0),
+        ("review-run 0.33.9999999\n", 0), ("review-run " + "9" * 5000 + ".0.0\n", 0),
+        ("x" * 100_000, 0), ("review-run 0.33.6\n", 3), ("", 127),
     ],
 )  # fmt: skip
 def test_review_run_hostile_or_failed_version_blocks_closed(
@@ -197,7 +197,7 @@ def test_a_spawn_failed_probe_defers_and_is_not_cached(tmp_path: Path, fake_tool
 def test_the_probe_runs_once_per_launcher_and_the_failure_is_remembered(
     tmp_path: Path, fake_tools: Toolbox
 ) -> None:
-    e = make_env(tmp_path, fake_tools, rr=fr.world(version="0.24.0"))
+    e = make_env(tmp_path, fake_tools, rr=fr.world(version="0.34.0"))
     _, r1 = e.new_round()
     _, r2 = e.new_round(2)
     assert e.launcher.launch(r1).detail == "tool_too_old"
@@ -220,7 +220,7 @@ def test_success_is_cached_across_rounds(tmp_path: Path, fake_tools: Toolbox) ->
 
 
 def test_the_probe_only_calls_version(tmp_path: Path, fake_tools: Toolbox) -> None:
-    e = make_env(tmp_path, fake_tools, rr=fr.world(version="0.24.0"))
+    e = make_env(tmp_path, fake_tools, rr=fr.world(version="0.34.0"))
     _, rid = e.new_round()
     e.launcher.launch(rid)
     assert [c.argv[1:] for c in e.rr.calls] == [("--version",)]

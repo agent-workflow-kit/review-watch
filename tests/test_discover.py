@@ -86,10 +86,10 @@ def assert_mismatch(got: Any, host: str = GH) -> None:
 
 def test_check_forgectl_accepts_the_pinned_version(fake_tools: Toolbox) -> None:
     install(fake_tools, ff.world())
-    assert discover.check_forgectl(CMD) == "0.56.2"
+    assert discover.check_forgectl(CMD) == "0.57.0"
 
 
-@pytest.mark.parametrize("version", ["0.55.9", "0.57.0", "1.0.0", "0.9.0", "0.55.99"])
+@pytest.mark.parametrize("version", ["0.56.2", "0.58.0", "1.0.0", "0.9.0", "0.56.99"])
 def test_check_forgectl_refuses_other_versions_as_too_old(
     fake_tools: Toolbox, version: str
 ) -> None:
@@ -98,11 +98,11 @@ def test_check_forgectl_refuses_other_versions_as_too_old(
         discover.check_forgectl(CMD)
     assert exc.value.code == "tool_too_old"
     assert exc.value.details["found"] == version
-    assert exc.value.details["required"] == "0.56.x"
+    assert exc.value.details["required"] == "0.57.x"
     assert exc.value.details["tool"] == "forgectl"
 
 
-@pytest.mark.parametrize("version", ["0.56.0", "0.56.1", "0.56.40"])
+@pytest.mark.parametrize("version", ["0.57.0", "0.57.1", "0.57.40"])
 def test_check_forgectl_accepts_any_patch_of_the_pinned_minor(
     fake_tools: Toolbox, version: str
 ) -> None:
@@ -117,8 +117,8 @@ def test_check_forgectl_missing_tool(fake_tools: Toolbox) -> None:
 
 
 @pytest.mark.parametrize(
-    "text", ["", "forgectl\n", "forgectl 0.56\n", "forgectl 0.56.2.1\n", "tool 0.56.2\n",
-             "forgectl 0.56.2 extra\n", "forgectl 00.56.2\n", "forgectl 0.56.2\nmore\n"]
+    "text", ["", "forgectl\n", "forgectl 0.57\n", "forgectl 0.57.0.1\n", "tool 0.57.0\n",
+             "forgectl 0.57.0 extra\n", "forgectl 00.57.0\n", "forgectl 0.57.0\nmore\n"]
 )  # fmt: skip
 def test_check_forgectl_unparseable_version_is_a_contract_mismatch(
     fake_tools: Toolbox, text: str

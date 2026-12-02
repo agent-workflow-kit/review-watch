@@ -40,10 +40,12 @@ from .sanitize import GRAMMARS, MAX_REPO_ID_CHARS, LowerContractMismatch, valida
 
 TOOL: Final = "forgectl"
 # The forgectl release the pinned schemas and the fake are taken from. Any patch of its major and
-# minor is accepted (the patch releases share the schemas); another minor is tool_too_old.
-FORGECTL_PINNED: Final = (0, 56, 2)
+# minor is accepted (the patch releases share the schemas); another minor is tool_too_old (the
+# rule stays same-minor per tool: each 0.x minor can change schemas, so a new minor is adopted by
+# moving the pin after its schema diff is read).
+FORGECTL_PINNED: Final = (0, 57, 0)
 # The siblings the launch and post steps call, same rule (the preflight of the launch step).
-REVIEW_RUN_PINNED: Final = (0, 23, 0)
+REVIEW_RUN_PINNED: Final = (0, 33, 6)
 PR_COMMENT_PINNED: Final = (0, 39, 1)
 PINNED: Final = {
     "forgectl": FORGECTL_PINNED,

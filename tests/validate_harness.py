@@ -19,7 +19,7 @@ from review_watch import cli, cron, gateway
 from review_watch.gateway import Call, Outcome, Result
 from tests.fakecrontab import FakeCrontab
 
-VERSIONS = {"forgectl": "0.56.2", "review-run": "0.23.0", "pr-comment": "0.39.1"}
+VERSIONS = {"forgectl": "0.57.0", "review-run": "0.33.6", "pr-comment": "0.39.1"}
 TOOLS = ("forgectl", "review-run", "pr-comment", "gatectl", "jobsctl")
 
 Responder = Callable[[Call], Result]

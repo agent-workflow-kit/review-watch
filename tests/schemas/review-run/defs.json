@@ -160,6 +160,7 @@
         "unknown_host",
         "live",
         "not_escalated",
+        "run_terminal",
         "lower_refused"
       ],
       "description": "Exit 20 reasons; found before any run record exists or on a run in the wrong state."
@@ -170,6 +171,7 @@
         "unknown_host",
         "live",
         "not_escalated",
+        "run_terminal",
         "lower_refused",
         "tool_missing",
         "tool_too_old",
@@ -184,7 +186,10 @@
         "skill_not_found",
         "label_reserved",
         "too_many_labels",
-        "pr_too_long"
+        "pr_too_long",
+        "store_absent",
+        "store_older",
+        "store_newer"
       ]
     },
     "error_code": {
@@ -197,6 +202,7 @@
         "escalated",
         "refused",
         "failed",
+        "unavailable",
         "internal"
       ]
     },
@@ -217,6 +223,7 @@
         20,
         21,
         22,
+        23,
         130,
         143
       ]
@@ -475,6 +482,13 @@
             }
           ],
           "description": "SHA-256 of the sanitized output; null when it did not run."
+        },
+        "incomplete": {
+          "enum": [
+            "supervisor_lost",
+            "leaked"
+          ],
+          "description": "Optional, present only when the command's end is not a clean result: its supervisor ended without a final status, or descendants could not be ended (an unsandboxed command only). Then status is failed with neither an exit code nor a signal. Absent otherwise."
         }
       },
       "additionalProperties": false,
@@ -641,6 +655,26 @@
         },
         {
           "if": {
+            "required": [
+              "incomplete"
+            ]
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "failed"
+              },
+              "exit_code": {
+                "type": "null"
+              },
+              "signal": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
             "properties": {
               "status": {
                 "const": "failed"
@@ -675,12 +709,22 @@
                     "const": true
                   }
                 }
+              },
+              {
+                "properties": {
+                  "exit_code": {
+                    "type": "null"
+                  },
+                  "signal": {
+                    "type": "null"
+                  }
+                }
               }
             ]
           }
         }
       ],
-      "description": "The code-run step's summary. status failed means a non-zero exit, a signal or a timeout; timed_out and truncated are independent booleans. The output itself is stored in the run directory, not here."
+      "description": "The code-run step's summary. status failed means a non-zero exit, a signal, a timeout or, with neither an exit code nor a signal, a supervisor that was lost or descendants that could not be ended (an unsandboxed command only); timed_out and truncated are independent booleans. The output itself is stored in the run directory, not here."
     },
     "pr_facts": {
       "type": "object",
@@ -845,7 +889,9 @@
         "agent_unknown",
         "agent_mismatch",
         "tools_unexpected",
-        "tools_unchecked"
+        "tools_unchecked",
+        "comments_unavailable",
+        "comments_incomplete"
       ],
       "description": "Closed list of run-level warning codes."
     },
@@ -1251,6 +1297,10 @@
         "created_at": {
           "$ref": "#/$defs/ts"
         },
+        "updated_at": {
+          "$ref": "#/$defs/ts",
+          "description": "When the stored row last changed: created_at at creation, then strictly later after every write to the row (also teardown and warnings of a terminal run); never earlier than created_at, escalated_at or finished_at. A run stored before schema version 3 and not written since shows the latest of created_at, escalated_at, cancel_requested_at and finished_at."
+        },
         "escalated_at": {
           "oneOf": [
             {
@@ -1352,6 +1402,7 @@
         "anchor",
         "head_sha",
         "created_at",
+        "updated_at",
         "escalated_at",
         "cancel_requested_at",
         "finished_at",
@@ -2009,14 +2060,14 @@
               "type": "null"
             }
           ],
-          "description": "Required with code refused (a refusal reason; lower_refused for a sibling's refusal). Also the no-run failures (code failed: tool_missing, tool_too_old, no_tmux, wait_timeout, schema_newer, state_unsafe, lower_failed) and the usage reasons (code usage: previous_mismatch, previous_not_done, skill_not_found, label_reserved, too_many_labels, pr_too_long)."
+          "description": "Required with code refused (a refusal reason; lower_refused for a sibling's refusal). Also the no-run failures (code failed: tool_missing, tool_too_old, no_tmux, wait_timeout, schema_newer, state_unsafe, lower_failed) and the usage reasons (code usage: previous_mismatch, previous_not_done, skill_not_found, label_reserved, too_many_labels, pr_too_long). The unavailable code (exit 23, list --read-only only) always has one of store_absent, store_older, store_newer."
         },
         "details": {
           "type": [
             "object",
             "null"
           ],
-          "description": "Closed codes, ids and counts only (for example the tool name and its install command, the matching run ids of an ambiguous prefix)."
+          "description": "Closed codes, ids and counts only (for example the tool name and its install command, the matching run ids of an ambiguous prefix; for cron, kind: malformed_crontab or unsafe_value)."
         },
         "tool": {
           "enum": [
@@ -2178,6 +2229,32 @@
                   "too_many_labels",
                   "pr_too_long",
                   null
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "store_absent",
+                  "store_older",
+                  "store_newer"
                 ]
               }
             }

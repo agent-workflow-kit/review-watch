@@ -231,6 +231,38 @@ def test_list_reproduces_the_real_goldens(fake_tools: Toolbox) -> None:
     assert json.loads(call("--json", "list", "--limit", "2").stdout) == cut
 
 
+def test_list_pages_by_cursor_like_the_real_golden(fake_tools: Toolbox) -> None:
+    first = golden("list-cursor-first-page")
+    rest = fr.run("rr-aaaaaaaa", created_at="2026-01-01T12:00:00.000Z")
+    fr.install(fake_tools, fr.world([*first["runs"], rest]))
+    assert json.loads(call("--json", "list", "--limit", "2").stdout) == first
+    cursor = first["next_cursor"]
+    second = json.loads(call("--json", "list", "--limit", "2", "--cursor", cursor).stdout)
+    assert [r["run_id"] for r in second["runs"]] == ["rr-aaaaaaaa"]
+    assert second["truncated"] is False and second["next_cursor"] is None
+    assert_valid(second, "review-run", "cli/list")
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    ["", "rr-aaaaaaaa", "2026-13-01T00:00:00.000Z,rr-aaaaaaaa", "2026-01-01T12:00:00.000Z,x"],
+)
+def test_list_refuses_a_malformed_cursor(fake_tools: Toolbox, cursor: str) -> None:
+    fr.install(fake_tools, fr.world([fr.run()]))
+    result = call("--json", "list", "--cursor", cursor)
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["error"]["code"] == "usage"
+
+
+def test_a_cancelled_or_finished_run_has_an_updated_at_after_its_end() -> None:
+    running = fr.run(state="running")
+    assert running["updated_at"] == running["created_at"]
+    done = fr.run(state="done")
+    assert done["updated_at"] > done["finished_at"]
+    canceled = fr.run(state="failed", reason="canceled")
+    assert canceled["updated_at"] > canceled["finished_at"]
+
+
 # --- every document the fake prints validates ---------------------------------------------------
 
 

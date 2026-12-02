@@ -501,7 +501,7 @@ def test_a_closed_pull_request_is_not_open_and_closes_the_item(w: PEnv) -> None:
 
 
 def test_a_forgectl_failure_is_lower_failed_and_changes_nothing(w: PEnv) -> None:
-    w.forge.set_scenario({"version": "0.56.2", "hosts": {}, "prs": [], "files": {}, "faults": []})
+    w.forge.set_scenario({"version": "0.57.0", "hosts": {}, "prs": [], "files": {}, "faults": []})
     code, out = w.accept("--yes")
     assert code == 12 and out["error"]["lower_tool"] == "forgectl"
     assert w.row()["state"] == "drafted" and not w.review_calls()
