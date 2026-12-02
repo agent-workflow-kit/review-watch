@@ -243,6 +243,22 @@ def test_list_pages_by_cursor_like_the_real_golden(fake_tools: Toolbox) -> None:
     assert_valid(second, "review-run", "cli/list")
 
 
+def test_list_pages_across_runs_sharing_a_created_at(fake_tools: Toolbox) -> None:
+    same = "2026-01-01T12:00:05.000Z"
+    ids = ["rr-bbbbbbbc", "rr-bbbbbbbd", "rr-bbbbbbbe", "rr-bbbbbbbf"]
+    older = fr.run("rr-aaaaaaa2", created_at="2026-01-01T12:00:00.000Z")
+    fr.install(fake_tools, fr.world([older, *(fr.run(i, created_at=same) for i in reversed(ids))]))
+    seen: list[str] = []
+    args = ["--json", "list", "--limit", "2"]
+    for _ in range(5):
+        page = json.loads(call(*args).stdout)
+        seen += [r["run_id"] for r in page["runs"]]
+        if not page["truncated"]:
+            break
+        args = ["--json", "list", "--limit", "2", "--cursor", page["next_cursor"]]
+    assert seen == [*ids, "rr-aaaaaaa2"]  # created_at desc, then run_id; none skipped or repeated
+
+
 @pytest.mark.parametrize(
     "cursor",
     ["", "rr-aaaaaaaa", "2026-13-01T00:00:00.000Z,rr-aaaaaaaa", "2026-01-01T12:00:00.000Z,x"],

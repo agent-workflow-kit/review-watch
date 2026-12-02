@@ -389,6 +389,7 @@ _AUDIT = ("--actor", "--decision-id")
 COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "run": ("--no-wait", "--override-escalation", "--dry-run"),
     "resume": ("--no-wait",),
+    "list": ("--read-only",),  # accepted by the parser, then refused as not modeled
     "show": ("--no-refresh", "--draft"),
     "cancel": ("--dry-run",),
     "reconcile": ("--dry-run",),
@@ -822,6 +823,23 @@ def read_answer(args: Args, run: fakecommon.FakeRun) -> str:
     return text
 
 
+def after_every_stamp(obj: dict[str, Any], *extra: str) -> str:
+    """One millisecond past the latest stamp of the row (updated_at included): the real
+    ``updated_at`` strictly increases with every write to the row."""
+    moments = []
+    for key in ("created_at", "escalated_at", "cancel_requested_at", "finished_at", "updated_at"):
+        try:
+            text = obj.get(key)
+            moment = parse_ts(text) if text else None
+        except ValueError:
+            continue
+        if moment is not None and moment.tzinfo is not None:
+            moments.append(moment)
+    for text in extra:
+        moments.append(parse_ts(text))
+    return timestamp(max(moments) + timedelta(milliseconds=1))
+
+
 def cmd_resume(
     world: World, args: Args, fault: dict[str, Any] | None, target: dict[str, Any]
 ) -> tuple[str, int]:
@@ -841,6 +859,7 @@ def cmd_resume(
         for k in ("run_id", "pr", "labels", "previous_run", "head_sha", "mode", "skill",
                   "created_at")
     }  # fmt: skip
+    changes.setdefault("updated_at", after_every_stamp(target))
     rebuilt = build_run(**{**fields, "agent": True, **changes})
     world.store(rebuilt)
     return finish_run(rebuilt, args, "resume", fault)
@@ -958,7 +977,12 @@ def cmd_cancel(
     if action is not None and not dry:
         if fault is not None and fault.get("cancel_pending"):
             # the runner outlived cancel's wait: the request is recorded, the row stays running
-            obj = {**target, "cancel_requested_at": timestamp(world.now)}
+            asked = timestamp(world.now)
+            obj = {
+                **target,
+                "cancel_requested_at": asked,
+                "updated_at": after_every_stamp(target, asked),
+            }
             changed = False
         else:
             obj = canceled(world, target)
@@ -1177,6 +1201,8 @@ def run_main(argv: list[str]) -> int:
         run.record(command=cmd, **facts, **extra)
         if cmd not in MODELED or (cmd == "run" and "--dry-run" in args.flags):
             return not_modeled(f"command {cmd}" + (" --dry-run" if cmd == "run" else ""))
+        if cmd == "list" and "--read-only" in args.flags:
+            return not_modeled("command list --read-only")
         if scenario.get("print_env") and cmd in ("run", "resume"):
             fakecommon.write_text(
                 sys.stderr, f"fake review-run: env {json.dumps(env_snapshot())}\n"

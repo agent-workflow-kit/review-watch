@@ -275,6 +275,35 @@ def test_a_hostile_version_line_is_bounded_and_sanitized(world: World) -> None:
     assert code == 12 and len(text) < 2000 and "\x1b" not in text and "\u202e" not in text
 
 
+@pytest.mark.parametrize(
+    ("tool", "line"),
+    [
+        ("forgectl", "forgectl 0.57.5\n"),
+        ("review-run", "review-run 0.33.0\n"),
+        ("review-run", "review-run 0.33.6\n"),
+    ],
+)
+def test_the_accepted_minors_validate(world: World, tool: str, line: str) -> None:
+    world.backend.version[tool] = line
+    code, doc, _ = world.validate()
+    assert code == 0, doc
+
+
+@pytest.mark.parametrize(
+    ("tool", "line"),
+    [
+        ("forgectl", "forgectl 0.56.2\n"),
+        ("forgectl", "forgectl 0.58.0\n"),
+        ("review-run", "review-run 0.23.0\n"),
+        ("review-run", "review-run 0.34.0\n"),
+    ],
+)
+def test_the_refused_minors_fail_tool_too_old(world: World, tool: str, line: str) -> None:
+    world.backend.version[tool] = line
+    code, doc, _ = world.validate()
+    assert code == 12 and doc["error"]["code"] == "tool_too_old", doc
+
+
 def test_a_patch_other_than_the_pinned_one_is_accepted(world: World) -> None:
     world.backend.version["pr-comment"] = "pr-comment 0.39.9\n"
     code, doc, _ = world.validate()
