@@ -1245,10 +1245,12 @@ def _has_arithmetic_margin(moment: datetime) -> bool:
     try:
         utc = moment.astimezone(UTC)
         margin = timedelta(days=_ARITHMETIC_MARGIN_DAYS)
-        later, earlier = utc + margin, utc - margin
+        # Evaluated only for the OverflowError they raise at the calendar's edge.
+        _ = utc + margin
+        _ = utc - margin
     except (OverflowError, ValueError):
         return False
-    return earlier < utc < later
+    return True
 
 
 @dataclass(frozen=True)
