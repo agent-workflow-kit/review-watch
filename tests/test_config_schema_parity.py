@@ -529,8 +529,6 @@ NEWLINE_FIELDS: list[tuple[tuple[str, ...], str]] = [
     (("review", "skill"), "review"),
     (("repos", "a.example.com/o/r", "review", "skill"), "review"),
     (("tiers", "sensitive_globs"), "docs/**"),
-    (("auto_post", "policy"), "review-post"),
-    (("auto_approve", "policy"), "review-approve"),
 ]
 
 
@@ -548,6 +546,18 @@ def test_trailing_newline_is_refused_by_schema_and_loader(
     (tmp_path / "bad").mkdir()
     both(tmp_path / "ok", _newline_doc(path, value), True)
     both(tmp_path / "bad", _newline_doc(path, value + "\n"), False)
+
+
+@pytest.mark.parametrize("section", ["auto_post", "auto_approve"])
+def test_policy_name_trailing_newline_is_a_documented_schema_gap(
+    tmp_path: Path, section: str
+) -> None:
+    # Documented gap: $defs/policy_name is pinned to gatectl's literal pattern (docs/interface.md,
+    # tests/test_prose_schema.py), which ends in `$`, so the schema accepts a trailing newline.
+    # The loader still refuses it.
+    doc = doc_with(("repos", "a.example.com/o/r", section, "policy"), "review-post\n")
+    assert schema_ok(doc) is True
+    assert loader_ok(tmp_path, doc) is False
 
 
 def test_pass_env_trailing_newline_is_refused_by_schema_and_loader(tmp_path: Path) -> None:
