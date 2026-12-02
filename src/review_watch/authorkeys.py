@@ -32,3 +32,12 @@ def valid_host(host: object) -> bool:
 def valid_id(account_id: object) -> bool:
     """An account id that can be the id part of a key (exact: no folding, no trimming)."""
     return type(account_id) is str and KEY_ID.fullmatch(account_id) is not None
+
+
+def is_account_key(key: object) -> bool:
+    """A ``<host>:<account id>`` key: the grammar and the schema's 300-character cap."""
+    return (
+        type(key) is str
+        and len(key) <= MAX_ACCOUNT_KEY_CHARS
+        and ACCOUNT_KEY.fullmatch(key) is not None
+    )

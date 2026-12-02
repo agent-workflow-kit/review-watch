@@ -173,12 +173,23 @@ _ACCOUNT_ID = GRAMMARS["account_id"]
 _QUEUE = GRAMMARS["queue"]
 _SKILL = GRAMMARS["skill"]
 _ACTOR_NAME = GRAMMARS["me_name"]
-_CRON = re.compile(r"[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}")
-# todo(#107): tighten cron.schedule validation to the field grammar cron.valid_schedule enforces
-# (month and day names only in fields 4 and 5); `cron install` already refuses the rest.
-CRON_SCHEDULE = _CRON  # the one grammar for cron.schedule, --schedule and the block parser
+_MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+_DAYS = "sun|mon|tue|wed|thu|fri|sat"
+
+
+def _cron_field(names: str | None) -> str:
+    value = "[0-9]+" if names is None else f"(?:[0-9]+|{names})"
+    element = rf"(?:\*|{value}(?:-{value})?)(?:/[0-9]+)?"
+    return rf"{element}(?:,{element})*"
+
+
+# Five fields; month names only in field 4 and day names only in field 5 (case-insensitive).
+# schemas/config.json cron.schedule is this grammar with each letter spelled as a class.
+CRON_SCHEDULE = re.compile(  # the one grammar for cron.schedule, --schedule and the block parser
+    " ".join(_cron_field(n) for n in (None, None, None, _MONTHS, _DAYS)),
+    re.IGNORECASE | re.ASCII,  # ASCII: U+017F, U+0130 and U+0131 must not fold to s, i
+)
 _TZ = re.compile(r"[A-Za-z0-9._/+-]{1,64}")
-# todo(#107): defs.json duration allows any number of digits; the loader caps them at 9.
 _DURATION = re.compile(r"([0-9]{1,9})(ms|s|m|h|d)")
 # schemas/config.json gate.timeout and poll.deadline patterns, verbatim.
 _GATE_TIMEOUT = re.compile(r"(?:[1-9]|[1-9][0-9]|[1-5][0-9]{2}|600)s|(?:[1-9]|10)m")
@@ -290,8 +301,6 @@ def _repo_id(value: str) -> str:
     return value
 
 
-# todo(#107): the schema must cap hosts at 253 name characters with a port of 1 to 65535, and repo
-# ids at 512 characters (the loader enforces both; defs.json host and repo_id have no caps).
 Host = Annotated[str, AfterValidator(_host)]
 RepoId = Annotated[str, AfterValidator(_repo_id)]
 Glob = Annotated[str, AfterValidator(validate_glob)]
@@ -340,8 +349,6 @@ def _refuse(message: str) -> Callable[[Any], Any]:
 
 
 class Me(_Model):
-    # todo(#107): the schema must allow name: null (the loader fills the OS username) and cap the
-    # name at 64 characters of A-Za-z0-9._@- (the loader's actor grammar; the schema says 128).
     name: (
         Annotated[str, AfterValidator(_matcher(_ACTOR_NAME, "1 to 64 of A-Za-z0-9._@-"))] | None
     ) = None
@@ -495,15 +502,15 @@ class Cron(_Model):
     schedule: Annotated[
         str,
         Field(max_length=128),
-        AfterValidator(_matcher(_CRON, "five fields of [0-9*/,-] or month and day names")),
+        AfterValidator(
+            _matcher(CRON_SCHEDULE, "five cron fields; month and day names only in fields 4 and 5")
+        ),
     ] = "*/5 * * * *"
     env_file: (
         Annotated[str, Field(min_length=1, max_length=4096), AfterValidator(_env_file)] | None
     ) = None
 
 
-# todo(#107): the schema's hook timeout takes any duration; the loader requires more than 0 and at
-# most 600 seconds (a zero must be the string "0" and is refused), and integer 1 to 600.
 def _hook_timeout(value: Any) -> Any:
     if isinstance(value, bool):
         raise ValueError("must be an integer of seconds (1 to 600) or a duration")
@@ -592,8 +599,6 @@ class Templates(_Model):
 
 # Per-repo overrides. A key that exists only globally is declared as a placeholder that always
 # refuses, so the error names the key instead of saying "unknown key".
-# todo(#107): a null per-repo value means "inherit" in the loader (review.skill null overrides);
-# the schema must allow null for every per-repo key except review.skill's special meaning.
 
 
 class RepoTiers(_Model):
@@ -604,6 +609,14 @@ class RepoTiers(_Model):
     trusted_authors: Any = None
 
     _trusted_refused = field_validator("trusted_authors")(_refuse("is global only"))
+
+    @field_validator("allow_forks", mode="before")
+    @classmethod
+    def _bool_only(cls, value: object) -> object:
+        # Literal[False] compares by equality, so 0 would pass; the schema allows only false.
+        if value is not None and type(value) is not bool:
+            raise ValueError("must be false or null")
+        return value
 
 
 class RepoAutoPost(_Model):

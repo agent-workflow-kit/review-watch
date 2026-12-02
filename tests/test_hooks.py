@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from review_watch import hooks
+from review_watch import hooks, sanitize
 from review_watch import items as it
 from review_watch import leases as lz
 from review_watch import rounds as rz
@@ -1205,8 +1205,8 @@ def test_constants_equal_the_schemas() -> None:
     details = schema_helpers.load_schema("hooks/post-attention")["properties"]["details"]
     assert tuple(details["properties"]["kind"]["oneOf"][0]["enum"]) == hooks._KINDS
     assert tuple(details["properties"]["code"]["oneOf"][0]["enum"]) == hooks._CODES
-    for name, regex in (("repo_id", hooks._REPO_RE), ("pr", hooks._PR_RE)):
-        assert defs[name]["pattern"] == f"^{regex.pattern}$"
+    assert defs["pr"]["pattern"] == f"^{hooks._PR_RE.pattern}(?![\\s\\S])"
+    assert defs["repo_id"]["pattern"] == f"^{sanitize.GRAMMARS['repo_id'].pattern}(?![\\s\\S])"
     assert defs["sha"]["pattern"] == f"^{hooks._SHA_RE.pattern}$"
     assert defs["draft_id"]["pattern"] == f"^{hooks._DRAFT_RE.pattern}$"
     assert defs["actor"]["pattern"] == f"^{hooks._ACTOR_RE.pattern}$"

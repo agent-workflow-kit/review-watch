@@ -219,8 +219,10 @@ SCHEMA_NAMES = {
 @pytest.mark.parametrize(("kind", "name"), sorted(SCHEMA_NAMES.items()))
 def test_patterns_match_defs_json(kind: str, name: str) -> None:
     pattern = DEFS[name]["pattern"]
-    assert pattern.startswith("^") and pattern.endswith("$")
-    assert s.GRAMMARS[kind].pattern == pattern[1:-1]
+    assert pattern.startswith("^")
+    end = "(?![\\s\\S])" if pattern.endswith("(?![\\s\\S])") else "$"
+    assert pattern.endswith(end)
+    assert s.GRAMMARS[kind].pattern == pattern[1 : -len(end)]
 
 
 def test_login_grammar_matches_defs_json() -> None:
@@ -316,9 +318,12 @@ def test_mismatch_attributes_hold_no_raw_text() -> None:
     assert len(err.field) < 600
 
 
-def test_host_cap_is_a_flat_defensive_bound() -> None:
-    assert s.is_valid_id("host", "a" * 261)
-    assert not s.is_valid_id("host", "a" * 262)
+def test_host_applies_the_schema_limits() -> None:
+    assert s.is_valid_id("host", "a" * 253)
+    assert s.is_valid_id("host", "a" * 253 + ":65535")
+    assert not s.is_valid_id("host", "a" * 254)
+    assert not s.is_valid_id("host", "a" * 253 + ":65536")
+    assert not s.is_valid_id("host", "a.example:0")
 
 
 def test_none_is_never_a_valid_id() -> None:
@@ -361,7 +366,8 @@ def test_queue_grammar_matches_config_schema() -> None:
         for v in _walk(_CONFIG_SCHEMA)
         if isinstance(v, dict) and v.get("default") == "reviews" and "pattern" in v
     )
-    assert s.GRAMMARS["queue"].pattern == node["pattern"][1:-1]
+    assert node["pattern"].startswith("^") and node["pattern"].endswith("(?![\\s\\S])")
+    assert s.GRAMMARS["queue"].pattern == node["pattern"][1 : -len("(?![\\s\\S])")]
 
 
 def test_me_name_grammar_matches_defs_json_actor_name() -> None:

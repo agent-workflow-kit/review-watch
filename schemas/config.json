@@ -38,10 +38,14 @@
       "type": "object",
       "properties": {
         "name": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
-          "maxLength": 128,
-          "description": "The actor name; defaults to the OS username."
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._@-]+(?![\\s\\S])",
+          "description": "The actor name, 1 to 64 of A-Za-z0-9._@-; null (the default) is the OS username."
         }
       },
       "additionalProperties": false
@@ -91,14 +95,14 @@
         },
         "queue": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9._-]{1,64}$",
+          "pattern": "^[A-Za-z0-9._-]{1,64}(?![\\s\\S])",
           "default": "reviews"
         },
         "pass_env": {
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}(?![\\s\\S])"
           },
           "uniqueItems": true,
           "default": []
@@ -114,7 +118,7 @@
             "string",
             "null"
           ],
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])",
           "default": null
         },
         "previous": {
@@ -304,7 +308,7 @@
       "properties": {
         "timeout": {
           "type": "string",
-          "pattern": "^(?:[1-9]|[1-9][0-9]|[1-5][0-9]{2}|600)s$|^(?:[1-9]|10)m$",
+          "pattern": "^(?:[1-9]|[1-9][0-9]|[1-5][0-9]{2}|600)s(?![\\s\\S])|^(?:[1-9]|10)m(?![\\s\\S])",
           "default": "60s",
           "description": "A duration of 1 s to 600 s, passed to gatectl in whole seconds."
         }
@@ -329,7 +333,7 @@
             "string",
             "null"
           ],
-          "pattern": "^[A-Za-z0-9._/+-]{1,64}$",
+          "pattern": "^[A-Za-z0-9._/+-]{1,64}(?![\\s\\S])",
           "default": null,
           "description": "An IANA zone name; null is the machine's local zone."
         }
@@ -358,7 +362,7 @@
         "deadline": {
           "type": "string",
           "default": "20m",
-          "pattern": "^(?:(?:[5-9]|[1-9][0-9]|1[01][0-9]|120)m|[12]h|(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s)$",
+          "pattern": "^(?:(?:[5-9]|[1-9][0-9]|1[01][0-9]|120)m|[12]h|(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s)(?![\\s\\S])",
           "description": "The whole-cycle deadline, 5 m to 2 h."
         }
       },
@@ -376,19 +380,19 @@
         "window": {
           "type": "string",
           "default": "14d",
-          "pattern": "^(?:[1-9]|[1-8][0-9]|90)d$",
+          "pattern": "^(?:[1-9]|[1-8][0-9]|90)d(?![\\s\\S])",
           "description": "1 d to 90 d, as Nd: a revert must merge within this time after the reviewed PR."
         },
         "settle": {
           "type": "string",
           "default": "1d",
-          "pattern": "^(?:0|(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d)$",
+          "pattern": "^(?:0|(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d)(?![\\s\\S])",
           "description": "0 or up to 7 d: how long a revert must have been merged before anything is filed."
         },
         "interval": {
           "type": "string",
           "default": "6h",
-          "pattern": "^(?:(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d)$",
+          "pattern": "^(?:(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d)(?![\\s\\S])",
           "description": "1 h to 7 d: the time between two checks of one PR."
         },
         "max_checks": {
@@ -420,10 +424,10 @@
       "properties": {
         "schedule": {
           "type": "string",
-          "pattern": "^[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}$",
+          "pattern": "^(?:\\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?(?:,(?:\\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?)* (?:\\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?(?:,(?:\\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?)* (?:\\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?(?:,(?:\\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?)* (?:\\*|(?:[0-9]+|(?:[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc]))(?:-(?:[0-9]+|(?:[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc])))?)(?:/[0-9]+)?(?:,(?:\\*|(?:[0-9]+|(?:[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc]))(?:-(?:[0-9]+|(?:[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc])))?)(?:/[0-9]+)?)* (?:\\*|(?:[0-9]+|(?:[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt]))(?:-(?:[0-9]+|(?:[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])))?)(?:/[0-9]+)?(?:,(?:\\*|(?:[0-9]+|(?:[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt]))(?:-(?:[0-9]+|(?:[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])))?)(?:/[0-9]+)?)*(?![\\s\\S])",
           "maxLength": 128,
           "default": "*/5 * * * *",
-          "description": "Five fields of [0-9*/,-] or month and day names."
+          "description": "Five cron fields of numbers, ranges, steps and lists; month names (jan-dec) only in field 4 and day names (sun-sat) only in field 5, case-insensitive."
         },
         "env_file": {
           "type": [
@@ -518,18 +522,8 @@
                 "maxLength": 4096
               },
               "timeout": {
-                "oneOf": [
-                  {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 600
-                  },
-                  {
-                    "$ref": "#/$defs/duration"
-                  }
-                ],
-                "default": 30,
-                "description": "A duration; a bare integer means seconds (1 to 600)."
+                "$ref": "#/$defs/hook_timeout",
+                "default": 30
               },
               "async": {
                 "type": "boolean"
@@ -552,18 +546,8 @@
                 "maxLength": 4096
               },
               "timeout": {
-                "oneOf": [
-                  {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 600
-                  },
-                  {
-                    "$ref": "#/$defs/duration"
-                  }
-                ],
-                "default": 30,
-                "description": "A duration; a bare integer means seconds (1 to 600)."
+                "$ref": "#/$defs/hook_timeout",
+                "default": 30
               },
               "async": {
                 "type": "boolean"
@@ -586,18 +570,8 @@
                 "maxLength": 4096
               },
               "timeout": {
-                "oneOf": [
-                  {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 600
-                  },
-                  {
-                    "$ref": "#/$defs/duration"
-                  }
-                ],
-                "default": 30,
-                "description": "A duration; a bare integer means seconds (1 to 600)."
+                "$ref": "#/$defs/hook_timeout",
+                "default": 30
               },
               "async": {
                 "type": "boolean"
@@ -620,18 +594,8 @@
                 "maxLength": 4096
               },
               "timeout": {
-                "oneOf": [
-                  {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 600
-                  },
-                  {
-                    "$ref": "#/$defs/duration"
-                  }
-                ],
-                "default": 30,
-                "description": "A duration; a bare integer means seconds (1 to 600)."
+                "$ref": "#/$defs/hook_timeout",
+                "default": 30
               },
               "async": {
                 "type": "boolean"
@@ -677,29 +641,44 @@
     "repos": {
       "type": "object",
       "patternProperties": {
-        "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+$": {
+        "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+(?![\\s\\S])": {
           "type": "object",
           "properties": {
             "max_rounds": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "minimum": 1,
               "maximum": 1000
             },
             "max_attempts": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "minimum": 1,
               "maximum": 20
             },
             "max_concurrent": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "minimum": 1,
               "maximum": 64
             },
             "tiers": {
-              "type": "object",
+              "type": [
+                "object",
+                "null"
+              ],
               "properties": {
                 "lines": {
-                  "type": "array",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
                   "prefixItems": [
                     {
                       "type": "integer",
@@ -721,7 +700,10 @@
                   "description": "[medium, high] changed-line thresholds; a per-repo value may only be lower elementwise (loader check)."
                 },
                 "files": {
-                  "type": "array",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
                   "prefixItems": [
                     {
                       "type": "integer",
@@ -743,7 +725,10 @@
                   "description": "[medium, high] changed-file thresholds; a per-repo value may only be lower elementwise (loader check)."
                 },
                 "sensitive_globs": {
-                  "type": "array",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
                   "items": {
                     "$ref": "#/$defs/glob"
                   },
@@ -752,8 +737,11 @@
                   "description": "Paths that make a round at least tier 2; per-repo values add."
                 },
                 "allow_forks": {
-                  "const": false,
-                  "description": "A per-repo value may only be false."
+                  "description": "A per-repo value may only be false.",
+                  "enum": [
+                    false,
+                    null
+                  ]
                 }
               },
               "additionalProperties": false
@@ -763,7 +751,8 @@
                 0,
                 1,
                 2,
-                3
+                3,
+                null
               ]
             },
             "max_approve_tier": {
@@ -771,43 +760,76 @@
                 0,
                 1,
                 2,
-                3
+                3,
+                null
               ]
             },
             "off_limits": {
-              "type": "array",
+              "type": [
+                "array",
+                "null"
+              ],
               "items": {
                 "$ref": "#/$defs/glob"
               },
               "uniqueItems": true
             },
             "auto_post": {
-              "type": "object",
+              "type": [
+                "object",
+                "null"
+              ],
               "properties": {
                 "enabled": {
-                  "type": "boolean",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
                   "default": false
                 },
                 "policy": {
-                  "$ref": "#/$defs/policy_name",
-                  "default": "review-post"
+                  "default": "review-post",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/policy_name"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "additionalProperties": false
             },
             "auto_approve": {
-              "type": "object",
+              "type": [
+                "object",
+                "null"
+              ],
               "properties": {
                 "enabled": {
-                  "type": "boolean",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
                   "default": false
                 },
                 "policy": {
-                  "$ref": "#/$defs/policy_name",
-                  "default": "review-approve"
+                  "default": "review-approve",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/policy_name"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "paths": {
-                  "type": "array",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
                   "items": {
                     "allOf": [
                       {
@@ -826,14 +848,17 @@
               "additionalProperties": false
             },
             "review": {
-              "type": "object",
+              "type": [
+                "object",
+                "null"
+              ],
               "properties": {
                 "skill": {
                   "type": [
                     "string",
                     "null"
                   ],
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\\s\\S])"
                 }
               },
               "additionalProperties": false
@@ -843,7 +868,11 @@
         }
       },
       "additionalProperties": false,
-      "default": {}
+      "default": {},
+      "propertyNames": {
+        "$ref": "#/$defs/repo_id"
+      },
+      "description": "Per-repo overrides keyed by repo id. A null value inherits the global setting (review.skill: null means no skill)."
     }
   },
   "required": [
@@ -853,26 +882,31 @@
   "$defs": {
     "host": {
       "type": "string",
-      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?$",
-      "description": "Lowercase host, optional :port."
+      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?![\\s\\S])",
+      "description": "Lowercase host, optional :port. The name is at most 253 characters and the port 1 to 65535.",
+      "allOf": [
+        {
+          "pattern": "^[^:]{1,253}(?::0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?![\\s\\S])"
+        }
+      ]
     },
     "duration": {
       "type": "string",
-      "pattern": "^(?:0|[0-9]+(?:ms|s|m|h|d))$",
-      "description": "0 or an integer and a unit (ms, s, m, h, d)."
+      "pattern": "^(?:0|[0-9]{1,9}(?:ms|s|m|h|d))(?![\\s\\S])",
+      "description": "0 or an integer of at most 9 digits and a unit (ms, s, m, h, d)."
     },
     "glob": {
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "pattern": "^(?!/)(?!.*/$)(?!.*//)(?!(?:.*/)?\\.\\.?(?:/|$))(?!.*[^/]\\*\\*)(?!.*\\*\\*[^/])(?!.*(?:^|/)(?:[^/*]*\\*){4})(?!(?:.*?(?:^|/)\\*\\*(?:/|$)){4})[A-Za-z0-9._*?/:@+-]+$",
+      "pattern": "^(?!/)(?!.*/$)(?!.*//)(?!(?:.*/)?\\.\\.?(?:/|$))(?!.*[^/]\\*\\*)(?!.*\\*\\*[^/])(?!.*(?:^|/)(?:[^/*]*\\*){4})(?!(?:.*?(?:^|/)\\*\\*(?:/|$)){4})[A-Za-z0-9._*?/:@+-]+(?![\\s\\S])",
       "description": "A repo-id or path glob (Path matching in docs/interface.md): * and ? match within a segment, a ** segment matches zero or more whole segments. Validated at load: no empty segment, no leading slash, no . or .. segment, ** only as a whole segment, at most three * in a segment and three ** in a pattern, at most 256 characters."
     },
     "login": {
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "pattern": "^[A-Za-z0-9._@-]+$",
+      "pattern": "^[A-Za-z0-9._@-]+(?![\\s\\S])",
       "description": "An account login."
     },
     "policy_name": {
@@ -931,6 +965,37 @@
       "minLength": 1,
       "maxLength": 1024,
       "description": "Literal text with {{field}} tokens; 1 to 1024 characters (loader checks the tokens and characters)."
+    },
+    "repo_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+(?![\\s\\S])",
+      "description": "host/<full project path>; at most 512 characters, the host as for host.",
+      "maxLength": 512,
+      "allOf": [
+        {
+          "pattern": "^[^:/]{1,253}(?::0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?/"
+        }
+      ]
+    },
+    "hook_timeout": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/duration"
+            },
+            {
+              "pattern": "^0*(?:(?:[1-9][0-9]{0,4}|[1-5][0-9]{5}|600000)ms|(?:[1-9][0-9]?|[1-5][0-9]{2}|600)s|(?:[1-9]|10)m)(?![\\s\\S])"
+            }
+          ]
+        }
+      ],
+      "description": "A bare integer is seconds (1 to 600); a duration must be more than 0 and at most 600 s (0 is refused). Known JSON Schema limitation: a float with an integral value such as 30.0 validates as an integer here, but the loader refuses any float (fail closed)."
     }
   }
 }
