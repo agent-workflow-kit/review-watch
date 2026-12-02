@@ -1,6 +1,6 @@
 # review-watch: design
 
-Status: designed, 2026-11-11 (interface 0.1.0-design). The rules are in [interface.md](interface.md), the single normative source; this document records the decisions, the structure and the test strategy and links to the headings there instead of restating them. Section references (§N) point to `../awkit-docs/architecture.md`, and "design guide" to `../awkit-docs/design-guide.md`.
+Status: released, v0.36.2 (2026-12-02); first designed 2026-11-11 (interface 0.1.0-design). The rules are in [interface.md](interface.md), the single normative source; this document records the decisions, the structure and the test strategy and links to the headings there instead of restating them. Section references (§N) point to `../awkit-docs/architecture.md`, and "design guide" to `../awkit-docs/design-guide.md`.
 
 ## Role and layer
 

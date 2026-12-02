@@ -1,6 +1,6 @@
 # review-watch: interface
 
-Status: designed, 2026-11-11 (interface 0.1.0-design). This document is the single normative source for review-watch's rules. `design.md` records the decisions and the internal structure and links to the headings here instead of restating them; the README, the architecture and the schemas follow it. Machine-readable shapes are in `schemas/`.
+Status: released, v0.36.2 (2026-12-02); first designed 2026-11-11 (interface 0.1.0-design). This document is the single normative source for review-watch's rules. `design.md` records the decisions and the internal structure and links to the headings here instead of restating them; the README, the architecture and the schemas follow it. Machine-readable shapes are in `schemas/`.
 
 ## Concepts
 
