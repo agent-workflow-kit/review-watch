@@ -186,6 +186,7 @@ def test_an_older_store_is_exit_12_and_is_not_migrated(
     con.close()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
 def test_an_unwritable_store_is_refused_then_works_after_chmod(
     config: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -2003,6 +2003,7 @@ def test_existing_open_refuses_a_group_writable_db_without_tightening_it(root: P
     assert mode(root / "state.db") == 0o660
 
 
+@needs_user
 def test_existing_open_refuses_an_unwritable_db_and_creates_no_sidecar(root: Path) -> None:
     with Store.open(root):
         pass
