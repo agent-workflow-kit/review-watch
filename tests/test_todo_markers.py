@@ -17,7 +17,7 @@ SCAN_FILES = ("README.md", "CLAUDE.md")
 MARKER = re.compile(r"\btodo\(#(\d+)\)", re.IGNORECASE)
 LOOSE_MARKER = re.compile(r"\btodo\b(?!\(#\d+\))", re.IGNORECASE)
 
-OPEN_MARKER_ISSUES = (109,)
+OPEN_MARKER_ISSUES: tuple[int, ...] = ()
 
 
 def _files() -> list[Path]:

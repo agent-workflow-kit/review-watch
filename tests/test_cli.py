@@ -20,7 +20,7 @@ from review_watch.command import CommandResult, Context
 from review_watch.errors import CliError
 from review_watch.render import Output, use_color
 from tests.fakecrontab import FakeCrontab
-from tests.schema_helpers import assert_valid
+from tests.schema_helpers import assert_valid, errors
 
 COMMANDS = [
     "poll",
@@ -536,6 +536,76 @@ def test_verbose_internal_error_names_the_location_not_a_traceback(
     handler("status", h)
     code, out, err = run("status", "--verbose")
     assert "test_cli.py" in err and "Traceback" not in err and "secret" not in err
+
+
+def _log_records(state: Path) -> list[dict[str, Any]]:
+    path = state / "review-watch" / "log.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_unexpected_exception_writes_one_internal_error_record(
+    run: Run, handler: Callable[..., None], tmp_path: Path
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise RuntimeError("password=hunter2\nTraceback /home/x/secret.py ghp_token")
+
+    handler("status", h)
+    code, out, err = run("status", "--json")
+    assert code == 1 and envelope(out)["code"] == "internal" and err == ""
+    (record,) = _log_records(Path(os.environ["XDG_STATE_HOME"]))
+    assert record["event"] == "internal_error" and record["level"] == "error"
+    assert set(record) == {"ts", "level", "event", "location"}
+    assert record["location"].startswith("test_cli.py:") and record["location"].endswith(" in h")
+    assert errors(record, "log") == []
+    text = json.dumps(record)
+    assert not any(bad in text for bad in ("hunter2", "secret", "ghp_", "RuntimeError", "/home"))
+
+
+def test_a_deliberate_cli_error_writes_no_internal_error_record(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise CliError("failed", "x", reason="all_hosts_failed")
+
+    handler("status", h)
+    run("status", "--json")
+    assert _log_records(Path(os.environ["XDG_STATE_HOME"])) == []
+
+
+def test_a_hostile_function_name_is_bounded_in_the_record(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise RuntimeError("x")
+
+    h.__code__ = h.__code__.replace(co_name="f\u00e9\n" + "n" * 500)
+    handler("status", h)
+    code, out, _ = run("status", "--json")
+    assert code == 1 and envelope(out)["code"] == "internal"
+    (record,) = _log_records(Path(os.environ["XDG_STATE_HOME"]))
+    assert record["location"] == "unknown" and errors(record, "log") == []
+
+
+def test_a_failing_log_write_still_exits_1_internal_with_the_same_output(
+    run: Run, handler: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise RuntimeError("boom")
+
+    handler("status", h)
+    before = run("status", "--json")
+
+    def broken(*a: object, **k: object) -> None:
+        raise OSError("disk full: hunter2")
+
+    monkeypatch.setattr("review_watch.cli.LogWriter.write", broken)
+    after = run("status", "--json")
+    assert after == before and after[0] == 1
+    assert "hunter2" not in after[1] + after[2]
+    monkeypatch.setattr("review_watch.cli.LogWriter", lambda *a, **k: 1 / 0)
+    assert run("status", "--json") == before
 
 
 def test_no_partial_json_when_a_handler_fails_after_building_data(

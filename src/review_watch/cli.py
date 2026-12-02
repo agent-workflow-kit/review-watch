@@ -44,6 +44,7 @@ from .errors import CliError, fallback_error, safe_line, to_cli_error, usage_err
 from .export import export_command
 from .hooks import MAX_FLAG_HOOKS, with_flag_hooks
 from .humanact import reject_command, rerun_command, resume_command
+from .log import LOCATION_PATTERN, LogWriter
 from .poll import poll_command
 from .post import accept_command
 from .prune import prune_command
@@ -580,6 +581,9 @@ def _context(args: argparse.Namespace, config: Any, out: Output) -> Context:
     )
 
 
+LOCATION_RE = re.compile(LOCATION_PATTERN)
+
+
 def _where(tb: TracebackType | None) -> str:
     """The innermost frame as ``file:line in function`` (no values, no traceback)."""
     last = None
@@ -589,6 +593,18 @@ def _where(tb: TracebackType | None) -> str:
         return "unknown"
     code = last.tb_frame.f_code
     return f"{os.path.basename(code.co_filename)}:{last.tb_lineno} in {code.co_name}"
+
+
+def _log_internal_error(exc: BaseException) -> None:
+    """Append one ``internal_error`` log record (the location only, never the message or a
+    traceback); any failure of the write is swallowed so the original error still exits 1."""
+    try:
+        location = _where(exc.__traceback__)
+        if LOCATION_RE.fullmatch(location) is None:  # an odd file or function name: no guess
+            location = "unknown"
+        LogWriter().write("internal_error", "error", location=location)
+    except Exception:
+        return
 
 
 def _fail_with(out: Output, exc: BaseException) -> int:
@@ -607,10 +623,9 @@ def _fail_with(out: Output, exc: BaseException) -> int:
         except Exception:
             return err.exit_code  # even that failed: the intended exit code, silently
     if err.code == "internal" and not isinstance(exc, CliError):
-        # todo(#109): write the log record here (an unexpected exception exits 1 with a log record;
-        # log.json has no event kind for it yet, so for now only --verbose names the location).
         with contextlib.suppress(Exception):
             out.debug(f"internal error at {safe_line(_where(exc.__traceback__), 256)}")
+        _log_internal_error(exc)
     return err.exit_code
 
 

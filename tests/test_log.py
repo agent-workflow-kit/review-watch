@@ -69,6 +69,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "uncertain": False,
     },
     "warning": {"code": "previous_unavailable", "round": ROUND},
+    "internal_error": {"location": "cli.py:610 in _fail_with"},
 }
 
 
@@ -789,3 +790,45 @@ def test_a_fifo_in_place_of_the_log_does_not_block_the_writer(
 ) -> None:
     fifo_log(root, writer)
     assert isinstance(bounded(lambda: writer.write("warning", "info", code="b")), StateUnsafe)
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "unknown",
+        "cli.py:1 in <module>",
+        "a_b-c.py:9999999 in <lambda>",
+        "x" * 128 + ":1 in " + "y" * 128,
+    ],
+)
+def test_internal_error_takes_a_location(root: Path, writer: lg.LogWriter, location: str) -> None:
+    writer.write("internal_error", "error", location=location)
+    (line,) = lines(root)
+    assert errors(json.loads(line), "log") == []
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "",
+        "cli.py:1 in f\n",
+        "cli.py:1 in f\nTraceback",
+        "/abs/cli.py:1 in f",
+        "cli.py:1",
+        "cli.py:x in f",
+        "cli.py:1 in f; rm -rf /",
+        "ké.py:1 in f",
+        "x" * 129 + ":1 in f",
+        "cli.py:1 in " + "y" * 129,
+        None,
+        7,
+    ],
+)
+def test_internal_error_refuses_anything_but_a_location(
+    root: Path, writer: lg.LogWriter, location: object
+) -> None:
+    with pytest.raises(lg.LogRecordInvalid):
+        writer.write("internal_error", "error", location=location)
+    assert not (root / "log.jsonl").exists()
+    with pytest.raises(lg.LogRecordInvalid):
+        writer.write("internal_error", "error", location="cli.py:1 in f", message="boom")
