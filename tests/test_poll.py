@@ -606,7 +606,7 @@ def test_undecided_results_are_counted_per_cause_and_printed() -> None:
     taken = fx.taken(body, fx.candidate(author_id="1001"))
     with Store.open() as store:
         outcome = Items(store).apply_snapshot(taken, who, fx.config())
-    rec = poll.Recorded("2026-10-02T09:00:00.000000Z", "0.56.2", Discovery(hosts=()))
+    rec = poll.Recorded("2026-10-02T09:00:00.000000Z", "0.57.0", Discovery(hosts=()))
     poll._count(rec, who, outcome)
     assert dict(rec.undecided) == {"identity_unknown": 1} and rec.new_items == 0
     report = poll.build_report(rec, rec.started_at, 0, deadline_hit=False)

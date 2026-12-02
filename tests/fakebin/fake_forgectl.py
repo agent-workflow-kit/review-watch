@@ -1,6 +1,6 @@
 """Fake forgectl: the read commands review-watch uses, faithful to forgectl's contract.
 
-Pinned to forgectl v0.56.2 (see ``tests/schemas/forgectl/README.md``). Run by the shim that
+Pinned to forgectl v0.57.0 (see ``tests/schemas/forgectl/README.md``). Run by the shim that
 ``tests/faketools.py`` generates: ``python -I fake_forgectl.py <state_dir> <argv...>``. Stdlib
 only; never reads the network, a real forge or anything outside ``<state_dir>``.
 
@@ -30,10 +30,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fakecommon  # noqa: E402
 
 PROG = "forgectl"
-DEFAULT_VERSION = "0.56.2"
+DEFAULT_VERSION = "0.57.0"
 DEFAULT_NOW = "2026-10-02T12:00:00Z"
 
-# interface.md "Exit codes": code -> exit; copied from forgectl/src/forgectl/errors.py v0.56.2
+# interface.md "Exit codes": code -> exit; copied from forgectl/src/forgectl/errors.py v0.57.0
 # and checked against the pinned defs.json `exit_code.x-codes` by the fidelity test.
 EXIT_BY_CODE: dict[str, int] = {
     "internal": 1, "usage": 2, "config_invalid": 2, "invalid_pr": 2, "body_too_large": 2,
@@ -59,7 +59,7 @@ MAX_DURATION_SECONDS = 100 * 365 * 86400.0  # surface.py: now - duration can nev
 
 GLOBAL_FLAGS = ("--json", "--verbose", "--quiet")
 GLOBAL_VALUES = ("--config", "--timeout")
-# Per command, from forgectl v0.56.2 surface.py. The unmodeled commands accept their real flags
+# Per command, from forgectl v0.57.0 surface.py. The unmodeled commands accept their real flags
 # so that they exit 99 (not modeled) rather than 2 (usage). The write flags are not global: before
 # the command they are a usage error, as in forgectl.
 _WRITE_FLAGS = ("--yes", "--dry-run", "--override-escalation")

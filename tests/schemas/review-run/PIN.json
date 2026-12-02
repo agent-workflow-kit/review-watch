@@ -1,7 +1,7 @@
 {
   "tool": "review-run",
-  "tag": "v0.23.0",
-  "commit": "cf38dfe3946fd4a381a6766d27154186c3bf3997",
+  "tag": "v0.33.6",
+  "commit": "b3a1a85d230779a493a0d509dc70ce5bb6c111c0",
   "files": {
     "cli/cancel.json": {
       "source": "schemas/cli/cancel.json",
@@ -9,11 +9,11 @@
     },
     "cli/error.json": {
       "source": "schemas/cli/error.json",
-      "sha256": "c85cda886a6866a06af016b14a03488b601e4d74a3c0047c4c06452a4b8b1320"
+      "sha256": "ff9e54bda5674f10791e7a79066abd3eb415f4f52d1b431bfe8f0727991d21ac"
     },
     "cli/list.json": {
       "source": "schemas/cli/list.json",
-      "sha256": "d42bb8d3539be92ce8b0079c7e67c071af91d40f8267c3da423044e04dc97ca6"
+      "sha256": "c08cb99327b27075909db1f64fa123a38d2dcdee3a6c946c566d7f362f07d7ae"
     },
     "cli/resume.json": {
       "source": "schemas/cli/resume.json",
@@ -29,7 +29,7 @@
     },
     "defs.json": {
       "source": "schemas/defs.json",
-      "sha256": "83e66471e18eece3785a952d10f5cfe96084d66becb200d573e1372d1126c15a"
+      "sha256": "405a060a771ccd6f93404d0af2c7e83d5877a8e8f52603b01355b189afb668dd"
     },
     "golden/envelope-code-ambiguous.json": {
       "source": "tests/golden/envelope-code-ambiguous.json",
@@ -103,6 +103,10 @@
       "source": "tests/golden/envelope-previous_not_done.json",
       "sha256": "e8845abab30dcdb7e01d3c18daee18d0f1e5104f6fc20a62e06ccd9ffd4524e9"
     },
+    "golden/envelope-run_terminal.json": {
+      "source": "tests/golden/envelope-run_terminal.json",
+      "sha256": "3a2520b9325a67d27ed0c2bf8490454224d79730fd1b121da96eb2f9d921ad16"
+    },
     "golden/envelope-schema_newer.json": {
       "source": "tests/golden/envelope-schema_newer.json",
       "sha256": "7c5995edb189d49da2634d770bd45b1d717f6f4da41a35fcc0fe5e1f8e71a04d"
@@ -114,6 +118,18 @@
     "golden/envelope-state_unsafe.json": {
       "source": "tests/golden/envelope-state_unsafe.json",
       "sha256": "670254240d4e04010886fd97e0fb2ad7f9a4ebffa2b03a683956eba3c3e4aa16"
+    },
+    "golden/envelope-store_absent.json": {
+      "source": "tests/golden/envelope-store_absent.json",
+      "sha256": "7905dc3afd0bfcf3813f297b6a95b225e402d55bcc06b59e496346e8a50c7651"
+    },
+    "golden/envelope-store_newer.json": {
+      "source": "tests/golden/envelope-store_newer.json",
+      "sha256": "1004d248b7fb15d30dcde3ad0944995bcdd9e9b83940068cb625ce86bbf5d505"
+    },
+    "golden/envelope-store_older.json": {
+      "source": "tests/golden/envelope-store_older.json",
+      "sha256": "93551bb3b3cf83ce1401942b54743356630cfe3edc8b52f2d29d41e7491791d2"
     },
     "golden/envelope-too_many_labels.json": {
       "source": "tests/golden/envelope-too_many_labels.json",
@@ -137,119 +153,123 @@
     },
     "golden/failure-lower-codes.json": {
       "source": "tests/golden/failure-lower-codes.json",
-      "sha256": "226efbbf365df3375a8421b28a871ed4c1c96c6db965cdcad12cde1a83ba6678"
+      "sha256": "0cb84fa2026da13570b13301ae7a3cd8cfd4a5d67f97c37089bb37653f46a315"
     },
     "golden/internal.json": {
       "source": "tests/golden/internal.json",
-      "sha256": "a8e7eba293f485fdc8ac894ad93a0a63d9c4e8d44c8e2f6a49a9e86b777959be"
+      "sha256": "cd946df5146dc6d8e578458695a8f65a0599182a9e3642f455e994f86f619baf"
+    },
+    "golden/list-cursor-first-page.json": {
+      "source": "tests/golden/list-cursor-first-page.json",
+      "sha256": "eb730e6391e8dc4f265f35627a9ce13c7323cd70be8a0902f3413270b743454f"
     },
     "golden/list-empty.json": {
       "source": "tests/golden/list-empty.json",
-      "sha256": "7b89e7811dfa459eea782c9521d581c4cbd033ed0dccb02a9979a9d87311e276"
+      "sha256": "7fdfa55abf96b8dbf338a5c30755d18c5000a0eebeb512c73eacfe8394ed1da8"
     },
     "golden/list-truncated.json": {
       "source": "tests/golden/list-truncated.json",
-      "sha256": "00b88e490635be80f02f2141e77ba7e2ff940d80eb52bb8f1b5928bb1b762ac1"
+      "sha256": "3d152f476cbd94d24a1f158d5f86e6346147d2aa3de32dac0b4682086b787310"
     },
     "golden/list-two.json": {
       "source": "tests/golden/list-two.json",
-      "sha256": "d3c0b45fe78182e1ad8726acc810b7e03d8f225164d3fdfdcaffa9d52e09b748"
+      "sha256": "7b7fbff185422dee4dac9cb2908f6c436a0d42b7e3fdd186dca2e9f1a4fe14d9"
     },
     "golden/reason-agent_gone.json": {
       "source": "tests/golden/reason-agent_gone.json",
-      "sha256": "f1785051cd650be8ff9520d6c1eb9c286f9d5bcc76b8debcf4bc3f243564e184"
+      "sha256": "8988ef4513203d7ab744d9ab6810dfc0e529a5e85595538b772b5f523b2b9af6"
     },
     "golden/reason-artifact_invalid.json": {
       "source": "tests/golden/reason-artifact_invalid.json",
-      "sha256": "236099f73c21dd9bcf619e2079ff6dc8da27b5aff07c872abcb1084aaad1061f"
+      "sha256": "c6416a3b6ddf2846d2d72c3d3f9ba39748bfbd9425499ada1c887fe3cb4e2dac"
     },
     "golden/reason-artifact_mismatch.json": {
       "source": "tests/golden/reason-artifact_mismatch.json",
-      "sha256": "8e02117b3a39683c01488e9b413f1577ee9a1eb2a40ff57968818876cc12964d"
+      "sha256": "e15b7d25d7d897edc7a811d7dfd57b61ed3cd6a4a75b0ce586af8f203c7a846b"
     },
     "golden/reason-artifact_missing.json": {
       "source": "tests/golden/reason-artifact_missing.json",
-      "sha256": "9866c8bdf78929c3f453cb11220c1087f544cee7954e283644a764509212d490"
+      "sha256": "ea99fa5367b39ba405f4e3313cf409d339f3c7a2145b8087e7b0440eb4a1c6c6"
     },
     "golden/reason-blocked.json": {
       "source": "tests/golden/reason-blocked.json",
-      "sha256": "8a42ad484b6d3f490626d4f19c2423f6a20fb46be593c29841078c364c31ee53"
+      "sha256": "f94ff2ed2d780ea6b31bd80555a8f0d69ed0e1d4c4cc8c8d3fc2128bcc2c1138"
     },
     "golden/reason-canceled.json": {
       "source": "tests/golden/reason-canceled.json",
-      "sha256": "4ff2b7aa16b4309f564cb389d1c25b936b5594e7c12e8bb95aabe504c8543162"
+      "sha256": "ac384a675bfa28ec2e81fad9867e325d131d9546774f96f3bee3d310074a874e"
     },
     "golden/reason-expired.json": {
       "source": "tests/golden/reason-expired.json",
-      "sha256": "8d2acee687d6e8e98c396817f3c3282fc2fad26a979ce9339bb55860e858a5a0"
+      "sha256": "0100faf866159848d742457822655dac6283af13358a5e71c2d528d43e60abea"
     },
     "golden/reason-implicit_done.json": {
       "source": "tests/golden/reason-implicit_done.json",
-      "sha256": "d563bc706545ffc428a56120591424d48c3b7bbd8432f3564f3d2d722efb7839"
+      "sha256": "995a3918db84ebf56e0218c6d569a2229c70a32fa39732c3d32355d5024a9592"
     },
     "golden/reason-internal.json": {
       "source": "tests/golden/reason-internal.json",
-      "sha256": "06485879d99a8ec7796d1ec2b5b22ddc060c8a03e744e9e1b9663610eb67dcdc"
+      "sha256": "b1fa545bc5cfc17c467c7c3a8286c05c87c1b882c4b300c29b0dab663e2102d7"
     },
     "golden/reason-killed.json": {
       "source": "tests/golden/reason-killed.json",
-      "sha256": "008f660d306926721f7f57220527754012c545055c52ba91dbed7941902c5e60"
+      "sha256": "9c9c59f7d81fd18967938f4377e450e4593e70d8b9bc866291db1ed9478b098d"
     },
     "golden/reason-launch_failed.json": {
       "source": "tests/golden/reason-launch_failed.json",
-      "sha256": "32c82260f1af20a332179cbbeecd66ae27b07235cb96a2e6c96cc4652c8cae3b"
+      "sha256": "613467e82fe2f3a809e10b2c95c13a058ba1cf404fbc3a7b88e0ec1147901369"
     },
     "golden/reason-lost.json": {
       "source": "tests/golden/reason-lost.json",
-      "sha256": "6c139d9d249bb280f25a4fd5e4de0d3f4b8306750ba58d9c046e48bad6148502"
+      "sha256": "1df79b75d781cacd6c333d46fe398e38ade710e49df5152cfe7978ba28de3858"
     },
     "golden/reason-needs_input.json": {
       "source": "tests/golden/reason-needs_input.json",
-      "sha256": "b203efffa5bd18d23834740d86db7bddfa18551cd94ac361e19903a405a8ad73"
+      "sha256": "5f78ca007ba907031936ccac505399ba6fde4b5ea2a1b2e4c8815e7b3ad92771"
     },
     "golden/reason-prefetch_failed.json": {
       "source": "tests/golden/reason-prefetch_failed.json",
-      "sha256": "4a7b2739da96d8572af29b73336018f2eb3f9b4d031171499c67fe1a800522a3"
+      "sha256": "e90bac0d5a9b9c87645f5213b49551130277451bb783832f9f5529dc56d46ade"
     },
     "golden/reason-runner_lost.json": {
       "source": "tests/golden/reason-runner_lost.json",
-      "sha256": "1130df53b665f7b4834b94ef7e63111d9666c3ef808d9489fa2156eab929432f"
+      "sha256": "21c1ea3b2063a38c32e5f48cd4de912f2399e8bbbc7d588fe87098deb074f2f1"
     },
     "golden/reason-session_failed.json": {
       "source": "tests/golden/reason-session_failed.json",
-      "sha256": "aea6617ff76f96eee29c2e051a8f690b42cf2db9d33d93006a1bc50f169882de"
+      "sha256": "517486890dc74bc90f2584e36f1cbbeb27737fbeaad38c052d801e56870e867b"
     },
     "golden/reason-skill_missing.json": {
       "source": "tests/golden/reason-skill_missing.json",
-      "sha256": "cf250eaaf7f56bd3ffeb49bd68cf6b70a67aedcbe0f10ea3aa82c0b908b7008f"
+      "sha256": "6b52852759c11f8450713ffa5c744a164fdd0c8291c25f8e0ba9c1e61b1419c1"
     },
     "golden/reason-stale_head.json": {
       "source": "tests/golden/reason-stale_head.json",
-      "sha256": "dc154faa59eb2c6d3ebea76a7e0f1c9b3320a7d944d7975c96727a991dee919a"
+      "sha256": "e33860a0a96b3931b02469b1809ceb082c05ad57bd0a72ebbb8d06558d593b08"
     },
     "golden/reason-timeout.json": {
       "source": "tests/golden/reason-timeout.json",
-      "sha256": "0559cf58b95404b1b1b82066932a152e489463f08fbc2590b5601ca6755a47e7"
+      "sha256": "c69cb134f63661b591d58f923e0f8505394eb9412b666922fac054bcc7fd8c0a"
     },
     "golden/reason-too_large.json": {
       "source": "tests/golden/reason-too_large.json",
-      "sha256": "9d541bcb86f6222e858a6fda2617990bed319f2b9775be0654aab62aa28687e5"
+      "sha256": "386dc2dd904d7c1db446ef9e2beffc9f2cbe226a0bfb4e19f31f88478b7f2efd"
     },
     "golden/reason-unreported.json": {
       "source": "tests/golden/reason-unreported.json",
-      "sha256": "16d5aebd7b854ca3477a74fb40f52dee1e8860de0d0dccaacc24892e8073148b"
+      "sha256": "9a8a81ff404d9eac1522b51417cab2dac93b775163368ee58815a7fabec696ea"
     },
     "golden/show-canceled.json": {
       "source": "tests/golden/show-canceled.json",
-      "sha256": "4ff2b7aa16b4309f564cb389d1c25b936b5594e7c12e8bb95aabe504c8543162"
+      "sha256": "ac384a675bfa28ec2e81fad9867e325d131d9546774f96f3bee3d310074a874e"
     },
     "golden/show-done.json": {
       "source": "tests/golden/show-done.json",
-      "sha256": "2822908921121f5f75a9bd1acdaf209af9ab2b585b31faa4fe73419839ae3c13"
+      "sha256": "8ea48cafc068f3e412fdefd4098197511c2a2f5e63517ff9b5e3eccebe4c9b7a"
     },
     "golden/show-running.json": {
       "source": "tests/golden/show-running.json",
-      "sha256": "091cf95f26a3fa7a97a91e3d7ffbbf461fed07557b9a4d844dc52dcff3a446f2"
+      "sha256": "481dec461d54b66039d14aaae25a92754086ef28090a91e455ec503a66e13e6e"
     },
     "golden/show-unknown.json": {
       "source": "tests/golden/show-unknown.json",
@@ -261,7 +281,7 @@
     },
     "meta.json": {
       "source": "schemas/meta.json",
-      "sha256": "a1e04ec933e9f01958478bb521898d5d72bebfadd3ebfdb78d8aade6d0895415"
+      "sha256": "0efe2373ac608f0caf0db233b14dcbaf9f1de0b1b1b943ca5eee0d7b1f2cc7cd"
     }
   }
 }

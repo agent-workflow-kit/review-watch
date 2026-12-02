@@ -20,7 +20,7 @@
         "null"
       ],
       "maxLength": 64,
-      "description": "The bundled plugin's version for the default skill, else null."
+      "description": "The version from the bundled plugin's plugin.json (stamped by the release) for the default skill, read when the run is finalized; null for another skill or when plugin.json is missing, unreadable or invalid."
     },
     "skill_checked": {
       "type": "boolean",
@@ -54,12 +54,12 @@
         },
         "tools_checked": {
           "type": "boolean",
-          "description": "true when the init tools list was compared with the pinned set (headless run, bundled profile or its variant)."
+          "description": "true when the init tools list was compared with the expected set of the tool inventory rule (interface.md; headless run, bundled profile or its variant)."
         },
         "tools_unexpected": {
           "type": "integer",
           "minimum": 0,
-          "description": "How many tools outside the pinned set the init list held; never their names. 0 when the tools were not checked."
+          "description": "How many tools outside the expected set of the tool inventory rule (interface.md) the init list held; never their names. 0 when the tools were not checked."
         }
       },
       "additionalProperties": false,

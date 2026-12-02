@@ -1,7 +1,7 @@
 # Pinned forgectl contract
 
 Copies of the sibling `forgectl` repository's schemas and golden outputs, taken from the
-release tag `v0.56.2` (commit `d7746e8d0d702f07c068a4cab9782614a02f6e8f`) with
+release tag `v0.57.0` (commit `d359dfb4d3f2abe24aa8b06a5bb6c8a141b104a4`) with
 `git show <tag>:<path>`, never from a working tree. They are test data: nothing imports them at
 run time.
 

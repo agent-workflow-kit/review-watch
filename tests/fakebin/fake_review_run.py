@@ -1,6 +1,6 @@
 """Fake review-run: the commands review-watch uses, faithful to review-run's contract.
 
-Pinned to review-run v0.23.0 (see ``tests/schemas/review-run/README.md``). Run by the shim that
+Pinned to review-run v0.33.6 (see ``tests/schemas/review-run/README.md``). Run by the shim that
 ``tests/faketools.py`` generates: ``python -I fake_review_run.py <state_dir> <argv...>``. Stdlib
 only; never starts a session, reads the network or touches anything outside ``<state_dir>`` (and
 the ``--prompt-file`` it is given).
@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fakecommon  # noqa: E402
 
 PROG = "review-run"
-DEFAULT_VERSION = "0.23.0"
+DEFAULT_VERSION = "0.33.6"
 DEFAULT_NOW = "2026-10-02T12:00:00.000Z"
 NOT_MODELED = 99
 BLOCKS = -1  # internal: the command would block (never an exit code)
@@ -47,7 +47,7 @@ B32 = "abcdefghijklmnopqrstuvwxyz234567"
 # defs.json by the fidelity test.
 ERROR_EXIT: dict[str, int] = {
     "usage": 2, "config_invalid": 2, "not_found": 10, "ambiguous": 21, "vetoed": 11,
-    "escalated": 13, "refused": 20, "failed": 12, "internal": 1,
+    "escalated": 13, "refused": 20, "failed": 12, "unavailable": 23, "internal": 1,
 }  # fmt: skip
 # a failed run's reason -> the exit code it ends with
 EXIT_BY_REASON: dict[str, int] = {
@@ -239,6 +239,7 @@ def build_run(
         ),
         "head_sha": head_sha,
         "created_at": created_at,
+        "updated_at": created_at,  # recomputed below, once the overrides are in
         "escalated_at": created_at if state == "escalated" else None,
         "cancel_requested_at": created_at if reason == "canceled" else None,
         "finished_at": created_at if state in ("done", "failed") else None,
@@ -293,7 +294,30 @@ def build_run(
     if unknown:
         raise ValueError(f"unknown run fields {sorted(unknown)}")
     obj.update(overrides)
+    if "updated_at" not in overrides:
+        obj["updated_at"] = _updated_at(obj)
     return obj
+
+
+def _updated_at(obj: dict[str, Any]) -> str:
+    """When the stored row last changed (``defs.json`` run.updated_at): ``created_at`` for a run
+    still running, else strictly later than every other stamp: one write after the run ended or
+    escalated, two for a cancel (the request, then the end), as review-run's goldens show."""
+    stamps = [obj[k] for k in ("created_at", "escalated_at", "cancel_requested_at", "finished_at")]
+    moments = []
+    for text in stamps:  # a scenario may carry a deliberately odd stamp (naive, unparseable)
+        try:
+            moment = parse_ts(text) if text else None
+        except ValueError:
+            continue
+        if moment is not None and moment.tzinfo is not None:
+            moments.append(moment)
+    if not moments:
+        return str(obj["created_at"])
+    latest = max(moments)
+    if obj["state"] == "running":
+        return timestamp(latest)
+    return timestamp(latest + timedelta(milliseconds=2 if obj["reason"] == "canceled" else 1))
 
 
 def _line(label: str, value: object) -> str:
@@ -365,6 +389,7 @@ _AUDIT = ("--actor", "--decision-id")
 COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "run": ("--no-wait", "--override-escalation", "--dry-run"),
     "resume": ("--no-wait",),
+    "list": ("--read-only",),  # accepted by the parser, then refused as not modeled
     "show": ("--no-refresh", "--draft"),
     "cancel": ("--dry-run",),
     "reconcile": ("--dry-run",),
@@ -377,7 +402,7 @@ COMMAND_VALUES: dict[str, tuple[str, ...]] = {
             *_AUDIT),
     "resume": ("--prompt-file", "--hook", *_AUDIT),
     "wait": ("--timeout",),
-    "list": ("--state", "--pr", "--repo", "--label", "--head", "--since", "--limit"),
+    "list": ("--state", "--pr", "--repo", "--label", "--head", "--since", "--limit", "--cursor"),
     "cancel": _AUDIT,
     "prune": ("--older-than",),
     "export": ("--since",),
@@ -493,8 +518,29 @@ def check_values(args: Args) -> None:
             raise usage("argument --state: invalid choice")
     if "--limit" in v and not re.fullmatch(r"[1-9][0-9]{0,8}", v["--limit"], re.ASCII):
         raise usage("argument --limit: not a positive integer")
+    if "--cursor" in v and not _cursor_key(v["--cursor"]):
+        raise usage("argument --cursor: not a valid cursor")
     if len(args.multi.get("--decision-id", ())) > MAX_DECISION_IDS:
         raise Fail("usage", "too many decision ids", details={"max": MAX_DECISION_IDS})
+
+
+_CURSOR = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z),(rr-[a-z2-7]{8})",
+    re.ASCII,
+)
+MAX_LIST_LIMIT = 1_000_000
+
+
+def _cursor_key(text: str) -> tuple[str, str] | None:
+    """``--cursor`` as ``(created_at, run id)``: exactly ``<created_at>,<run id>``, a real time."""
+    match = _CURSOR.fullmatch(text) if len(text) <= 64 else None
+    if match is None:
+        return None
+    try:
+        datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return None
+    return match.group(1), match.group(2)
 
 
 def duration_ms(text: str, *, positive: bool = False, quiet: bool = False) -> int:
@@ -777,6 +823,23 @@ def read_answer(args: Args, run: fakecommon.FakeRun) -> str:
     return text
 
 
+def after_every_stamp(obj: dict[str, Any], *extra: str) -> str:
+    """One millisecond past the latest stamp of the row (updated_at included): the real
+    ``updated_at`` strictly increases with every write to the row."""
+    moments = []
+    for key in ("created_at", "escalated_at", "cancel_requested_at", "finished_at", "updated_at"):
+        try:
+            text = obj.get(key)
+            moment = parse_ts(text) if text else None
+        except ValueError:
+            continue
+        if moment is not None and moment.tzinfo is not None:
+            moments.append(moment)
+    for text in extra:
+        moments.append(parse_ts(text))
+    return timestamp(max(moments) + timedelta(milliseconds=1))
+
+
 def cmd_resume(
     world: World, args: Args, fault: dict[str, Any] | None, target: dict[str, Any]
 ) -> tuple[str, int]:
@@ -796,6 +859,7 @@ def cmd_resume(
         for k in ("run_id", "pr", "labels", "previous_run", "head_sha", "mode", "skill",
                   "created_at")
     }  # fmt: skip
+    changes.setdefault("updated_at", after_every_stamp(target))
     rebuilt = build_run(**{**fields, "agent": True, **changes})
     world.store(rebuilt)
     return finish_run(rebuilt, args, "resume", fault)
@@ -831,11 +895,28 @@ def cmd_list(world: World, args: Args) -> str:
     if "--since" in args.values:
         since = since_of(args.values["--since"], world.now)
         assert since is not None  # checked with the other values
-    limit = int(args.values.get("--limit", "100"))
+    limit = min(int(args.values.get("--limit", "100")), MAX_LIST_LIMIT)
     found = [r for r in world.runs().values() if matches_list(r, args, since)]
     found.sort(key=lambda r: r["run_id"])
     found.sort(key=lambda r: parse_ts(r["created_at"]), reverse=True)
-    doc = {"schema_version": 1, "runs": found[:limit], "truncated": len(found) > limit}
+    if "--cursor" in args.values:  # only runs strictly after the key, in this order
+        after = _cursor_key(args.values["--cursor"])
+        assert after is not None  # checked with the other values
+        stamp, last = after  # the fixed-width timestamps compare as text
+        found = [
+            r
+            for r in found
+            if r["created_at"] < stamp or (r["created_at"] == stamp and r["run_id"] > last)
+        ]
+    truncated = len(found) > limit
+    doc = {
+        "schema_version": 1,
+        "runs": found[:limit],
+        "truncated": truncated,
+        "next_cursor": f"{found[limit - 1]['created_at']},{found[limit - 1]['run_id']}"
+        if truncated
+        else None,
+    }
     if args.json:
         return dumps(doc)
     rows = [
@@ -896,7 +977,12 @@ def cmd_cancel(
     if action is not None and not dry:
         if fault is not None and fault.get("cancel_pending"):
             # the runner outlived cancel's wait: the request is recorded, the row stays running
-            obj = {**target, "cancel_requested_at": timestamp(world.now)}
+            asked = timestamp(world.now)
+            obj = {
+                **target,
+                "cancel_requested_at": asked,
+                "updated_at": after_every_stamp(target, asked),
+            }
             changed = False
         else:
             obj = canceled(world, target)
@@ -1115,6 +1201,8 @@ def run_main(argv: list[str]) -> int:
         run.record(command=cmd, **facts, **extra)
         if cmd not in MODELED or (cmd == "run" and "--dry-run" in args.flags):
             return not_modeled(f"command {cmd}" + (" --dry-run" if cmd == "run" else ""))
+        if cmd == "list" and "--read-only" in args.flags:
+            return not_modeled("command list --read-only")
         if scenario.get("print_env") and cmd in ("run", "resume"):
             fakecommon.write_text(
                 sys.stderr, f"fake review-run: env {json.dumps(env_snapshot())}\n"

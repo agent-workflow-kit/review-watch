@@ -246,7 +246,7 @@ def test_snapshot_no_bodies_removes_review_and_comment_bodies_only(
     }  # fmt: skip
     review = {
         "id": "gh:r:r1", "author": author, "state": "commented", "commit_sha": ff.SHA,
-        "submitted_at": ff.T0, "body": "note",
+        "submitted_at": ff.T0, "body": "note", "minimized": True,
     }  # fmt: skip
     pr = ff.snapshot(PR7, threads=[thread], reviews=[review])
     ff.install(fake_tools, ff.world(prs=[pr]))
@@ -254,6 +254,7 @@ def test_snapshot_no_bodies_removes_review_and_comment_bodies_only(
     bare = doc(run("--json", "snapshot", "--no-bodies", PR7))
     assert full["reviews"][0]["body"] == "note"
     assert "body" not in bare["reviews"][0]
+    assert bare["reviews"][0]["minimized"] is True  # 0.57: kept by --no-bodies
     assert "body" not in bare["threads"][0]["comments"][0]
     assert bare["body"] == full["body"]  # the PR's own body stays
     assert_valid(full, "forgectl", "cli/snapshot")

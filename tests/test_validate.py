@@ -235,7 +235,7 @@ def test_forgectl_version_failures_map_as_the_poll_preflight_does(
         assert err["lower_tool"] == "forgectl" and err["lower_code"] == "timeout"
         assert "cause" not in err.get("details", {})
     if how == "minor":
-        assert err["details"]["found"] == "9.9.9" and err["details"]["required"] == "0.56.x"
+        assert err["details"]["found"] == "9.9.9" and err["details"]["required"] == "0.57.x"
 
 
 @pytest.mark.parametrize("tool", ["review-run", "pr-comment"])
@@ -267,7 +267,7 @@ def test_a_hostile_version_line_is_bounded_and_sanitized(world: World) -> None:
     noise = "\x1b]0;x\x07\u202e" * 2000
 
     def responder(call: Call) -> Result:
-        return result(call.argv, stdout="forgectl 0.56.2\n" + noise)
+        return result(call.argv, stdout="forgectl 0.57.0\n" + noise)
 
     world.backend.version["forgectl"] = responder
     code, doc, _ = world.validate()
@@ -275,11 +275,40 @@ def test_a_hostile_version_line_is_bounded_and_sanitized(world: World) -> None:
     assert code == 12 and len(text) < 2000 and "\x1b" not in text and "\u202e" not in text
 
 
+@pytest.mark.parametrize(
+    ("tool", "line"),
+    [
+        ("forgectl", "forgectl 0.57.5\n"),
+        ("review-run", "review-run 0.33.0\n"),
+        ("review-run", "review-run 0.33.6\n"),
+    ],
+)
+def test_the_accepted_minors_validate(world: World, tool: str, line: str) -> None:
+    world.backend.version[tool] = line
+    code, doc, _ = world.validate()
+    assert code == 0, doc
+
+
+@pytest.mark.parametrize(
+    ("tool", "line"),
+    [
+        ("forgectl", "forgectl 0.56.2\n"),
+        ("forgectl", "forgectl 0.58.0\n"),
+        ("review-run", "review-run 0.23.0\n"),
+        ("review-run", "review-run 0.34.0\n"),
+    ],
+)
+def test_the_refused_minors_fail_tool_too_old(world: World, tool: str, line: str) -> None:
+    world.backend.version[tool] = line
+    code, doc, _ = world.validate()
+    assert code == 12 and doc["error"]["code"] == "tool_too_old", doc
+
+
 def test_a_patch_other_than_the_pinned_one_is_accepted(world: World) -> None:
     world.backend.version["pr-comment"] = "pr-comment 0.39.9\n"
     code, doc, _ = world.validate()
     assert code == 0
-    assert [t["version"] for t in doc["tools"][:3]] == ["0.56.2", "0.23.0", "0.39.9"]
+    assert [t["version"] for t in doc["tools"][:3]] == ["0.57.0", "0.33.6", "0.39.9"]
 
 
 # --- the state directory and the store ----------------------------------------------------
@@ -1175,11 +1204,11 @@ def test_no_config_value_hook_crontab_line_or_sibling_output_is_printed(world: W
     )
     world.crontab.text = f"# {secret}\n0 * * * * {secret}\n"
     world.backend.version["forgectl"] = lambda c: result(
-        c.argv, stdout=f"forgectl 0.56.2\n{secret}"
+        c.argv, stdout=f"forgectl 0.57.0\n{secret}"
     )
     code, out, _ = world.validate()
     assert code == 12 and secret not in json.dumps(out)
-    world.backend.version["forgectl"] = "forgectl 0.56.2\n"
+    world.backend.version["forgectl"] = "forgectl 0.57.0\n"
     world.backend.whoami["git.example.com"] = whoami_doc(
         "git.example.com", login=f"{secret}login", me=f"{secret}login"
     )

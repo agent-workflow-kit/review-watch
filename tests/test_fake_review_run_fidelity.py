@@ -1,4 +1,4 @@
-"""The fake review-run against review-run v0.23.0's behavior, item by item (review round 1)."""
+"""The fake review-run against review-run v0.33.6's behavior, item by item (review round 1)."""
 
 from __future__ import annotations
 
@@ -216,6 +216,35 @@ def test_cancel_pending_leaves_the_row_running_with_the_request_recorded(
     assert (out["changed"], out["action"]) == (False, "signal_runner")
     assert out["run"]["state"] == "running" and out["run"]["cancel_requested_at"]
     assert doc(rr("show", "bbbbbbbb", "--json"))["cancel_requested_at"]  # kept
+
+
+def test_a_cancel_request_on_a_running_run_bumps_updated_at(fake_tools: Toolbox) -> None:
+    fr.install(
+        fake_tools,
+        fr.world(
+            [fr.run("rr-bbbbbbbb", phase="prefetch")],
+            faults=[fr.fault(command="cancel", cancel_pending=True)],
+        ),
+    )
+    before = doc(rr("show", "bbbbbbbb", "--json"))["updated_at"]
+    out = cancel("bbbbbbbb")
+    assert out["run"]["updated_at"] > before
+    assert doc(rr("show", "bbbbbbbb", "--json"))["updated_at"] == out["run"]["updated_at"]
+
+
+def test_resume_bumps_updated_at(fake_tools: Toolbox, tmp_path: Path) -> None:
+    fr.install(fake_tools, fr.world([fr.run("rr-aaaaaaae", state="escalated")]))
+    before = doc(rr("show", "aaaaaaae", "--json"))["updated_at"]
+    answer = tmp_path / "a.txt"
+    answer.write_text("go", encoding="utf-8")
+    resumed = rr("resume", "aaaaaaae", "--prompt-file", str(answer), "--no-wait", "--json")
+    assert resumed.returncode == 0
+    assert doc(rr("show", "aaaaaaae", "--json"))["updated_at"] > before
+
+
+def test_list_read_only_is_not_modeled(tool: FakeTool) -> None:
+    result = raw("--json", "list", "--read-only")
+    assert result.returncode == 99 and "not modeled" in result.stderr
 
 
 # --- R5: --config is validated by run, list and export only -------------------------------------
