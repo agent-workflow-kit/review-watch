@@ -543,6 +543,49 @@ A watch is created by the step itself, never by another command: a `closed` item
 
 **Untrusted text.** The step reads host text (titles and diffs) only to compare it in memory, and never stores, logs, prints or passes it on, and never puts it in argv or env. A title only selects candidates and a revert-of-the-revert title only suppresses a filing; the evidence that files is the ancestry and the exact inverse diff, both made from the host's own records of what merged.
 
+## Early poll (1.x, not in effect)
+
+This section is the contract for a 1.x release (#41, design D-28). Nothing in it applies to 0.x: there is no `nudge` command and no `poll --if-nudged` flag (the parser refuses both), the loader refuses `poll.nudge_gap` and `cron.nudge`, and the schemas, the Flags table, the poll report, `status`, the Config table, the cron block and the Result objects above do not contain them yet. Until then an early poll is the README's recipe (a hook that runs `poll`). When it is implemented, these rules move into Detection and the poll cycle (the consumption at step 13 and the not-due path), Commands (Flags, a new `nudge` section, `poll`, `status`, `cron`), Result objects, Config and Environment variables, Audit and log (the `poll_cycle` field), Files (the `meta` row), Upgrades and Residual risks, and this section is removed.
+
+An early poll is a request, not a cycle. Anything that wants review-watch to look sooner than its next cron tick (a pr-watch hook, a git hook, a person) runs `review-watch nudge`, which records the request and returns. The cycle runs later, under cron, from a second line of the cron block that runs `review-watch poll --if-nudged` every minute and does a full cycle only when a request is pending and the gap since the last cycle has passed. review-watch does not know or care who nudged it.
+
+**`nudge`.** `review-watch nudge [--json]`
+
+- Takes no positional argument and no flag of its own; the global flags parse as for every command, `--hook` exits 2 `usage` (no hook fires) and `--dry-run` is not taken. It never reads stdin: a payload piped to it (a hook's) is never parsed.
+- Loads the config (an invalid or missing config exits 2 `config_invalid`), then opens the existing store for writing. It never creates or migrates it: a missing state directory or `state.db` exits 10 `store_missing` and an older store 12 `store_outdated`, as for the read-only commands, so a caller whose `XDG_STATE_HOME` or `XDG_CONFIG_HOME` differs from the cron block's fails visibly instead of filling a store no cycle reads. Every other store error is as in Store error reasons (exit 12; `store_busy` after the 5 s busy timeout).
+- Writes, in one transaction, the `meta` row `poll_nudge`: `{since, last, count}` in wall-clock epoch seconds and a count (at most 1000000). An absent or damaged row becomes `{now, now, 1}`; otherwise `last` becomes now and `count` grows by one, and `since` is kept. Nothing in the row comes from the caller.
+- Makes no network call and no sibling call (no gateway call at all), takes no lease, fires no hook, delivers no outbox and writes no log or audit record.
+- Exit 0 with `{requested_at, pending_since, requests}` (this request's time, the row's `since` and `count`, RFC 3339 times); with `--quiet` and no `--json` it prints nothing.
+
+**`poll --if-nudged`.** `review-watch poll --if-nudged [--json]`. It cannot be combined with `--no-start` or `--repo` (exit 2 `usage`). Before taking the poll lease it reads the `poll_nudge` row, the last cycle's `started_at` and the stored host pauses (Pacing), and the run is **not due**, with the first reason that applies, when:
+
+1. there is no `poll_nudge` row (`not_requested`);
+2. the last cycle started less than `poll.nudge_gap` ago, or its time is in the future or cannot be read (`gap`); a store with no last cycle passes this check;
+3. every configured host has a stored pause that has not ended (`hosts_paused`).
+
+A not-due run exits 0 at once: no lease, no gateway call, no outbox delivery, no log record, nothing written; `--json` prints the poll report with every count zero, `started_at` equal to `finished_at`, `already_running: false` and `not_due` set to the reason. A due run is a full `poll` (steps 1 to 13 of Detection and the poll cycle), with the same exits; `not_due` is null.
+
+**Consumption.** Every full cycle (a plain `poll` and a due `poll --if-nudged`; not `--no-start`, not `--repo`, not an `already_running` exit) reads the `poll_nudge` row right after taking the lease and, at step 13 while it still holds the lease, deletes the row only when it still holds exactly the value read. A nudge made during the cycle therefore survives it and earns one more cycle after the gap, and any number of nudges made before the cycle started are consumed by it. A cycle that ends early (a lost lease, an exit 12, a crash) deletes nothing; a cycle that hit `poll.deadline` completed and consumes. The poll report and the `poll_cycle` log record gain `nudge_consumed` (true when this cycle deleted the row).
+
+**Bounds.** A nudged cycle is an ordinary cycle: the poll lease, `poll.deadline`, `poll.max_snapshots`, the host pauses and timeouts, `limits.rounds_per_day` at submission, `max_rounds`, the launch capacity and the binding backoff all apply unchanged. Nudges add at most one cycle per `poll.nudge_gap` to the cron cycles, whatever their number.
+
+**Cron.** With `cron.nudge: true`, `cron install` writes one more line in the block, right after the schedule line: `* * * * * . '<env_file>' && '<absolute review-watch>' poll --if-nudged --quiet` (the `. '<env_file>' &&` part only with `cron.env_file`), under the same values and refusals as the schedule line. The reader accepts the block with or without that line as one this tool writes, so `cron install` replaces a block written without it (in either direction) and `cron uninstall` removes both lines. The stray poll line scan is unchanged.
+
+**Config.**
+
+| Key | Default | Notes |
+|---|---|---|
+| `poll.nudge_gap` | `2m` | 1 m to 1 h; the shortest time from the start of the last cycle to a nudged one |
+| `cron.nudge` | `false` | adds the `poll --if-nudged` line to the cron block |
+
+Both are global scalars, settable from the environment (`REVIEW_WATCH_POLL__NUDGE_GAP`, `REVIEW_WATCH_CRON__NUDGE`); neither is a safety key. A value read in a hook's environment does not reach the cron cycle, which reads its own.
+
+**Output.** `status` gains `nudge: {pending, pending_since, requests}` (`pending` false with the other two null when there is no row). The poll report gains `nudge_consumed` and `not_due`.
+
+**Untrusted text.** None enters: `nudge` takes no value from its caller and stores only its own clock and a count, and `poll --if-nudged` reads only what review-watch stored.
+
+**Residual risks.** A caller that nudges in a loop causes one ordinary cycle per `poll.nudge_gap` (with the defaults, 30 more cycles an hour, each with one listing and one identity read per host); raise the gap or turn `cron.nudge` off to bound it further. A nudge in a hook environment that points at another state directory than cron's fails with `store_missing`, but one that points at another existing store is recorded there, where no cycle consumes it.
+
 ## Commands
 
 ### Flags
@@ -589,7 +632,7 @@ A permanent skip is final in both columns: `reject` would otherwise turn it into
 
 `review-watch poll [--repo <id>] [--no-start] [--json]`
 
-Runs the cycle in Detection and the poll cycle. Exit 0 or 12. `--json` prints the poll report: `{started_at, finished_at, hosts:[{host, listed, complete, snapshots, snapshots_deferred, error}], discovered, new_items, skipped, out_of_scope, finalized, stale, closed, started, queued, revert_checked, revert_filed, errors:[{host, pr, code, message, details?}], already_running, deadline_hit}`. Every counter is for this cycle: `discovered` (listed candidates in scope), `new_items`, `skipped` (items that became skipped), `out_of_scope`, `finalized`, `stale`, `closed`, `started`, `queued` (rounds left queued), `revert_checked` (PRs the revert detector checked) and `revert_filed` (decisions it filed; both zero while it is off). `deadline_hit` is true when `poll.deadline` ended the cycle. With `already_running: true` the counts are zero and `started_at` equals `finished_at`. The undecided results per cause (Skip rules) are printed in the human output of `poll` and `status`; they are not in the `--json` documents.
+Runs the cycle in Detection and the poll cycle. Exit 0 or 12. `--json` prints the poll report: `{started_at, finished_at, hosts:[{host, listed, complete, snapshots, snapshots_deferred, error}], discovered, new_items, skipped, out_of_scope, finalized, stale, closed, started, queued, revert_checked, revert_filed, errors:[{host, pr, code, message, details?}], already_running, deadline_hit}`. Every counter is for this cycle: `discovered` (listed candidates in scope), `new_items`, `skipped` (items that became skipped), `out_of_scope`, `finalized`, `stale`, `closed`, `started`, `queued` (rounds left queued), `revert_checked` (PRs the revert detector checked) and `revert_filed` (decisions it filed; both zero while it is off). `deadline_hit` is true when `poll.deadline` ended the cycle. With `already_running: true` the counts are zero and `started_at` equals `finished_at`. The undecided results per cause (Skip rules) are printed in the human output of `poll` and `status`; they are not in the `--json` documents. (A 1.x release adds `nudge` and `poll --if-nudged`: Early poll, not in effect.)
 
 ### `list`
 
