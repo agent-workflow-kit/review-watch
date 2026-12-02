@@ -43,7 +43,7 @@ from . import gate, gateway, post
 from .audit import AuditWriter
 from .bind import RoundFacts, bind_facts
 from .config import LoadedConfig, RepoSettings
-from .discover import CycleHealth, parse_version, supported_version
+from .discover import CycleHealth, VersionKind, classify_version
 from .errors import CliError
 from .hardrules import HardRuleConfig, HardRuleResult, check_hard_rules
 from .leases import CasLost, LeaseHeld, LeaseLost, round_lease_name
@@ -268,12 +268,7 @@ class AutoStep(gate.GateStep):
                 return False  # decided nothing: not remembered
             if res.outcome in (gateway.Outcome.TIMEOUT, gateway.Outcome.CANCELLED):
                 return False  # a lost answer decides nothing: not remembered
-            text = (
-                parse_version("pr-comment", res.stdout)
-                if res.outcome is gateway.Outcome.EXITED and res.returncode == 0
-                else None
-            )
-            self._pc_ok = text is not None and supported_version("pr-comment", text)
+            self._pc_ok = classify_version("pr-comment", res).kind is VersionKind.OK
         return self._pc_ok
 
     def _auto(self, round_id: str) -> str:

@@ -1218,3 +1218,81 @@ def test_the_fake_crontab_refuses_any_other_argv() -> None:
     with gateway.use_backend(fake), pytest.raises(gateway.GatewayRefusal):
         gateway.run(["crontab", "-r"], timeout=5)
     assert os.environ.get("HOME")
+
+
+# --- compare_block (the readiness check's read-only comparison) ------------------------
+
+
+def _ctx(config_file: Path) -> Any:
+    import argparse
+    import sys
+
+    from review_watch.command import Context
+    from review_watch.config import load_config
+    from review_watch.render import Output
+
+    return Context(
+        "validate", argparse.Namespace(), load_config(str(config_file)),
+        Output(sys.stdout, sys.stderr), True, False, False, "auto:x", "default", (), (), False,
+    )  # fmt: skip
+
+
+def test_compare_block_states_and_it_only_reads(
+    crontab: FakeCrontab, world: Path, config_file: Path, tmp_path: Path
+) -> None:
+    ctx = _ctx(config_file)
+    assert cron.compare_block(ctx).state == "absent"
+    crontab.text = "0 * * * * other\n"
+    assert cron.compare_block(ctx).state == "absent"
+    assert (
+        cron.compare_block(ctx, read=lambda: "# review-watch managed v1\n").cause == "missing_end"
+    )
+    assert crontab.writes == []
+    # a block written by cron install, with the default schedule and with another one
+    block_lines = cron.render_block(cron._spec(ctx, "*/5 * * * *"))
+    crontab.text = "\n".join(block_lines) + "\n"
+    state = cron.compare_block(ctx)
+    assert state.state == "installed" and state.path == tuple(cron.parse_block(block_lines).path)
+    other = cron.render_block(cron._spec(ctx, "7 * * * *"))
+    crontab.text = "\n".join(other) + "\n"
+    assert cron.compare_block(ctx).state == "installed"
+    assert cron.block_path_dirs(cron.compare_block(ctx)) == cron.parse_block(other).path
+    # nudge turned on in the config: the installed block lacks its line
+    nudge = tmp_path / "nudge.yaml"
+    nudge.write_text("hosts: [git.example.com]\ncron: {nudge: true}\n", encoding="utf-8")
+    assert cron.compare_block(_ctx(nudge)).state == "outdated"
+    assert crontab.writes == [] and crontab.reads >= 5
+    assert crontab.text == "\n".join(other) + "\n"
+
+
+def test_compare_block_translates_every_refusal_into_a_state(
+    crontab: FakeCrontab, world: Path, config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(config_file)
+
+    def read(text: str) -> Any:
+        return lambda: text
+
+    assert cron.compare_block(ctx, read=read("a\x00")).cause == "nul"
+    assert cron.compare_block(ctx, read=read("a\x00")).state == "unreadable"
+    assert cron.compare_block(ctx, read=read("#" * 2_000_000)).state == "unreadable"
+
+    def gone() -> str:
+        from review_watch.errors import CliError
+
+        raise CliError("tool_missing", "crontab", reason="tool_missing")
+
+    assert cron.compare_block(ctx, read=gone).state == "no_crontab"
+    monkeypatch.setattr(cron, "find_executable", lambda: None)
+    built = cron.compare_block(ctx, read=read(""))
+    assert (built.state, built.key) == ("unbuildable", "cron")
+
+
+def test_compare_block_never_prints_the_command_word_debug_line(
+    crontab: FakeCrontab, world: Path, config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ctx = _ctx(config_file)
+    ctx.out.verbose = True
+    (world / "gatectl").unlink()
+    cron.compare_block(ctx)
+    assert "not found on PATH" not in capsys.readouterr().err

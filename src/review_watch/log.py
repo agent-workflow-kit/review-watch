@@ -585,8 +585,9 @@ def resolve_root(root: Path | str | None) -> Path:
     return state_dir() if root is None else Path(root)
 
 
-def _check_fd(fd: int, path: Path, *, tighten: bool) -> os.stat_result:
-    info = os.fstat(fd)
+def _check_info(info: os.stat_result, path: Path) -> None:
+    """The writer's rule for a log file, from a ``stat`` result (an open descriptor's or an
+    ``lstat``'s): a regular file, ours, with one link."""
     if not stat.S_ISREG(info.st_mode):
         raise StateUnsafe(f"{path} is unsafe: it is not a regular file", reason="not_a_file")
     if info.st_uid != os.geteuid():
@@ -595,9 +596,47 @@ def _check_fd(fd: int, path: Path, *, tighten: bool) -> os.stat_result:
         )
     if info.st_nlink != 1:
         raise StateUnsafe(f"{path} is unsafe: it has several hard links", reason="hardlinked")
+
+
+def _check_fd(fd: int, path: Path, *, tighten: bool) -> os.stat_result:
+    info = os.fstat(fd)
+    _check_info(info, path)
     if tighten and stat.S_IMODE(info.st_mode) != 0o600:
         os.fchmod(fd, 0o600)
     return info
+
+
+def check_state_files(root: Path | str | None, files: Iterable[str]) -> bool:
+    """Judge the state directory and its files without opening or creating anything.
+
+    The directory, ``tmp/`` and ``jobs/`` follow the private-directory rule; each of ``files``
+    present follows the log writer's descriptor rule as an ``lstat`` (a symlink is refused, never
+    followed). A loose mode is not a failure (the writer tightens it; this never does). Returns
+    False when the state directory does not exist, True otherwise; raises the same
+    :class:`StateUnsafe` (or I/O error) the writers would.
+    """
+    base = resolve_root(root)
+    try:
+        check_private_dir(base)
+    except FileNotFoundError:
+        return False
+    for sub in ("tmp", "jobs"):
+        try:
+            check_private_dir(base / sub)
+        except FileNotFoundError:
+            continue
+    for name in files:
+        path = base / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise _io_error(error, path) from error
+        if stat.S_ISLNK(info.st_mode):
+            raise StateUnsafe(f"{path} is unsafe: it is a symlink", reason="symlink")
+        _check_info(info, path)
+    return True
 
 
 def open_state_file(root: Path, name: str, *, append: bool) -> int:

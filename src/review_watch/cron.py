@@ -49,6 +49,7 @@ import os
 import re
 import sys
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
@@ -87,7 +88,12 @@ def valid_schedule(schedule: str) -> bool:
 
 
 class SpecError(ValueError):
-    """A value that cannot be written into the block."""
+    """A value that cannot be written into the block. ``key`` names the setting at fault (the
+    readiness check reports it; ``cron install`` says ``cron`` as it always has)."""
+
+    def __init__(self, message: str, key: str = "cron") -> None:
+        super().__init__(message)
+        self.key = key
 
 
 class BlockProblem(ValueError):
@@ -146,13 +152,14 @@ def _unsafe(value: str, banned: str) -> bool:
     return False
 
 
-def _path_word(value: str, what: str, banned: str) -> str:
+def _path_word(value: str, what: str, banned: str, key: str = "cron") -> str:
     if not value.startswith("/"):
-        raise SpecError(f"{what} must be an absolute path")
+        raise SpecError(f"{what} must be an absolute path", key)
     if _unsafe(value, banned):
         raise SpecError(
             f"{what} must not contain a control character, a quote, '%', '$', a backtick"
-            " or a backslash"
+            " or a backslash",
+            key,
         )
     return value
 
@@ -169,16 +176,16 @@ _SCHEDULE_RULE: Final = (
 
 def _check(spec: BlockSpec) -> None:
     if not valid_schedule(spec.schedule):
-        raise SpecError(_SCHEDULE_RULE)
+        raise SpecError(_SCHEDULE_RULE, "cron.schedule")
     _path_word(spec.exe, "the review-watch executable path", _QUOTED_BANNED)
     if spec.env_file is not None:
-        _path_word(spec.env_file, "cron.env_file", _QUOTED_BANNED)
+        _path_word(spec.env_file, "cron.env_file", _QUOTED_BANNED, "cron.env_file")
     if not spec.path:
-        raise SpecError("PATH needs at least one directory")
+        raise SpecError("PATH needs at least one directory", "PATH")
     for directory in spec.path:
-        _path_word(directory, "a PATH directory", _VALUE_BANNED + ":")
+        _path_word(directory, "a PATH directory", _VALUE_BANNED + ":", "PATH")
         if directory != directory.strip():
-            raise SpecError("a PATH directory must not start or end with whitespace")
+            raise SpecError("a PATH directory must not start or end with whitespace", "PATH")
     for name, value in spec.xdg:
         if name not in _XDG:
             raise SpecError(f"{name} is not a variable the block carries")
@@ -433,7 +440,7 @@ def _config_error(message: str, key: str | None = None) -> CliError:
     return CliError("config_invalid", message, details={"key": key} if key else None)
 
 
-def _tool_directories(ctx: Context) -> list[str]:
+def _tool_directories(ctx: Context, *, debug: bool = True) -> list[str]:
     dirs: list[str] = []
     for key in _TOOL_KEYS:
         word = getattr(ctx.config.settings, f"{key}_cmd")[0]
@@ -446,7 +453,7 @@ def _tool_directories(ctx: Context) -> list[str]:
             dirs.append(os.path.normpath(os.path.dirname(word)))
         elif (found := _which(word)) is not None:
             dirs.append(os.path.dirname(found))
-        else:
+        elif debug:
             ctx.out.debug(f"{key}_cmd: {word} not found on PATH; no PATH entry for it")
     return dirs
 
@@ -455,7 +462,16 @@ def _home() -> str:
     return os.path.expanduser("~")
 
 
-def _spec(ctx: Context, schedule: str) -> BlockSpec:
+def expand_env_file(value: str | None) -> str | None:
+    """``cron.env_file`` as the block carries it: a leading ``~/`` is the home directory."""
+    if value is not None and value.startswith("~/"):
+        return _home() + value[1:]
+    return value
+
+
+def _build(ctx: Context, schedule: str, *, debug: bool = True) -> BlockSpec:
+    """The spec ``cron install`` would write: raises ``CliError`` (no executable, a tool command
+    that cannot run under cron) or :class:`SpecError` (a value that cannot be written)."""
     exe = find_executable()
     if exe is None:
         raise CliError(
@@ -466,21 +482,21 @@ def _spec(ctx: Context, schedule: str) -> BlockSpec:
         )
     home = _home()
     seen: dict[str, None] = {}
-    for directory in [*_tool_directories(ctx), f"{home}/.local/bin", *_FIXED_PATH]:
+    for directory in [*_tool_directories(ctx, debug=debug), f"{home}/.local/bin", *_FIXED_PATH]:
         seen.setdefault(directory)
-    env_file = ctx.config.settings.cron.env_file
-    if env_file is not None and env_file.startswith("~/"):
-        env_file = home + env_file[1:]
+    env_file = expand_env_file(ctx.config.settings.cron.env_file)
     xdg = tuple((name, os.environ[name]) for name in _XDG if os.environ.get(name))
+    spec = BlockSpec(schedule, exe, env_file, tuple(seen), xdg, ctx.config.settings.cron.nudge)
+    render_block(spec)
+    return spec
+
+
+def _spec(ctx: Context, schedule: str) -> BlockSpec:
     try:
         # The refusal text never echoes the value (it may hold control characters).
-        return_spec = BlockSpec(
-            schedule, exe, env_file, tuple(seen), xdg, ctx.config.settings.cron.nudge
-        )
-        render_block(return_spec)
+        return _build(ctx, schedule)
     except SpecError as exc:
         raise _config_error(f"cannot write the cron block: {exc}", "cron") from exc
-    return return_spec
 
 
 # --- the crontab calls --------------------------------------------------------------------
@@ -492,7 +508,7 @@ def _refusal(problem: BlockProblem) -> CliError:
     return usage_error(str(problem), cause=problem.cause, tool="crontab")
 
 
-def _read_table() -> str:
+def read_table() -> str:
     result = gateway.crontab_read()
     error = from_gateway_result("crontab", result)
     if error is not None:
@@ -513,8 +529,83 @@ def _read_table() -> str:
     )
 
 
+@dataclass(frozen=True)
+class BlockState:
+    """How the installed crontab compares with the block ``cron install`` would write now.
+
+    ``state`` is ``installed`` (the same block; any valid schedule passes), ``outdated`` (a block
+    this tool wrote that differs), ``invalid`` (the reader refuses it; ``cause``), ``unbuildable``
+    (``cron install`` could not build its own block; ``key`` names the setting), ``absent`` (no
+    block), ``unreadable`` (the table could not be read, is over 1 MiB or holds a NUL; ``cause``
+    when known) or ``no_crontab`` (no ``crontab`` program). ``stray_poll_line`` is as
+    ``cron install`` reports it; ``path`` is the ``PATH`` of the installed block (empty when
+    there is none).
+    """
+
+    state: str
+    cause: str | None = None
+    key: str | None = None
+    stray_poll_line: bool = False
+    path: tuple[str, ...] = ()
+
+
+def block_path_dirs(state: BlockState) -> tuple[str, ...]:
+    """The ``PATH`` directories of the installed block, which is what the cron ``poll`` searches."""
+    return state.path
+
+
+def compare_block(ctx: Context, *, read: Callable[[], str] | None = None) -> BlockState:
+    """Read the crontab once and compare its block with the one ``cron install`` would write
+    from this process's config and environment. Writes nothing; every refusal the read or the
+    build can raise becomes a state, never an exception (``CliError`` and ``BlockProblem`` are
+    translated). The installed table is judged first, the built block second."""
+    try:
+        text = (read or read_table)()
+    except CliError as error:
+        return BlockState("no_crontab" if error.code == "tool_missing" else "unreadable")
+    try:
+        lines, _, span = _locate(text)
+    except BlockProblem as problem:
+        if problem.cause in ("nul", "too_large"):
+            return BlockState("unreadable", cause=problem.cause)
+        return BlockState("invalid", cause=problem.cause)
+    outside = [
+        line for index, line in enumerate(lines) if span is None or not span[0] <= index <= span[1]
+    ]
+    stray = any(_is_stray(line) for line in outside)
+    installed = None if span is None else lines[span[0] : span[1] + 1]
+    schedule = ctx.config.settings.cron.schedule
+    if installed is not None:
+        installed_spec = parse_block(installed)  # ``_locate`` has checked that it parses
+        path = installed_spec.path
+        if valid_schedule(installed_spec.schedule):
+            schedule = installed_spec.schedule
+    else:
+        path = ()
+    env_file = ctx.config.settings.cron.env_file
+    if env_file is not None and not env_file.startswith(("~/", "/")):
+        return BlockState("unbuildable", key="cron.env_file", stray_poll_line=stray, path=path)
+    try:
+        built = render_block(_build(ctx, schedule, debug=False))
+        plan_install(text, built)  # a table that would grow over 1 MiB is refused
+    except SpecError as exc:
+        return BlockState("unbuildable", key=exc.key, stray_poll_line=stray, path=path)
+    except BlockProblem:
+        return BlockState("unbuildable", key="cron", stray_poll_line=stray, path=path)
+    except CliError as error:
+        key = error.details.get("key")
+        return BlockState(
+            "unbuildable", key=key if isinstance(key, str) else "cron", stray_poll_line=stray,
+            path=path,
+        )  # fmt: skip
+    if installed is None:
+        return BlockState("absent", stray_poll_line=stray)
+    state = "installed" if installed == built else "outdated"
+    return BlockState(state, stray_poll_line=stray, path=path)
+
+
 def _write_table(before: str, after: str) -> None:
-    if _read_table() != before:
+    if read_table() != before:
         raise CliError(
             "failed",
             "the crontab changed while review-watch was editing it; nothing was written,"
@@ -544,7 +635,7 @@ def _install(ctx: Context) -> CommandResult:
     elif not valid_schedule(schedule):
         raise usage_error(f"--schedule: {_SCHEDULE_RULE}")
     block = render_block(_spec(ctx, schedule))
-    before = _read_table()
+    before = read_table()
     try:
         plan = plan_install(before, block)
     except BlockProblem as problem:
@@ -577,7 +668,7 @@ def _install(ctx: Context) -> CommandResult:
 
 
 def _uninstall(ctx: Context) -> CommandResult:
-    before = _read_table()
+    before = read_table()
     try:
         plan = plan_uninstall(before)
     except BlockProblem as problem:

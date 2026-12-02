@@ -1,0 +1,448 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-watch/cli/validate.json",
+  "title": "validate --json",
+  "description": "The readiness check (exit 0): warnings and notes may be present. A failure prints only the error envelope (cli/error.json). Every message is fixed text; no config value, hook command, environment value, token, crontab line or raw sibling output is printed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ok",
+    "checks",
+    "tools",
+    "store",
+    "cron",
+    "probe",
+    "warnings",
+    "notes"
+  ],
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 13,
+      "maxItems": 13,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "status",
+          "message"
+        ],
+        "properties": {
+          "name": {
+            "enum": [
+              "config",
+              "state_dir",
+              "store",
+              "forgectl",
+              "review-run",
+              "pr-comment",
+              "gatectl",
+              "jobsctl",
+              "cron",
+              "env_file",
+              "hooks",
+              "settings",
+              "probe"
+            ]
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "warning",
+              "skipped"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 32
+          }
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "path",
+          "version",
+          "required"
+        ],
+        "properties": {
+          "name": {
+            "enum": [
+              "forgectl",
+              "review-run",
+              "pr-comment",
+              "gatectl",
+              "jobsctl"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+          },
+          "required": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9]+\\.[0-9]+\\.x$"
+          }
+        }
+      }
+    },
+    "store": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "schema_version"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "present",
+            "missing",
+            "outdated",
+            "busy"
+          ]
+        },
+        "schema_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "cron": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "installed",
+            "outdated",
+            "invalid",
+            "unbuildable",
+            "absent",
+            "unreadable",
+            "no_crontab"
+          ]
+        }
+      }
+    },
+    "probe": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hosts",
+            "complete"
+          ],
+          "properties": {
+            "hosts": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "host",
+                  "token_source",
+                  "me_matches_login",
+                  "error"
+                ],
+                "properties": {
+                  "host": {
+                    "$ref": "../defs.json#/$defs/host"
+                  },
+                  "token_source": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "enum": [
+                          "token_env",
+                          "token_command",
+                          "stored_login",
+                          "none"
+                        ]
+                      }
+                    ]
+                  },
+                  "me_matches_login": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                  }
+                }
+              }
+            },
+            "complete": {
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "warnings": {
+      "type": "array",
+      "maxItems": 101,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "key",
+          "message",
+          "details"
+        ],
+        "properties": {
+          "code": {
+            "enum": [
+              "store_missing",
+              "store_busy",
+              "gatectl_missing",
+              "jobsctl_missing",
+              "crontab_unreadable",
+              "cron_block_invalid",
+              "cron_block_outdated",
+              "cron_block_unbuildable",
+              "cron_path_unresolved",
+              "stray_poll_line",
+              "env_file_missing",
+              "env_file_unsafe",
+              "hook_refused",
+              "hook_unresolved",
+              "auto_approve_no_paths",
+              "auto_approve_no_trusted_authors",
+              "revert_without_approve_policy",
+              "probe_host_failed",
+              "probe_no_credential",
+              "probe_me_mismatch",
+              "probe_deadline",
+              "output_truncated"
+            ]
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "details": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "missing_end",
+                      "orphan_end",
+                      "nested_start",
+                      "duplicate_block",
+                      "foreign_version",
+                      "block_too_large",
+                      "edited_block",
+                      "nul",
+                      "too_large"
+                    ]
+                  },
+                  "tool": {
+                    "enum": [
+                      "forgectl",
+                      "review-run",
+                      "pr-comment",
+                      "gatectl",
+                      "jobsctl"
+                    ]
+                  },
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                  },
+                  "required": {
+                    "type": "string",
+                    "maxLength": 32
+                  },
+                  "found": {
+                    "type": "string",
+                    "maxLength": 32
+                  },
+                  "hosts": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "host",
+                        "code"
+                      ],
+                      "properties": {
+                        "host": {
+                          "$ref": "../defs.json#/$defs/host"
+                        },
+                        "code": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "maxItems": 101,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "key",
+          "message",
+          "details"
+        ],
+        "properties": {
+          "code": {
+            "enum": [
+              "store_outdated",
+              "jobsctl_inline",
+              "crontab_missing",
+              "cron_block_absent",
+              "no_notification_hook",
+              "template_unused",
+              "daily_limit_off",
+              "external_authors_review",
+              "output_truncated"
+            ]
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "details": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "missing_end",
+                      "orphan_end",
+                      "nested_start",
+                      "duplicate_block",
+                      "foreign_version",
+                      "block_too_large",
+                      "edited_block",
+                      "nul",
+                      "too_large"
+                    ]
+                  },
+                  "tool": {
+                    "enum": [
+                      "forgectl",
+                      "review-run",
+                      "pr-comment",
+                      "gatectl",
+                      "jobsctl"
+                    ]
+                  },
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                  },
+                  "required": {
+                    "type": "string",
+                    "maxLength": 32
+                  },
+                  "found": {
+                    "type": "string",
+                    "maxLength": 32
+                  },
+                  "hosts": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "host",
+                        "code"
+                      ],
+                      "properties": {
+                        "host": {
+                          "$ref": "../defs.json#/$defs/host"
+                        },
+                        "code": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

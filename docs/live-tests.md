@@ -178,6 +178,7 @@ test answers.
 |---|---|---|
 | `test_version_is_one_line_tool_x_y_z` | `--version` of review-run, pr-comment, forgectl, jobsctl and gatectl prints one line `<tool> X.Y.Z`, exit 0, at most 4 KiB, not `0.0.0`, the pinned minor (checked for review-run, pr-comment and forgectl: `PINNED` covers three tools; jobsctl and gatectl are checked for the line format only) (tool) | PR #99 |
 | `test_preflight_accepts_the_installed_tools` | `poll --no-start` passes the version preflight against the installed tools | PR #99, PR #92 |
+| `test_validate_probe_passes_in_a_world_with_a_stub_crontab` | `validate --probe --json` in a world (real forgectl, the reviewer token, the private home) exits 0, the `forgectl`, `review-run` and `pr-comment` tools report a version, every probed host has a `token_source` other than `none` and `me_matches_login` true; it runs only the three `--version` calls and `whoami` (not billed). `validate` always runs `crontab -l`, and the suite never touches your crontab: the child gets a stub `crontab` in a private directory first on its `PATH` that answers `no crontab for` and exits 1, so the cron state is `absent`; the real cron check is covered by `tests/test_cron.py` and the macOS checklist (#38, `validate` with and without a crontab) | #48 |
 | `test_signals_end_a_read_command_as_128_plus_n_with_no_output` | SIGINT, SIGTERM and SIGHUP end a forgectl read as 130, 143, 129 with no stdout, using a sleeping stub for `gh` and `glab` | PR #11 |
 | `test_review_requested_listing_follows_the_request_state` | `prs --review-requested-from me` lists an outstanding request; GitHub stops listing it after a review, GitLab keeps listing a finished one but its request state is no longer `outstanding` | PR #11 |
 | `test_prs_order_is_updated_desc_then_pr_asc` | the real ordering of `prs` | PR #11 |
@@ -370,6 +371,9 @@ Run these once per release candidate, supervised, and note the result on #37.
     --from <merge commit> --to <revert's merge commit>` (`ahead`) and the revert's default title
     (`Revert "<title>"`); with `revert.enabled`, `revert.settle: "0"` and an approve gate `allow`
     at the merged head, `poll` files one `disagree --signal revert`; a second `poll` files none.
+16. `review-watch validate --probe` with the real crontab, with no crontab and with the installed
+    block (also on macOS, #38): `cron.state` is `absent`, `installed` and `installed`; after a
+    first `poll` and `cron install` it exits 0 with no warnings.
 
 ## First supervised run
 

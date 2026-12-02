@@ -671,6 +671,23 @@ def _decode(data: bytes | bytearray) -> str:
     return bytes(data).decode("utf-8", "surrogateescape")
 
 
+def resolve_program(word: str, env: Mapping[str, str] | None = None) -> str | None:
+    """The absolute path ``word`` runs as, or None when it does not resolve.
+
+    One rule everywhere a program is looked up without running it: a word with a ``/`` must be an
+    existing executable file (a relative one is resolved against the process's working directory,
+    as a spawn does); a bare name is looked up on ``PATH`` of ``env`` (default: this process's)
+    with :func:`shutil.which`. Nothing is run and nothing changes.
+    """
+    if not isinstance(word, str) or not word or "\0" in word:
+        return None
+    if "/" in word:
+        path = os.path.abspath(word)
+        return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+    source = os.environ if env is None else env
+    return shutil.which(word, path=source.get("PATH", os.defpath))
+
+
 def _resolves(call: Call) -> bool:
     """Whether ``argv[0]`` names an existing file, or a name found on the child's PATH."""
     program = call.argv[0]
@@ -883,9 +900,30 @@ def forgectl(
     stdin: str | bytes | None = None,
     cwd: str | os.PathLike[str] | None = None,
     cancel: threading.Event | None = None,
+    timeout: float | None = None,
 ) -> Result:
-    """Run forgectl (reads only), 120 s."""
-    return _tool(cmd, args, TIMEOUT_FORGECTL, stdin=stdin, cwd=cwd, cancel=cancel)
+    """Run forgectl (reads only), 120 s. ``timeout`` asks for less (never more): the readiness
+    check spends one budget over many calls."""
+    if timeout is None:
+        timeout = TIMEOUT_FORGECTL
+    elif (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 < timeout <= TIMEOUT_FORGECTL
+    ):
+        raise GatewayRefusal(f"forgectl timeout must be above 0 and at most {TIMEOUT_FORGECTL} s")
+    return _tool(cmd, args, timeout, stdin=stdin, cwd=cwd, cancel=cancel)
+
+
+def forgectl_version(
+    cmd: Sequence[str],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    cancel: threading.Event | None = None,
+) -> Result:
+    """``forgectl --version``, bounded (30 s, 4 KiB of stdout): the route of ``validate``. The
+    poll preflight keeps the generic call (120 s, 32 MiB)."""
+    return _version(cmd, cwd=cwd, cancel=cancel)
 
 
 def review_run(

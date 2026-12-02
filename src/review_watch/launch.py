@@ -726,14 +726,10 @@ class Launcher:
                 held,
                 lambda: call(cmd, ["--version"], cwd=self.settings.jobs_dir, cancel=held.cancel),
             )
-            if res.outcome is gateway.Outcome.TIMEOUT:
+            check = discover.classify_version(tool, res)
+            if check.kind is discover.VersionKind.TIMEOUT:
                 raise _Undecided("version_timeout")
-            ok = (
-                res.outcome is gateway.Outcome.EXITED
-                and res.returncode == 0
-                and (text := discover.parse_version(tool, res.stdout)) is not None
-                and discover.supported_version(tool, text)
-            )
+            ok = check.kind is discover.VersionKind.OK
             self._probed[tool] = ok
         if not self._probed[tool]:
             raise _Blocked("tool_too_old", hold=False)
