@@ -887,7 +887,7 @@ def _map_operational(error: sqlite3.OperationalError) -> StoreError | None:
     return None
 
 
-def _wrap_operational(error: sqlite3.OperationalError) -> StoreError:
+def wrap_operational(error: sqlite3.OperationalError) -> StoreError:
     return _map_operational(error) or StoreIOError(f"state.db operation failed: {error}")
 
 
@@ -1274,7 +1274,7 @@ class Store:
         try:
             conn.execute(_BEGIN)
         except sqlite3.OperationalError as error:
-            raise _wrap_operational(error) from error
+            raise wrap_operational(error) from error
         try:
             yield
             conn.execute(_COMMIT)
@@ -1282,7 +1282,7 @@ class Store:
             if conn.in_transaction:
                 conn.execute(_ROLLBACK)
             if isinstance(error, sqlite3.OperationalError):
-                raise _wrap_operational(error) from error
+                raise wrap_operational(error) from error
             raise
 
     @contextmanager
@@ -1297,7 +1297,7 @@ class Store:
         try:
             conn.execute("BEGIN")
         except sqlite3.OperationalError as error:
-            raise _wrap_operational(error) from error
+            raise wrap_operational(error) from error
         try:
             yield
         finally:

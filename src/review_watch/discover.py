@@ -1234,13 +1234,21 @@ def parse_instant(value: object) -> datetime | None:
         return None
     if moment.tzinfo is None:
         return None
-    try:  # a moment at the edge of the calendar overflows in the detector's arithmetic: no evidence
-        utc = moment.astimezone(UTC)
-        utc + timedelta(days=_ARITHMETIC_MARGIN_DAYS)
-        utc - timedelta(days=_ARITHMETIC_MARGIN_DAYS)
-    except (OverflowError, ValueError):
+    # at the calendar's edge the detector's arithmetic overflows: no evidence
+    if not _has_arithmetic_margin(moment):
         return None
     return moment
+
+
+def _has_arithmetic_margin(moment: datetime) -> bool:
+    """True when ``moment`` can move by the margin both ways without leaving the calendar."""
+    try:
+        utc = moment.astimezone(UTC)
+        margin = timedelta(days=_ARITHMETIC_MARGIN_DAYS)
+        later, earlier = utc + margin, utc - margin
+    except (OverflowError, ValueError):
+        return False
+    return earlier < utc < later
 
 
 @dataclass(frozen=True)
