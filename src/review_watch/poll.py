@@ -25,6 +25,11 @@ One cycle (interface: Detection and the poll cycle), in this order:
 9. the full cycle only: ``reconcile_attention`` and one ``OutboxDeliverer`` pass (the hooks);
 10. copy the item events into ``log.jsonl`` (``logsync``) and write the cycle record.
 
+A full cycle (a plain ``poll`` or a due ``poll --if-nudged``: not ``--no-start``, not ``--repo``)
+also writes the ``poll_full_started`` stamp in one lease-guarded transaction right after taking the
+lease (for ``--if-nudged`` that transaction is also the re-check of the not-due rules), and deletes
+the early-poll request it saw in the end-of-cycle transaction (#41, D-28; ``pollstate``).
+
 A failure in one step never skips a later one (it is an ``errors[]`` entry); only a lost lease, a
 cancellation and a missing ``forgectl`` stop the cycle. Every step takes its own leases and
 releases them before it returns. The whole cycle is bounded by ``poll.deadline``: once it passes
@@ -38,6 +43,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any, Final, NoReturn
 
 from . import autopost, discover, hooks, logsync, pollstate, post, revert, snapshots, staleness
@@ -52,7 +58,7 @@ from .discover import (
     PrRead,
     Scope,
 )
-from .errors import CliError, safe_line
+from .errors import CliError, safe_line, usage_error
 from .finalize import Finalizer, FinalizeSettings
 from .items import Change, Items, Rename, SnapshotOutcome
 from .launch import Launcher, LaunchSettings, ensure_jobs_dir
@@ -62,7 +68,16 @@ from .rounds import Attention, Rounds
 from .sanitize import LowerContractMismatch, sanitize_text
 from .skiprules import SkipConfig
 from .start import Starter, collect_wants
-from .store import Store, StoreCorrupt, StoreError, StoreInputError, utc_now
+from .store import (
+    Store,
+    StoreCorrupt,
+    StoreError,
+    StoreInputError,
+    StoreMissing,
+    StoreOutdated,
+    format_utc,
+    utc_now,
+)
 
 LEASE_NAME: Final = "poll"
 ERROR_MESSAGE_MAX: Final = 256
@@ -463,10 +478,12 @@ def build_report(
         "errors": rec.errors,
         "already_running": False,
         "deadline_hit": deadline_hit,
+        "nudge_consumed": False,  # persist sets it
+        "not_due": None,
     }
 
 
-def _already_running(clocks: Clocks) -> dict[str, Any]:
+def _empty_report(clocks: Clocks) -> dict[str, Any]:
     stamp = clocks.now()
     return {
         "started_at": stamp,
@@ -484,9 +501,20 @@ def _already_running(clocks: Clocks) -> dict[str, Any]:
         "revert_checked": 0,
         "revert_filed": 0,
         "errors": [],
-        "already_running": True,
+        "already_running": False,
         "deadline_hit": False,
+        "nudge_consumed": False,
+        "not_due": None,
     }
+
+
+def _already_running(clocks: Clocks) -> dict[str, Any]:
+    return {**_empty_report(clocks), "already_running": True}
+
+
+def _not_due(clocks: Clocks, reason: str) -> dict[str, Any]:
+    """The report of a ``poll --if-nudged`` run that is not due: zero counts, no cycle."""
+    return {**_empty_report(clocks), "not_due": reason}
 
 
 # --- persistence and the log --------------------------------------------------------------
@@ -498,16 +526,24 @@ def persist(
     report: dict[str, Any],
     clocks: Clocks,
     guard: Callable[[], None],
-) -> None:
+    nudge_text: str | None = None,
+) -> bool:
     """Everything ``status`` and the next cycle read, in one transaction.
 
     ``guard`` runs inside the transaction, after it took the write lock: a takeover of the lease
-    writes the ``leases`` row, so it cannot land between this check and the commit."""
+    writes the ``leases`` row, so it cannot land between this check and the commit.
+
+    ``nudge_text`` is the early-poll request this full cycle saw: it is deleted here, by a
+    compare-and-delete on that exact text, when at least one host had a complete listing. Returns
+    whether it was deleted."""
     stamp = clocks.now()
     epoch = clocks.epoch()
     reported = {h["host"]: h for h in report["hosts"]}
     with store.transaction():
         guard()
+        consumed = False
+        if nudge_text is not None and any(x.complete for x in rec.discovery.listings):
+            consumed = pollstate.consume_nudge(store.conn, nudge_text)
         for host, entry in reported.items():
             if host in {u for u in rec.discovery.unvisited}:
                 continue  # not reached: nothing was learned about it
@@ -545,6 +581,7 @@ def persist(
             },
             stamp,
         )
+    return consumed
 
 
 def write_log(
@@ -581,6 +618,7 @@ def _cycle_fields(report: dict[str, Any], version: str | None) -> dict[str, Any]
             "queued",
             "already_running",
             "deadline_hit",
+            "nudge_consumed",
         )
     }
     fields["hosts"] = [
@@ -610,12 +648,19 @@ def run_poll(
     no_start: bool = True,
     loaded: LoadedConfig | None = None,
     hook_flags: Sequence[tuple[str, str]] = (),
+    if_nudged: bool = False,
 ) -> tuple[dict[str, Any], Recorded | None]:
     """One cycle on an open writable store: ``no_start=True`` is the preview (it records and
     finalizes, and cancels, creates, submits and fires nothing), ``no_start=False`` the full
     cycle. ``loaded`` is the configuration with its flags (per-repo settings, the config hash);
     without it the settings alone are used. Returns the report (and what was recorded; None for
-    ``already_running``). Raises ``CliError`` for the exit 12 cases."""
+    ``already_running``). Raises ``CliError`` for the exit 12 cases.
+
+    ``if_nudged`` (``poll --if-nudged``, a full cycle only) re-checks, right after the lease, that
+    the run is still due; if not it writes nothing, releases the lease and returns the
+    ``not_due`` report (no log record). With the lease held elsewhere it writes no log record."""
+    if if_nudged and (no_start or repo is not None):
+        raise usage_error("--if-nudged cannot be combined with --no-start or --repo")
     clocks = clocks or Clocks()
     cancel = cancel or threading.Event()
     if loaded is None:
@@ -626,7 +671,8 @@ def run_poll(
         lease = leases.acquire(LEASE_NAME)
     except LeaseHeld:
         report = _already_running(clocks)
-        write_log(writer, Recorded(report["started_at"], "", Discovery(hosts=())), report, {})
+        if not if_nudged:  # a minute tick that meets a running cycle leaves no record
+            write_log(writer, Recorded(report["started_at"], "", Discovery(hosts=())), report, {})
         return report, None
     root = store.root
     beat = Heartbeat(
@@ -638,8 +684,32 @@ def run_poll(
     )
     beat.start()
     try:
+        nudge_text: str | None = None
+        if not no_start and repo is None:  # a full cycle: stamp it, and see the request
+            stamped = pollstate.stamp_full_start(
+                store,
+                guard=lambda: leases.ensure_held(lease),
+                epoch=clocks.epoch(),
+                ts=clocks.now(),
+                recheck=pollstate.Recheck(parse_duration(settings.poll.nudge_gap), settings.hosts)
+                if if_nudged
+                else None,
+            )
+            if stamped.not_due is not None:
+                return _not_due(clocks, stamped.not_due), None
+            nudge_text = stamped.nudge_text
         return _cycle(
-            loaded, store, leases, lease, repo, clocks, cancel, writer, no_start, hook_flags
+            loaded,
+            store,
+            leases,
+            lease,
+            repo,
+            clocks,
+            cancel,
+            writer,
+            no_start,
+            hook_flags,
+            nudge_text,
         )
     finally:
         beat.stop()
@@ -1047,6 +1117,7 @@ def _cycle(
     writer: LogWriter,
     no_start: bool,
     hook_flags: Sequence[tuple[str, str]],
+    nudge_text: str | None,
 ) -> tuple[dict[str, Any], Recorded | None]:
     settings = loaded.settings
 
@@ -1124,7 +1195,8 @@ def _cycle(
     # What ``status`` and the next cycle read (hosts, pauses, last poll) does not include
     # ``errors[]``, so the errors the alert and hook steps add below need no second persist: they
     # reach the printed report and the log.
-    persist(store, rec, report, clocks, guard)  # the last lease check, inside its transaction
+    # the last lease check, inside its transaction, which also consumes the request this cycle saw
+    report["nudge_consumed"] = persist(store, rec, report, clocks, guard, nudge_text)
     _step(rec, "alert", lambda: _alert_failing_hosts(store, settings, guard, rec))
     if not no_start:
         templates = settings.templates.by_hook()
@@ -1150,6 +1222,8 @@ def human_lines(report: dict[str, Any], rec: Recorded | None) -> list[str]:
     """One line per notable event and a summary line (every untrusted string sanitized)."""
     if report["already_running"]:
         return ["another poll is running; nothing done"]
+    if report["not_due"] is not None:
+        return [f"not due: {report['not_due']}"]
     lines: list[str] = []
     if rec is not None:
         for change in rec.changes:
@@ -1182,11 +1256,42 @@ def human_lines(report: dict[str, Any], rec: Recorded | None) -> list[str]:
     return lines
 
 
+def _nudge_precheck(settings: Settings, clocks: Clocks) -> str | None:
+    """The not-due reason of ``poll --if-nudged`` before the lease, or None when it is due.
+
+    The store is opened read-only (nothing is created or migrated): a missing, empty or older
+    store is ``not_requested``, silently, so cron does not mail every minute; any other store
+    error (corrupt, unsafe, busy) propagates as exit 12."""
+    try:
+        store = Store.open(readonly=True, clock=clocks.now)
+    except (StoreMissing, StoreOutdated):
+        return "not_requested"
+    with store:
+        now = clocks.epoch()
+        with store.read_snapshot():
+            return pollstate.nudge_due(
+                now=now,
+                gap=parse_duration(settings.poll.nudge_gap),
+                requested=pollstate.load_nudge(store.conn) is not None,
+                stamp=pollstate.load_stamp(store.conn),
+                pauses=pollstate.load_pauses(store.conn, now),
+                hosts=settings.hosts,
+            )
+
+
 def poll_command(ctx: Context) -> CommandResult:
     repo = ctx.args.repo
     if repo is not None:
         discover.check_repo_filter(repo)
+    if_nudged = bool(ctx.args.if_nudged)
+    if if_nudged and (ctx.args.no_start or repo is not None):
+        raise usage_error("--if-nudged cannot be combined with --no-start or --repo")
     clocks = Clocks()
+    if if_nudged:
+        reason = _nudge_precheck(ctx.config.settings, clocks)
+        if reason is not None:
+            report = _not_due(clocks, reason)
+            return CommandResult(report, human_lines(report, None))
     with Store.open(clock=clocks.now) as store:
         report, rec = run_poll(
             ctx.config.settings,
@@ -1196,8 +1301,31 @@ def poll_command(ctx: Context) -> CommandResult:
             no_start=bool(ctx.args.no_start),
             loaded=ctx.config,
             hook_flags=ctx.hooks,
+            if_nudged=if_nudged,
         )
     return CommandResult(report, human_lines(report, rec))
+
+
+def _rfc3339(epoch: int) -> str:
+    return format_utc(datetime.fromtimestamp(epoch, UTC))
+
+
+def nudge_command(ctx: Context) -> CommandResult:
+    """Record one coalesced early-poll request and return (#41, D-28).
+
+    No argument, no stdin, no network, no gateway call, no lease, no hook, no log or audit record,
+    and no value from the caller: the row holds only this process's clock and counters. The store
+    is opened write-capable but is never created or migrated (``store_missing`` 10,
+    ``store_outdated`` 12), so a caller pointed at another state directory fails visibly."""
+    now = int(time.time())
+    with Store.open(existing=True) as store:
+        row = pollstate.record_nudge(store, now, store.now())
+    result = {
+        "requested_at": _rfc3339(row.last),
+        "pending_since": _rfc3339(row.since),
+        "requests": row.count,
+    }
+    return CommandResult(result, [f"early poll requested ({row.count} pending)"])
 
 
 __all__ = [
@@ -1205,6 +1333,7 @@ __all__ = [
     "Recorded",
     "discover_and_record",
     "human_lines",
+    "nudge_command",
     "poll_command",
     "run_poll",
 ]

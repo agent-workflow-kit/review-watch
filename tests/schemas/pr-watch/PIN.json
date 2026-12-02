@@ -1,0 +1,23 @@
+{
+  "tool": "pr-watch",
+  "tag": "v0.34.2",
+  "commit": "9f261a62286816887d933be33c2d0b89a5567124",
+  "files": {
+    "defs.json": {
+      "source": "schemas/defs.json",
+      "sha256": "7f7f76d372b9fb04a3b3dc89ebbd51ee4b20b5bbadb787e4e664f511b2b72ccd"
+    },
+    "event.json": {
+      "source": "schemas/event.json",
+      "sha256": "5b4e5b5c99bb28b52263d04b26325ed468408ff1ccba248b2870b532055e9f2c"
+    },
+    "hooks/on-pushed.json": {
+      "source": "schemas/hooks/on-pushed.json",
+      "sha256": "55e4ab6d3cb7d51e6fc677578507a33606b9d6ec688a9e9b0c9400b7d7a18901"
+    },
+    "golden/on-pushed.json": {
+      "source": "tests/golden/hooks/on-pushed.json",
+      "sha256": "87e6a630e9675795eb413b4a03b4b6b1bd1991a458f998a4de4cd438e90b1cfd"
+    }
+  }
+}

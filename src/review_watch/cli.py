@@ -45,7 +45,7 @@ from .export import export_command
 from .hooks import MAX_FLAG_HOOKS, with_flag_hooks
 from .humanact import reject_command, rerun_command, resume_command
 from .log import LOCATION_PATTERN, LogWriter
-from .poll import poll_command
+from .poll import nudge_command, poll_command
 from .post import accept_command
 from .prune import prune_command
 from .readcmds import list_command, logs_command, show_command, status_command
@@ -309,7 +309,12 @@ def _add_globals(b: _Builder, *, suppress: bool) -> None:
 def _poll(b: _Builder) -> None:
     b.value("--repo", _text, "ID", "only this repo id")
     b.flag("--no-start", "discover and record, start no review")
+    b.flag("--if-nudged", "run a full cycle only when an early poll was requested and is due")
     b.hooks()
+
+
+def _nudge(b: _Builder) -> None:
+    """No flag and no positional of its own: nothing the caller passes reaches the request."""
 
 
 def _list(b: _Builder) -> None:
@@ -414,6 +419,7 @@ def _browse(b: _Builder) -> None:
 # name -> (help, flag adder); iteration order is the help order.
 COMMANDS: Final[dict[str, tuple[str, Callable[[_Builder], None]]]] = {
     "poll": ("find review requests and start reviews", _poll),
+    "nudge": ("ask for an early poll (recorded, run by cron)", _nudge),
     "list": ("list items with their latest round", _list),
     "show": ("show one item and round", _show),
     "edit": ("edit a draft", _edit),
@@ -461,6 +467,7 @@ def not_implemented(ctx: Context) -> CommandResult:
 HANDLERS: dict[str, Handler] = {name: not_implemented for name in COMMANDS}
 HANDLERS["cron"] = cron_command
 HANDLERS["poll"] = poll_command
+HANDLERS["nudge"] = nudge_command
 HANDLERS["list"] = list_command
 HANDLERS["show"] = show_command
 HANDLERS["status"] = status_command

@@ -88,7 +88,8 @@ def test_the_markers_are_found() -> None:
     assert len(marked("hook post-attention")) == 1
     assert len(marked("hook pre-round")) == 1
     assert len(marked("cron-block")) == 1
-    assert README.count("<!-- check:") == 6  # a marker the regex misses would skip a block
+    assert len(marked("cron-block-nudge")) == 1
+    assert README.count("<!-- check:") == 7  # a marker the regex misses would skip a block
 
 
 def test_readme_config_blocks_validate(tmp_path: Path) -> None:
@@ -107,12 +108,26 @@ def test_readme_hook_payloads_validate(hook: str) -> None:
     assert_valid(json.loads(block), f"hooks/{hook}")
 
 
-def test_readme_cron_block_is_what_cron_install_writes() -> None:
-    (block,) = marked("cron-block")
+@pytest.mark.parametrize(("kind", "nudge"), [("cron-block", False), ("cron-block-nudge", True)])
+def test_readme_cron_block_is_what_cron_install_writes(kind: str, nudge: bool) -> None:
+    (block,) = marked(kind)
     lines = block.splitlines()
     spec = cron.parse_block(lines)
     assert cron.render_block(spec) == lines
     assert spec.schedule == "*/5 * * * *"  # the documented default
+    assert spec.nudge is nudge
+
+
+def test_readme_pr_watch_hook_recipe_runs_nudge_quietly_with_no_env_file() -> None:
+    hooks = [m[3] for m in _FENCE.finditer(README) if m[2] == "yaml" and "pr-watch" in m[3]]
+    (recipe,) = hooks
+    doc = yaml.safe_load(recipe)["hooks"]
+    assert set(doc) == {"on-pushed", "on-retargeted", "on-merged", "on-closed"}
+    for entries in doc.values():
+        for entry in entries:
+            assert entry["cmd"].endswith("/review-watch nudge --quiet")
+            assert "env" not in entry["cmd"] and "poll" not in entry["cmd"]
+            assert "timeout" not in entry  # the default 30 s is enough
 
 
 # --- shell blocks parse with the real parser -------------------------------------------

@@ -514,6 +514,38 @@ def test_status_reports_the_last_poll(rw: Cli) -> None:
     assert "undecided (identity_unknown): 2" in human and "incomplete" in human
 
 
+def test_status_nudge_is_not_pending_without_a_row(rw: Cli) -> None:
+    with Store.open():
+        pass
+    doc = status(rw)
+    assert doc["nudge"] == {"pending": False, "pending_since": None, "requests": None}
+    _, human, _ = rw("status")
+    assert "early poll: none pending" in human
+
+
+def test_status_nudge_reports_the_pending_request(rw: Cli) -> None:
+    with Store.open() as store:
+        for at in (1_790_000_000, 1_790_000_060, 1_790_000_090):
+            pollstate.record_nudge(store, at, store.now())
+    doc = status(rw)
+    assert doc["nudge"] == {
+        "pending": True,
+        "pending_since": "2026-09-21T14:13:20.000000Z",
+        "requests": 3,
+    }
+    _, human, _ = rw("status")
+    assert "early poll: 3 request(s) pending since 2026-09-21T14:13:20.000000Z" in human
+
+
+def test_status_nudge_with_a_damaged_row_is_not_pending(rw: Cli) -> None:
+    with Store.open() as store:
+        store.conn.execute(
+            "INSERT INTO meta (key, value, updated_at) VALUES ('poll_nudge', 'junk', ?)",
+            (store.now(),),
+        )
+    assert status(rw)["nudge"] == {"pending": False, "pending_since": None, "requests": None}
+
+
 def test_a_damaged_last_poll_document_is_dropped(rw: Cli) -> None:
     with Store.open() as store:
         pollstate.put_json(store.conn, pollstate.META_LAST_POLL, {"started_at": 5}, store.now())

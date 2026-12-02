@@ -25,6 +25,7 @@ from tests.schema_helpers import assert_valid, errors
 
 COMMANDS = [
     "poll",
+    "nudge",
     "list",
     "show",
     "edit",
@@ -49,6 +50,7 @@ STUBBED = [
     not in (
         "cron",
         "poll",
+        "nudge",
         "list",
         "show",
         "status",
@@ -67,6 +69,7 @@ STUBBED = [
 # One valid invocation per command (a flag from every row of the interface table).
 VALID = {
     "poll": ["poll", "--repo", "git.example.com/a/b", "--no-start", "--hook", "post-draft=true"],
+    "nudge": ["nudge"],
     "list": ["list", "--state", "drafted", "--state", "open", "--repo", "h/a", "--all"]
     + ["--limit", "5", "--pr", "h/a#1"],
     "show": ["show", "rw-aaaaaaaa", "--round", "2", "--draft", "--no-refresh"],

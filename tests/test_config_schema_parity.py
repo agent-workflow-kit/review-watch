@@ -521,6 +521,7 @@ NEWLINE_FIELDS: list[tuple[tuple[str, ...], str]] = [
     (("gate", "timeout"), "30s"),
     (("gate", "timeout"), "5m"),
     (("poll", "deadline"), "10m"),
+    (("poll", "nudge_gap"), "2m"),
     (("revert", "window"), "7d"),
     (("revert", "settle"), "2h"),
     (("revert", "interval"), "1h"),

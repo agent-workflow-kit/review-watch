@@ -176,11 +176,39 @@ Notes:
 
 ### An early poll from another trigger
 
-`poll` is safe to start from any trigger, because only one cycle runs at a time. A hook of another tool that fires when something changes (for example one of [pr-watch](https://github.com/agent-workflow-kit/pr-watch)'s hooks) can run `review-watch poll --quiet` to look sooner than the next cron tick. This is a recipe, not a built-in feature: review-watch does not know who calls it.
+`review-watch nudge` asks for a poll sooner than the next cron tick. It records one request in the state store and returns at once: it makes no network call, takes no lease, runs no hook and reads no input, so it is safe to call from any trigger, and any number of calls before the next cycle count as one. The poll itself still runs under cron, with cron's environment and tokens, the poll lease, the deadline and every other bound.
 
-pr-watch's hooks run in a clean environment: `PATH`, `HOME`, `LANG`, `TERM`, `XDG_*`, `PR_WATCH_*` and the names in its `env_allow` list. Forge tokens are not there, so the hook command must source the same env file itself and use absolute paths, for example `sh -c '. /home/you/.config/review-watch/env && exec /home/you/.local/bin/review-watch poll --quiet'`. Never put tokens in pr-watch's `env_allow`.
+First, turn the second cron line on. With `cron.nudge: true` in the config, `cron install` adds a minute line that runs `poll --if-nudged`. That run does a full cycle only when a request is pending and at least `poll.nudge_gap` (default 2 minutes) has passed since the last full cycle started; otherwise it exits 0 at once and says nothing:
 
-Know the limits, from pr-watch's interface (0.34): a hook's timeout is 1 to 600 seconds (default 30; a `--hook` entry is fixed at 30), and at the timeout pr-watch sends SIGTERM to the hook's process group and SIGKILL 5 seconds later. That is far below review-watch's "`poll.deadline` plus 30 minutes" rule, so a pr-watch hook can kill a poll in the middle of a cycle. Leases make that safe (the next poll picks up), but the work is wasted. Set `timeout: 600` and `async: true`, and do not rely on the early poll finishing a long cycle. An `async` hook also holds pr-watch's own poll until its hook pool drains. Keep the cron entry: it does the real work, and the early poll only shortens the wait. A dedicated 1.x command (issue #41) will replace this recipe.
+<!-- check: cron-block-nudge -->
+
+```text
+# review-watch managed v1
+PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
+*/5 * * * * '/home/you/.local/bin/review-watch' poll --quiet
+* * * * * '/home/you/.local/bin/review-watch' poll --if-nudged --quiet
+# review-watch managed end
+```
+
+Then wire a trigger. For [pr-watch](https://github.com/agent-workflow-kit/pr-watch), watch the pull requests you review and call `nudge` from the hooks that mean "look again" (`on-pushed`, `on-retargeted`, `on-merged`, `on-closed`). The default timeout (30 seconds) is plenty, and no env file or token is needed because `nudge` never talks to a host:
+
+```yaml
+# ~/.config/pr-watch/config.yaml
+hooks:
+  on-pushed: [{cmd: "/home/you/.local/bin/review-watch nudge --quiet"}]
+  on-retargeted: [{cmd: "/home/you/.local/bin/review-watch nudge --quiet"}]
+  on-merged: [{cmd: "/home/you/.local/bin/review-watch nudge --quiet"}]
+  on-closed: [{cmd: "/home/you/.local/bin/review-watch nudge --quiet"}]
+```
+
+A few things to know:
+
+- The hook runs in pr-watch's clean environment, and `nudge` loads your config, so the hook must see the same `HOME` and `XDG_CONFIG_HOME` as cron (and the same `XDG_STATE_HOME`, if you set one). A different state directory fails visibly with exit 10 `store_missing` (pr-watch logs the exit code); a different config directory fails with `config_invalid` or reads another config.
+- The payload on the hook's stdin is never read, and no value from it reaches review-watch.
+- The latency is up to one minute plus the gap, not immediate. Nudges add at most one extra cycle per `poll.nudge_gap` (30 an hour with the default), whatever their number; each is an ordinary cycle, so it also counts toward the failed-cycle alerts of a host that keeps failing. Raise `poll.nudge_gap` (1 minute to 1 hour) to trade latency for forge reads.
+- Every pr-watch hook holds pr-watch's own poll until its hook pool drains, whatever `async` says (`async: false` only runs the hooks one after another); `nudge` takes well under a second, so that is harmless.
+- `review-watch status` shows whether a request is pending. Keep the regular cron line: it is the fallback for every failure.
+- Before downgrading review-watch, set `cron.nudge: false` and run `cron install` again, or an older binary will fail on the minute line every minute.
 
 ## Configuration
 
@@ -390,7 +418,7 @@ Start with `review-watch status` (counts, the last poll, rounds waiting and why)
 |---|---|---|
 | 0 | success | a `poll` cycle completed (possibly with per-PR errors listed) |
 | 2 | usage or `config_invalid` | a bad flag or a config key; the message names the key |
-| 10 | not found | an unknown item, round or draft; `store_missing` from `prune` before the first `poll` |
+| 10 | not found | an unknown item, round or draft; `store_missing` from `prune` or `nudge` before the first `poll` |
 | 11 | vetoed | a `pre-round` hook said no, or pr-comment vetoed the post |
 | 12 | failed for a reportable reason | `tool_missing` (install the named tool, or the `tui` extra), `tool_too_old` (version outside the supported minor), `state_unsafe`, `all_hosts_failed` |
 | 13 | needs a human | no terminal and no `--yes`, a non-human `--actor`, or an escalation |
