@@ -73,6 +73,8 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
    review-watch validate --probe --json
    ```
 
+   `--probe` asks at most 50 hosts and takes at most 300 s; `complete` in its result says whether every host was asked. Run before the first `poll`, `validate` legitimately shows a `store_missing` warning and a `cron_block_absent` note and still exits 0.
+
 4. Preview a cycle, then run one. `--no-start` discovers and finalizes but starts nothing:
 
    ```sh

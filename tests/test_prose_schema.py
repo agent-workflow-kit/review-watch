@@ -886,6 +886,20 @@ CHECKS: list[Check] = [
         "/properties/store/properties/state",
     ),
     Check(
+        "validate details causes",
+        "### `validate`",
+        lambda t: codes(
+            first(
+                r"`details\.cause` is the cause `cron install` would refuse it with "
+                r"\(([^\n]*)\)\.$",
+                t,
+            )
+        ),
+        "cli/validate",
+        "/properties/warnings/items/properties/details/oneOf/1/properties/cause",
+        extra_schema_names=("nul", "too_large"),  # the crontab_unreadable causes
+    ),
+    Check(
         "validate cron states",
         "### `validate`",
         lambda t: codes(strip_parens(first(r"`cron` is `\{state\}`: (.*?)\. `probe` is", t))),

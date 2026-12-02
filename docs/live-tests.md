@@ -371,9 +371,10 @@ Run these once per release candidate, supervised, and note the result on #37.
     --from <merge commit> --to <revert's merge commit>` (`ahead`) and the revert's default title
     (`Revert "<title>"`); with `revert.enabled`, `revert.settle: "0"` and an approve gate `allow`
     at the merged head, `poll` files one `disagree --signal revert`; a second `poll` files none.
-16. `review-watch validate --probe` with the real crontab, with no crontab and with the installed
-    block (also on macOS, #38): `cron.state` is `absent`, `installed` and `installed`; after a
-    first `poll` and `cron install` it exits 0 with no warnings.
+16. `review-watch validate --probe` with the real crontab (also on macOS, #38), checking
+    `cron.state` in each situation: no crontab, or a crontab without our block, is `absent`;
+    after `cron install` it is `installed`; on a host with no `crontab` program it is
+    `no_crontab`. After a first `poll` and `cron install` the run exits 0 with no warnings.
 
 ## First supervised run
 

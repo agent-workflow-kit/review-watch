@@ -65,6 +65,7 @@
     },
     "tools": {
       "type": "array",
+      "minItems": 5,
       "maxItems": 5,
       "items": {
         "type": "object",
@@ -215,7 +216,8 @@
               }
             },
             "complete": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "False when the 300 s deadline cut the probe or hosts past the 50-host cap were skipped; in the cap case the probe check row stays ok and only the hosts note says so."
             }
           }
         }

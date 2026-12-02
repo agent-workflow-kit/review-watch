@@ -351,6 +351,28 @@ def test_a_busy_store_is_a_warning_not_a_failure(
     assert "store_busy" in world.codes(doc)
 
 
+def test_a_busy_version_read_is_a_fact_and_another_sqlite_error_is_a_store_refusal(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_store()
+    message = ["database is locked"]
+
+    class Fake:
+        def schema_version(self) -> int:
+            raise sqlite3.OperationalError(message[0])
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(readiness.Store, "open", lambda *a, **k: Fake())
+    code, doc, _ = world.validate()
+    assert code == 0 and doc["store"] == {"state": "busy", "schema_version": None}
+    message[0] = "disk I/O error"
+    code, doc, _ = world.validate()
+    assert code == 12 and doc["error"]["reason"] == "store_io"
+
+
 def test_a_newer_store_fails_state_unsafe(world: World) -> None:
     root = make_store()
     con = sqlite3.connect(root / "state.db")
@@ -568,6 +590,10 @@ def test_turning_nudge_on_makes_the_block_outdated(world: World) -> None:
         ("# review-watch managed v2\nx\n# review-watch managed end\n", "foreign_version"),
         ("# review-watch managed vx\n", "foreign_version"),
         ("# review-watch managed v1\nPATH=/bin\nx\n# review-watch managed end\n", "edited_block"),
+        (
+            "# review-watch managed v1\n" + "# x\n" * 20 + "# review-watch managed end\n",
+            "block_too_large",
+        ),
     ],
 )
 def test_the_readers_refusals_are_cron_block_invalid_with_their_cause(
@@ -750,7 +776,7 @@ def test_env_file_tilde_is_expanded_and_a_relative_value_is_unbuildable(world: W
     code, doc, _ = world.validate()
     keys = [f["key"] for f in doc["warnings"] if f["code"] == "cron_block_unbuildable"]
     assert keys == ["cron.env_file"] and "env_file_missing" not in world.codes(doc)
-    assert doc["checks"][9]["status"] == "ok"
+    assert doc["checks"][9]["status"] == "skipped"
 
 
 def test_a_relative_env_file_is_reported_even_without_a_crontab_program(world: World) -> None:
@@ -803,6 +829,8 @@ def test_refused_hooks_are_warnings_that_name_the_key_and_never_the_command(worl
         "'quoted' word",
         "cd /tmp && nothere",
         "> /dev/null",
+        *(f"{w} nothere" for w in ("let", "pushd", "popd", "dirs", "shopt", "fc", "disown")),
+        *(f"{w} nothere" for w in ("help", "history")),
     ],
 )
 def test_hook_first_words_the_shell_interprets_are_not_judged(world: World, command: str) -> None:
@@ -853,6 +881,16 @@ def test_revert_needs_an_approve_policy_somewhere(world: World) -> None:
         "  trusted_author_ids: ['git.example.com:1']\n"
     )
     assert "revert_without_approve_policy" not in world.codes(world.validate()[1])
+
+
+def test_revert_needs_a_policy_even_when_only_the_global_flag_is_on(world: World) -> None:
+    world.write_config(
+        "hosts: [git.example.com]\nrevert: {enabled: true}\n"
+        "auto_post: {enabled: true}\nauto_approve:\n  enabled: true\n"
+        "  trusted_author_ids: ['git.example.com:1']\n"
+        "repos:\n  git.example.com/a/b:\n    auto_approve: {enabled: false}\n"
+    )
+    assert "revert_without_approve_policy" in world.codes(world.validate()[1])
 
 
 # --- the probe --------------------------------------------------------------------------
@@ -1030,9 +1068,38 @@ def test_the_probe_budget_is_300_s_on_a_simulated_clock(
     assert world.codes(doc).count("probe_host_failed") == 3
 
 
+def test_a_mismatch_is_reported_when_the_deadline_hides_the_other_hosts(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(readiness, "CLOCK", lambda: now[0])
+
+    def mismatch(call: Call) -> Result:
+        now[0] += 300.0
+        doc = whoami_doc("h0.example.com", me="someoneelse", me_matches_login=False)
+        return result(call.argv, stdout=json.dumps(doc))
+
+    world.write_config(hosts_config(2))
+    world.backend.whoami["h0.example.com"] = mismatch
+    code, doc, _ = world.validate("--probe")
+    assert code == 0, doc
+    assert doc["probe"]["complete"] is False and len(doc["probe"]["hosts"]) == 1
+    assert [f["key"] for f in doc["warnings"] if f["code"] == "probe_me_mismatch"] == ["hosts[0]"]
+    assert "probe_deadline" in world.codes(doc)
+
+
+def test_fifty_one_mismatching_hosts_are_reported_not_all_hosts_failed(world: World) -> None:
+    world.write_config(hosts_config(51))
+    world.backend.default_whoami = lambda h: whoami_doc(h, me="someoneelse", me_matches_login=False)
+    code, doc, _ = world.validate("--probe")
+    assert code == 0, doc
+    assert world.codes(doc).count("probe_me_mismatch") == 50
+    assert doc["probe"]["complete"] is False
+
+
 def test_hosts_past_the_cap_are_unvisited_and_never_all_hosts_failed(world: World) -> None:
     world.write_config(hosts_config(52))
-    world.backend.default_whoami = lambda h: error_doc("network_error")
     world.backend.default_whoami = lambda h: (
         lambda c: result(c.argv, returncode=12, stdout=json.dumps(error_doc("network_error")))
     )
@@ -1044,6 +1111,11 @@ def test_hosts_past_the_cap_are_unvisited_and_never_all_hosts_failed(world: Worl
     whoamis = [a for a in world.backend.argvs() if a[1:3] == ("--json", "whoami")]
     assert len(whoamis) == 50
     assert_valid(doc, "cli/validate")
+
+
+def test_the_tools_array_lists_the_five_siblings_in_order(world: World) -> None:
+    code, doc, _ = world.validate()
+    assert [t["name"] for t in doc["tools"]] == list(readiness.TOOLS)
 
 
 def test_the_whoami_answers_validate_against_the_pinned_schema(world: World) -> None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import errno
 import os
+import sqlite3
 import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -29,7 +30,7 @@ from .command import CommandResult, Context
 from .config import Settings
 from .discover import VersionCheck, VersionKind, WhoamiEntry
 from .errors import CliError, from_gateway_result, safe_line
-from .store import Store, StoreBusy, StoreMissing, StoreOutdated, state_dir
+from .store import Store, StoreBusy, StoreMissing, StoreOutdated, _wrap_operational, state_dir
 
 CHECKS: Final = (
     "config",
@@ -147,7 +148,8 @@ _SHELL_WORDS: Final = frozenset(
         "cd", "exit", "export", "set", "unset", "read", "eval", "exec", "return", "shift", "trap",
         "wait", "umask", "ulimit", "alias", "unalias", "type", "command", "times", "break",
         "continue", "true", "false", "test", "echo", "printf", "kill", "fg", "bg", "jobs",
-        "local", "readonly", "getopts", "hash", "pwd", "builtin", "declare", "typeset",
+        "local", "readonly", "getopts", "hash", "pwd", "builtin", "declare", "typeset", "let",
+        "pushd", "popd", "dirs", "shopt", "fc", "disown", "help", "history",
     }
 )  # fmt: skip
 _PLAIN_WORD: Final = frozenset(
@@ -297,6 +299,11 @@ def read_store(root: Any, *, exists: bool) -> StoreFacts:
         return StoreFacts("busy", None)
     try:
         return StoreFacts("present", store.schema_version())
+    except sqlite3.OperationalError as error:
+        mapped = _wrap_operational(error)  # as Store.open maps its own refusals
+        if isinstance(mapped, StoreBusy):
+            return StoreFacts("busy", None)
+        raise mapped from error
     finally:
         store.close()
 
@@ -345,7 +352,7 @@ def cron_findings(findings: Findings, state: cron.BlockState, commands: Mapping[
         findings.warn("cron", "cron_block_invalid", "cron", {"cause": cause} if cause else None)
     elif kind == "unbuildable":
         key = state.key if state.key in BUILD_KEYS else "cron"
-        findings.warn("cron", "cron_block_unbuildable", key or "cron")
+        findings.warn("cron", "cron_block_unbuildable", key)
     elif kind == "absent":
         findings.note("cron_block_absent", "cron")
     elif kind == "outdated":
@@ -433,7 +440,8 @@ def hook_findings(findings: Findings, settings: Settings, env: Mapping[str, str]
 
 def settings_findings(findings: Findings, ctx_config: Any) -> None:
     settings: Settings = ctx_config.settings
-    approving = bool(settings.auto_approve.enabled)
+    # for_repo inherits the global flag: with repos configured only their effective values count
+    approving = False if settings.repos else bool(settings.auto_approve.enabled)
     for repo_id in settings.repos:
         repo = ctx_config.for_repo(repo_id)
         if repo.auto_approve.enabled:
@@ -520,7 +528,7 @@ def run_probe(
     )  # fmt: skip
 
 
-def probe_findings(findings: Findings, probe: ProbeResult, hosts: Sequence[str]) -> None:
+def probe_findings(findings: Findings, probe: ProbeResult) -> None:
     """The findings of a probe, or the ``all_hosts_failed`` envelope: raised when every host was
     asked and none is usable (a mismatch counts as unusable, the same line ``poll`` draws)."""
     usable = any(h.usable for h in probe.hosts)
@@ -537,13 +545,12 @@ def probe_findings(findings: Findings, probe: ProbeResult, hosts: Sequence[str])
             findings.warn("probe", "probe_host_failed", key, {"code": host.error})
         elif host.kind == "no_credential":
             findings.warn("probe", "probe_no_credential", key)
-        elif host.kind == "mismatch" and usable:
+        elif host.kind == "mismatch":  # all_hosts_failed above is the only run without one
             findings.warn("probe", "probe_me_mismatch", key)
     if probe.deadline_hit:
         findings.warn("probe", "probe_deadline", "hosts")
     if probe.capped:
         findings.note("output_truncated", "hosts", text=_HOSTS_TRUNCATED)
-    del hosts
 
 
 # --- the document -----------------------------------------------------------------------
@@ -637,6 +644,7 @@ def validate_command(ctx: Context) -> CommandResult:
     if env_value is None:
         skipped.add("env_file")
     elif not env_value.startswith(("~/", "/")):
+        skipped.add("env_file")
         # the shape cron install refuses; reported by check 7 unless it stopped before the build
         if not any(
             f.code == "cron_block_unbuildable" and f.key == "cron.env_file"
@@ -656,7 +664,7 @@ def validate_command(ctx: Context) -> CommandResult:
     probe_doc: dict[str, Any] | None = None
     if getattr(ctx.args, "probe", False):
         probe = run_probe(settings.forgectl_cmd, settings.hosts, clock=CLOCK)
-        probe_findings(findings, probe, settings.hosts)
+        probe_findings(findings, probe)
         probe_doc = {
             "hosts": [
                 {
