@@ -337,6 +337,9 @@ TS_SPEC: Final = Spec(
     "ts",
     pattern=re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"),
 )
+LOCATION_PATTERN: Final = (
+    r"^(?:unknown|[A-Za-z0-9_.-]{1,128}:[0-9]{1,7} in [A-Za-z0-9_<>.-]{1,128})(?![\s\S])"
+)
 ITEM_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}$")
 ROUND_SPEC: Final = pattern_spec(r"^rw-[a-z2-7]{8}#[1-9][0-9]{0,8}$")
 RUN_SPEC: Final = pattern_spec(r"^rr-[a-z2-7]{8}$")
@@ -515,6 +518,10 @@ EVENT_SPECS: Final[Mapping[str, Mapping[str, Spec]]] = {
         "round": ROUND_SPEC,
         "pr": PR_SPEC,
     },
+    "internal_error": {
+        # ``file:line in function`` of the innermost frame, or ``unknown``; never a message.
+        "location": pattern_spec(LOCATION_PATTERN, max_length=270),
+    },
 }
 
 # Fields of each event besides ts, level and event (tests compare these with schemas/log.json).
@@ -535,6 +542,7 @@ EVENT_REQUIRED: Final[Mapping[str, tuple[str, ...]]] = {
     "item_renamed": ("item", "pr", "repo"),
     "approval_state": ("item", "round", "pr", "from", "to", "reason", "uncertain"),
     "warning": ("code",),
+    "internal_error": ("location",),
 }
 
 

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "review-watch/log.json",
   "title": "review-watch log.jsonl record",
-  "description": "Public, append-only. State transitions, poll cycles, gate calls, hook results, finalize steps, renames and warnings (warning codes: previous_unavailable, a --previous run was gone; launch_deferred, a launch decided nothing and the next cycle retries, key = the cause; launch_blocked, a launch was blocked, key = the blocking code; launch_retry_wait, a launch is retried later, key = the failure reason; closure_pending and closure_busy, the jobs or runs of a closed round are not settled yet, key = the cause; finalize_deferred, a finalize step decided nothing and the next cycle retries, key = the cause; files_read_failed, the creation tier's forgectl files read failed and the tier is 3, key = the failure code; revert_check_failed, a revert check could not decide and nothing was filed (the revert detector), key = the failure code (lower_failed, lower_contract_mismatch, timeout, rate_limited, refused, diff_unparsed, listing_incomplete, tool_missing, audit_unavailable, internal and so on); template_fallback, a notification template failed to render and the hook's default text was sent, key = <hook>:<cause> with cause charset, too_long, internal or default_failed). No text from a host or a model.",
+  "description": "Public, append-only. State transitions, poll cycles, gate calls, hook results, finalize steps, renames, warnings and unexpected internal errors (internal_error: the location of the innermost frame only, not written when the state directory does not exist; warning codes: previous_unavailable, a --previous run was gone; launch_deferred, a launch decided nothing and the next cycle retries, key = the cause; launch_blocked, a launch was blocked, key = the blocking code; launch_retry_wait, a launch is retried later, key = the failure reason; closure_pending and closure_busy, the jobs or runs of a closed round are not settled yet, key = the cause; finalize_deferred, a finalize step decided nothing and the next cycle retries, key = the cause; files_read_failed, the creation tier's forgectl files read failed and the tier is 3, key = the failure code; revert_check_failed, a revert check could not decide and nothing was filed (the revert detector), key = the failure code (lower_failed, lower_contract_mismatch, timeout, rate_limited, refused, diff_unparsed, listing_incomplete, tool_missing, audit_unavailable, internal and so on); template_fallback, a notification template failed to render and the hook's default text was sent, key = <hook>:<cause> with cause charset, too_long, internal or default_failed). No text from a host or a model.",
   "oneOf": [
     {
       "type": "object",
@@ -766,6 +766,38 @@
         "level",
         "event",
         "code"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "$ref": "defs.json#/$defs/ts"
+        },
+        "level": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ]
+        },
+        "event": {
+          "const": "internal_error"
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 270,
+          "pattern": "^(?:unknown|[A-Za-z0-9_.-]{1,128}:[0-9]{1,7} in [A-Za-z0-9_<>.-]{1,128})(?![\\s\\S])",
+          "description": "The innermost frame as file:line in function, or unknown; never the exception message, its type or a traceback."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ts",
+        "level",
+        "event",
+        "location"
       ]
     }
   ]
