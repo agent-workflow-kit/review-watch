@@ -200,6 +200,8 @@ PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 Then wire a trigger. For [pr-watch](https://github.com/agent-workflow-kit/pr-watch), watch the pull requests you review and call `nudge` from the hooks that mean "look again" (`on-pushed`, `on-retargeted`, `on-merged`, `on-closed`). The default timeout (30 seconds) is plenty, and no env file or token is needed because `nudge` never talks to a host:
 
+<!-- check: pr-watch-hooks -->
+
 ```yaml
 # ~/.config/pr-watch/config.yaml
 hooks:

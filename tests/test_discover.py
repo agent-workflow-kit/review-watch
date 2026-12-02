@@ -1239,3 +1239,26 @@ def test_pr_pattern_accepts_a_normal_pr_and_dotted_names() -> None:
 
 def test_repo_pattern_is_the_shared_repo_id_grammar() -> None:
     assert discover._REPO_ID_RE is discover.GRAMMARS["repo_id"]
+
+
+# --- parse_instant: a moment too near the calendar's edge is no evidence ---------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "0001-01-01T00:00:00+05:00",  # converting to UTC underflows
+        "0001-01-01T00:00:00Z",  # the margin underflows
+        "0001-12-31T23:59:59Z",
+        "9999-12-31T23:59:59-05:00",  # converting to UTC overflows
+        "9999-12-31T23:59:59Z",  # the margin overflows
+    ],
+)
+def test_parse_instant_refuses_a_moment_the_margin_arithmetic_overflows(text: str) -> None:
+    assert discover.parse_instant(text) is None
+
+
+@pytest.mark.parametrize("text", ["2025-06-01T12:00:00Z", "2025-06-01T12:00:00+05:30"])
+def test_parse_instant_accepts_an_ordinary_moment(text: str) -> None:
+    moment = discover.parse_instant(text)
+    assert moment is not None and moment.tzinfo is not None

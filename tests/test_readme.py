@@ -89,7 +89,8 @@ def test_the_markers_are_found() -> None:
     assert len(marked("hook pre-round")) == 1
     assert len(marked("cron-block")) == 1
     assert len(marked("cron-block-nudge")) == 1
-    assert README.count("<!-- check:") == 7  # a marker the regex misses would skip a block
+    assert len(marked("pr-watch-hooks")) == 1
+    assert README.count("<!-- check:") == 8  # a marker the regex misses would skip a block
 
 
 def test_readme_config_blocks_validate(tmp_path: Path) -> None:
@@ -118,16 +119,34 @@ def test_readme_cron_block_is_what_cron_install_writes(kind: str, nudge: bool) -
     assert spec.nudge is nudge
 
 
+def _pr_watch_event_types() -> set[str]:
+    """The event types of the pinned pr-watch event schema (a hook is `on-<type>`)."""
+    event = json.loads((ROOT / "tests/schemas/pr-watch/event.json").read_text(encoding="utf-8"))
+    return {branch["properties"]["type"]["const"] for branch in event["oneOf"]}
+
+
 def test_readme_pr_watch_hook_recipe_runs_nudge_quietly_with_no_env_file() -> None:
-    hooks = [m[3] for m in _FENCE.finditer(README) if m[2] == "yaml" and "pr-watch" in m[3]]
-    (recipe,) = hooks
-    doc = yaml.safe_load(recipe)["hooks"]
+    # a pr-watch config, not a review-watch one: it is parsed here, never loaded as a config
+    (recipe,) = marked("pr-watch-hooks")
+    parsed = yaml.safe_load(recipe)
+    assert set(parsed) == {"hooks"}
+    doc = parsed["hooks"]
     assert set(doc) == {"on-pushed", "on-retargeted", "on-merged", "on-closed"}
-    for entries in doc.values():
+    types = _pr_watch_event_types()
+    for name, entries in doc.items():
+        assert name.removeprefix("on-") in types  # a hook the pinned pr-watch does not emit
+        assert len(entries) == 1
         for entry in entries:
+            assert set(entry) == {"cmd"}  # the default 30 s timeout is enough
             assert entry["cmd"].endswith("/review-watch nudge --quiet")
             assert "env" not in entry["cmd"] and "poll" not in entry["cmd"]
-            assert "timeout" not in entry  # the default 30 s is enough
+
+
+def test_the_pr_watch_hook_block_is_not_a_review_watch_config(tmp_path: Path) -> None:
+    (recipe,) = marked("pr-watch-hooks")
+    assert recipe not in marked("config")
+    with pytest.raises(jsonschema.ValidationError):
+        check_config(tmp_path, recipe)  # it would be rejected: it must never be checked as one
 
 
 # --- shell blocks parse with the real parser -------------------------------------------

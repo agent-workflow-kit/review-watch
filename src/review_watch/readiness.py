@@ -30,7 +30,7 @@ from .command import CommandResult, Context
 from .config import Settings
 from .discover import VersionCheck, VersionKind, WhoamiEntry
 from .errors import CliError, from_gateway_result, safe_line
-from .store import Store, StoreBusy, StoreMissing, StoreOutdated, _wrap_operational, state_dir
+from .store import Store, StoreBusy, StoreMissing, StoreOutdated, state_dir, wrap_operational
 
 CHECKS: Final = (
     "config",
@@ -218,9 +218,10 @@ def version_error(tool: str, check: VersionCheck, result: gateway.Result) -> Cli
     """The envelope a ``--version`` result earns, or None when it is fine.
 
     ``forgectl`` is mapped as ``poll``'s preflight does (a bad output is a contract mismatch, a
-    wrong minor reports what was found); ``review-run`` and ``pr-comment`` as the launch probe
-    does (every failure shape is ``tool_too_old`` with found ``unknown``). A timeout fails here
-    where ``poll`` defers: a readiness answer must not pass on an unknown."""
+    wrong major or minor is ``tool_too_old`` with ``details.found`` the parsed version);
+    ``review-run`` and ``pr-comment`` as the launch probe does (every failure shape but a
+    missing tool or a timeout is ``tool_too_old`` with ``details.found`` ``unknown``). A timeout
+    fails here where ``poll`` defers: a readiness answer must not pass on an unknown."""
     kind = check.kind
     if kind is VersionKind.OK:
         return None
@@ -300,7 +301,7 @@ def read_store(root: Any, *, exists: bool) -> StoreFacts:
     try:
         return StoreFacts("present", store.schema_version())
     except sqlite3.OperationalError as error:
-        mapped = _wrap_operational(error)  # as Store.open maps its own refusals
+        mapped = wrap_operational(error)  # as Store.open maps its own refusals
         if isinstance(mapped, StoreBusy):
             return StoreFacts("busy", None)
         raise mapped from error
