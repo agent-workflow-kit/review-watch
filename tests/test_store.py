@@ -2003,6 +2003,24 @@ def test_existing_open_refuses_a_group_writable_db_without_tightening_it(root: P
     assert mode(root / "state.db") == 0o660
 
 
+def test_existing_open_refuses_an_unwritable_db_and_creates_no_sidecar(root: Path) -> None:
+    with Store.open(root):
+        pass
+    db = root / "state.db"
+    for sidecar in ("state.db-wal", "state.db-shm"):
+        (root / sidecar).unlink(missing_ok=True)
+    db.chmod(0o400)
+    try:
+        with pytest.raises(st.StoreReadOnly) as info:
+            Store.open(root, existing=True)
+        assert (info.value.exit_code, info.value.reason) == (12, "store_read_only")
+        assert not (root / "state.db-wal").exists() and not (root / "state.db-shm").exists()
+    finally:
+        db.chmod(0o600)
+    with Store.open(root, existing=True) as store:
+        assert store.readonly is False
+
+
 def test_existing_and_readonly_together_is_an_input_error(root: Path) -> None:
     with pytest.raises(st.StoreInputError):
         Store.open(root, readonly=True, existing=True)

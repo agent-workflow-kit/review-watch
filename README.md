@@ -168,7 +168,7 @@ PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 Notes:
 
 - Cron has a minimal environment. The block carries a `PATH` (the directories of your configured sibling tools, then `~/.local/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`) and `XDG_CONFIG_HOME` and `XDG_STATE_HOME` when they are set at install time. Keep the sibling tools on that `PATH`, or set absolute `forgectl_cmd`, `review_run_cmd`, `pr_comment_cmd`, `gatectl_cmd` and `jobsctl_cmd` in the config.
-- Tokens that `gh` or `glab` need are not in cron's environment. Set `cron.env_file` to a file (absolute path, or starting with `~/`) that exports them; the cron line sources it before `poll`. It holds secrets and is run as shell: it must be owned by you, mode 0600, and writable by nobody else.
+- Tokens that `gh` or `glab` need are not in cron's environment. Set `cron.env_file` to a file (absolute path, or starting with `~/`) that exports them; the cron lines source it before `poll`. It holds secrets and is run as shell: it must be owned by you, mode 0600, and writable by nobody else.
 - Run `review-run cron install` too: review-run's `reconcile` applies the expiry of escalated runs.
 - Do not hand-edit the block. A block that was edited, nested or lacks its end line is refused, and nothing is written; fix it with `crontab -e`.
 - Run `cron install` and `cron uninstall` one at a time: crontab has no compare-and-swap.
@@ -208,7 +208,7 @@ A few things to know:
 - The latency is up to one minute plus the gap, not immediate. Nudges add at most one extra cycle per `poll.nudge_gap` (30 an hour with the default), whatever their number; each is an ordinary cycle, so it also counts toward the failed-cycle alerts of a host that keeps failing. Raise `poll.nudge_gap` (1 minute to 1 hour) to trade latency for forge reads.
 - Every pr-watch hook holds pr-watch's own poll until its hook pool drains, whatever `async` says (`async: false` only runs the hooks one after another); `nudge` takes well under a second, so that is harmless.
 - `review-watch status` shows whether a request is pending. Keep the regular cron line: it is the fallback for every failure.
-- Before downgrading review-watch, set `cron.nudge: false` and run `cron install` again, or an older binary will fail on the minute line every minute.
+- Before downgrading review-watch, first set `cron.nudge: false` and run `cron install` with the new binary (this removes the minute line), then delete the `cron.nudge` and `poll.nudge_gap` keys from the config before running the older binary. An older binary refuses unknown config keys (`config_invalid`), which would fail every command, the regular cron poll included.
 
 ## Configuration
 

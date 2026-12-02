@@ -197,11 +197,11 @@ _POLL_DEADLINE = re.compile(
     r"(?:[5-9]|[1-9][0-9]|1[01][0-9]|120)m|[12]h|"
     r"(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s"
 )
-# schemas/config.json revert.window, revert.settle and revert.interval patterns, verbatim.
 # schemas/config.json poll.nudge_gap pattern, verbatim: 1 m to 1 h.
 _NUDGE_GAP = re.compile(
     r"(?:[1-9]|[1-5][0-9]|60)m|1h|(?:6[0-9]|[7-9][0-9]|[1-9][0-9]{2}|[12][0-9]{3}|3[0-5][0-9]{2}|3600)s"
 )
+# schemas/config.json revert.window, revert.settle and revert.interval patterns, verbatim.
 _REVERT_WINDOW = re.compile(r"(?:[1-9]|[1-8][0-9]|90)d")
 _REVERT_SETTLE = re.compile(r"0|(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d")
 _REVERT_INTERVAL = re.compile(r"(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d")

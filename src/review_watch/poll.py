@@ -1317,7 +1317,7 @@ def nudge_command(ctx: Context) -> CommandResult:
     and no value from the caller: the row holds only this process's clock and counters. The store
     is opened write-capable but is never created or migrated (``store_missing`` 10,
     ``store_outdated`` 12), so a caller pointed at another state directory fails visibly."""
-    now = int(time.time())
+    now = max(0, int(Clocks().epoch()))
     with Store.open(existing=True) as store:
         row = pollstate.record_nudge(store, now, store.now())
     result = {

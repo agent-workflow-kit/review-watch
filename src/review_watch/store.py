@@ -1006,6 +1006,9 @@ class Store:
                     _check_db_file(db_path, tighten=False)
                 except FileNotFoundError:
                     raise StoreMissing(f"no state.db in {root_path}") from None
+                if existing and not os.access(db_path, os.W_OK):
+                    # SQLite would create read-only -wal/-shm sidecars next to it.
+                    raise StoreReadOnly(f"state.db is read-only: {db_path} is not writable")
             else:
                 prepare_state_dir(root_path)
                 try:

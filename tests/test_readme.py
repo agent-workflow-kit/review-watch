@@ -672,3 +672,8 @@ def test_pre_round_script_fails_closed_on_an_unknown_shape(tmp_path: Path) -> No
     assert r.returncode == 1
     r = run_script("pre-round-escalate-tier3.sh", {}, tmp_path)
     assert r.returncode == 1
+
+
+def test_readme_downgrade_note_says_to_delete_the_nudge_keys() -> None:
+    assert "delete the `cron.nudge` and `poll.nudge_gap` keys" in README
+    assert "the cron lines source it before `poll`" in README

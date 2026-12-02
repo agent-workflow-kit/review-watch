@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from review_watch import cli, gateway
+from review_watch import cli, gateway, poll, pollstate
 from review_watch import store as st
 from review_watch.store import Store
 from tests.fakegateway import FakeGateway
@@ -184,6 +184,49 @@ def test_an_older_store_is_exit_12_and_is_not_migrated(
     assert con.execute("PRAGMA user_version").fetchone()[0] == new.version - 1
     assert con.execute("SELECT count(*) FROM meta WHERE key = 'poll_nudge'").fetchone()[0] == 0
     con.close()
+
+
+def test_an_unwritable_store_is_refused_then_works_after_chmod(
+    config: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_store()
+    db = state_root() / "state.db"
+    for sidecar in ("state.db-wal", "state.db-shm"):
+        (state_root() / sidecar).unlink(missing_ok=True)
+    db.chmod(0o400)
+    try:
+        code, out, _ = run(capsys, "nudge", "--json")
+        assert code == 12 and json.loads(out)["error"]["reason"] == "store_read_only"
+        assert not (state_root() / "state.db-wal").exists()
+        assert not (state_root() / "state.db-shm").exists()
+    finally:
+        db.chmod(0o600)
+    assert run(capsys, "nudge", "--json")[0] == 0
+
+
+def test_a_negative_clock_still_writes_a_readable_row(
+    config: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_store()
+    real_clocks = poll.Clocks
+    monkeypatch.setattr(poll, "Clocks", lambda: real_clocks(epoch=lambda: -5.0))
+    code, out, _ = run(capsys, "nudge", "--json")
+    assert code == 0 and json.loads(out)["requests"] == 1
+    stored = row()
+    assert stored is not None and (stored["since"], stored["last"]) == (0, 0)
+    with Store.open(readonly=True) as store:
+        assert pollstate.load_nudge(store.conn) is not None
+
+
+def test_nudge_time_comes_from_the_injected_clock(
+    config: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_store()
+    real_clocks = poll.Clocks
+    monkeypatch.setattr(poll, "Clocks", lambda: real_clocks(epoch=lambda: 1_700_000_000.9))
+    run(capsys, "nudge")
+    stored = row()
+    assert stored is not None and stored["last"] == 1_700_000_000
 
 
 def test_a_busy_store_is_exit_12_store_busy(
