@@ -197,6 +197,10 @@ _POLL_DEADLINE = re.compile(
     r"(?:[5-9]|[1-9][0-9]|1[01][0-9]|120)m|[12]h|"
     r"(?:30[0-9]|3[1-9][0-9]|[4-6][0-9]{2}|[1-6][0-9]{3}|7[01][0-9]{2}|7200)s"
 )
+# schemas/config.json poll.nudge_gap pattern, verbatim: 1 m to 1 h.
+_NUDGE_GAP = re.compile(
+    r"(?:[1-9]|[1-5][0-9]|60)m|1h|(?:6[0-9]|[7-9][0-9]|[1-9][0-9]{2}|[12][0-9]{3}|3[0-5][0-9]{2}|3600)s"
+)
 # schemas/config.json revert.window, revert.settle and revert.interval patterns, verbatim.
 _REVERT_WINDOW = re.compile(r"(?:[1-9]|[1-8][0-9]|90)d")
 _REVERT_SETTLE = re.compile(r"0|(?:[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])h|[1-7]d")
@@ -471,6 +475,10 @@ class Poll(_Model):
             _duration_form(_POLL_DEADLINE, "5m to 120m, 1h or 2h, or 300s to 7200s (no leading 0)")
         ),
     ] = "20m"
+    nudge_gap: Annotated[
+        str,
+        AfterValidator(_duration_form(_NUDGE_GAP, "1m to 60m, 1h, or 60s to 3600s (no leading 0)")),
+    ] = "2m"
 
 
 class Revert(_Model):
@@ -509,6 +517,7 @@ class Cron(_Model):
     env_file: (
         Annotated[str, Field(min_length=1, max_length=4096), AfterValidator(_env_file)] | None
     ) = None
+    nudge: bool = False
 
 
 def _hook_timeout(value: Any) -> Any:
@@ -893,10 +902,12 @@ _ENV_KEYS: dict[tuple[str, ...], Callable[[str], Any]] = {
     ("poll", "failure_alert_after"): _env_int,
     ("poll", "recheck_interval"): _env_str,
     ("poll", "deadline"): _env_str,
+    ("poll", "nudge_gap"): _env_str,
     ("retention", "closed"): _env_str,
     ("retention", "log"): _env_str,
     ("cron", "schedule"): _env_str,
     ("cron", "env_file"): _env_nullable,
+    ("cron", "nudge"): _env_bool,
 }
 
 

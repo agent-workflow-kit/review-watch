@@ -1926,3 +1926,102 @@ def test_a_second_writer_gets_a_precise_busy_error(root: Path) -> None:
                     pass
         assert info.value.reason == "store_busy"
         assert not two.conn.in_transaction
+
+
+# --- the write-capable open that never creates or migrates (nudge, #41) ------------------
+
+
+def test_existing_open_of_a_missing_state_dir_is_store_missing_and_creates_nothing(
+    root: Path,
+) -> None:
+    with pytest.raises(st.StoreMissing) as info:
+        Store.open(root, existing=True)
+    assert (info.value.exit_code, info.value.reason) == (10, "store_missing")
+    assert not root.exists()
+
+
+def test_existing_open_of_a_missing_db_file_creates_no_file(root: Path) -> None:
+    root.mkdir(parents=True, mode=0o700)
+    with pytest.raises(st.StoreMissing):
+        Store.open(root, existing=True)
+    assert list(root.iterdir()) == []
+
+
+def test_existing_open_of_an_empty_db_file_is_store_missing_and_leaves_it_empty(
+    root: Path,
+) -> None:
+    root.mkdir(parents=True, mode=0o700)
+    (root / "state.db").touch(mode=0o600)
+    with pytest.raises(st.StoreMissing):
+        Store.open(root, existing=True)
+    assert (root / "state.db").stat().st_size == 0
+
+
+def test_existing_open_of_an_older_store_is_store_outdated_and_not_migrated(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Store.open(root):
+        pass
+    new = extra_migration("CREATE TABLE extra (a TEXT)")
+    monkeypatch.setattr(st, "MIGRATIONS", (*st.MIGRATIONS, new))
+    with pytest.raises(st.StoreOutdated) as info:
+        Store.open(root, existing=True)
+    assert (info.value.exit_code, info.value.reason) == (12, "store_outdated")
+    con = sqlite3.connect(root / "state.db")
+    assert con.execute("PRAGMA user_version").fetchone()[0] == new.version - 1
+    con.close()
+
+
+def test_existing_open_of_a_current_store_can_write(root: Path) -> None:
+    with Store.open(root):
+        pass
+    with Store.open(root, existing=True) as store:
+        assert store.readonly is False
+        with store.transaction():
+            store.conn.execute(
+                "INSERT INTO meta (key, value, updated_at) VALUES ('k', 'v', ?)", (NOW,)
+            )
+    with Store.open(root, readonly=True) as reader:
+        assert reader.conn.execute("SELECT value FROM meta WHERE key = 'k'").fetchone() == ("v",)
+
+
+@pytest.mark.parametrize("build", [make_foreign, make_garbage, make_newer, make_negative])
+def test_refused_existing_open_changes_nothing(root: Path, build: Callable[[Path], None]) -> None:
+    build(root)
+    before = snapshot(root)
+    with pytest.raises(st.StoreError):
+        Store.open(root, existing=True)
+    assert snapshot(root) == before
+
+
+def test_existing_open_refuses_a_group_writable_db_without_tightening_it(root: Path) -> None:
+    with Store.open(root):
+        pass
+    (root / "state.db").chmod(0o660)
+    with pytest.raises(st.StateUnsafe):
+        Store.open(root, existing=True)
+    assert mode(root / "state.db") == 0o660
+
+
+@needs_user
+def test_existing_open_refuses_an_unwritable_db_and_creates_no_sidecar(root: Path) -> None:
+    with Store.open(root):
+        pass
+    db = root / "state.db"
+    for sidecar in ("state.db-wal", "state.db-shm"):
+        (root / sidecar).unlink(missing_ok=True)
+    db.chmod(0o400)
+    try:
+        with pytest.raises(st.StoreReadOnly) as info:
+            Store.open(root, existing=True)
+        assert (info.value.exit_code, info.value.reason) == (12, "store_read_only")
+        assert not (root / "state.db-wal").exists() and not (root / "state.db-shm").exists()
+    finally:
+        db.chmod(0o600)
+    with Store.open(root, existing=True) as store:
+        assert store.readonly is False
+
+
+def test_existing_and_readonly_together_is_an_input_error(root: Path) -> None:
+    with pytest.raises(st.StoreInputError):
+        Store.open(root, readonly=True, existing=True)

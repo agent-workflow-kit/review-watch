@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from . import gate, gateway, pollstate, views
@@ -24,7 +25,7 @@ from .leases import Leases
 from .log import EVENT_REQUIRED, EVENT_SPECS, PR_RE, LogRecordInvalid
 from .rounds import Rounds
 from .sanitize import GRAMMARS, dumps_ascii, sanitize_text
-from .store import RefNotFound, Store, StoreBusy, StoreCorrupt
+from .store import RefNotFound, Store, StoreBusy, StoreCorrupt, format_utc
 
 _KNOWN_STATES: Final = frozenset(views.ITEM_STATES) | frozenset(views.ROUND_STATES)
 
@@ -379,6 +380,7 @@ def status_command(ctx: Context) -> CommandResult:
         watches = dict(
             conn.execute("SELECT state, count(*) FROM revert_watches GROUP BY state").fetchall()
         )
+        pending = pollstate.load_nudge(conn)
         unmatched = pollstate.unmatched_repo_keys(
             list(settings.repos),
             list(settings.hosts),
@@ -402,8 +404,17 @@ def status_command(ctx: Context) -> CommandResult:
             "found": int(watches.get("found", 0)),
             "filed": int(watches.get("filed", 0)),
         },
+        "nudge": {
+            "pending": pending is not None,
+            "pending_since": None if pending is None else _epoch_ts(pending.row.since),
+            "requests": None if pending is None else pending.row.count,
+        },
     }
     return CommandResult(data, _status_lines(data, undecided))
+
+
+def _epoch_ts(epoch: int) -> str:
+    return format_utc(datetime.fromtimestamp(epoch, UTC))
 
 
 def _status_lines(data: dict[str, Any], undecided: dict[str, int]) -> list[str]:
@@ -441,6 +452,13 @@ def _status_lines(data: dict[str, Any], undecided: dict[str, int]) -> list[str]:
         f"revert detector: {'on' if rev['enabled'] else 'off'}, watching {rev['watching']}, "
         f"found {rev['found']}, filed {rev['filed']}"
     )
+    nudge = data["nudge"]
+    if nudge["pending"]:
+        lines.append(
+            f"early poll: {nudge['requests']} request(s) pending since {nudge['pending_since']}"
+        )
+    else:
+        lines.append("early poll: none pending")
     stats = data["gatectl"]
     if isinstance(stats, str):
         lines.append("gatectl: " + stats)

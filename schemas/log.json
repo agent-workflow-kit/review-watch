@@ -73,6 +73,9 @@
         "forgectl_version": {
           "type": "string",
           "maxLength": 32
+        },
+        "nudge_consumed": {
+          "$ref": "defs.json#/$defs/poll_report/properties/nudge_consumed"
         }
       },
       "additionalProperties": false,

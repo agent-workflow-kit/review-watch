@@ -1910,6 +1910,25 @@
         "deadline_hit": {
           "type": "boolean",
           "description": "True when poll.deadline ended the cycle."
+        },
+        "nudge_consumed": {
+          "type": "boolean",
+          "description": "True when this cycle deleted the early-poll request (nudge) it saw."
+        },
+        "not_due": {
+          "oneOf": [
+            {
+              "enum": [
+                "not_requested",
+                "gap",
+                "hosts_paused"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set by a poll --if-nudged run that was not due (no cycle ran): the first reason that applied; null otherwise."
         }
       },
       "additionalProperties": false,
@@ -1930,9 +1949,11 @@
         "revert_filed",
         "errors",
         "already_running",
-        "deadline_hit"
+        "deadline_hit",
+        "nudge_consumed",
+        "not_due"
       ],
-      "description": "The poll cycle's counts, each for this cycle: discovered (listed candidates in scope), new_items, skipped (items that became skipped), out_of_scope, finalized, stale, closed, started, queued (rounds left queued), revert_checked and revert_filed (pull requests the revert detector checked and decisions it filed; zero while it is off). With already_running true the counts are zero and started_at equals finished_at."
+      "description": "The poll cycle's counts, each for this cycle: discovered (listed candidates in scope), new_items, skipped (items that became skipped), out_of_scope, finalized, stale, closed, started, queued (rounds left queued), revert_checked and revert_filed (pull requests the revert detector checked and decisions it filed; zero while it is off). With already_running true, or not_due set, the counts are zero and started_at equals finished_at."
     },
     "error_body": {
       "type": "object",

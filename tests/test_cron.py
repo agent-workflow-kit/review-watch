@@ -168,6 +168,138 @@ def test_parse_block_rejects_a_changed_shape() -> None:
             cron.parse_block(bad)
 
 
+# --- the optional nudge line (#41) -------------------------------------------------------------
+
+NUDGE_ENV = "/home/u/.config/review-watch/env"
+
+
+def test_block_golden_with_the_nudge_line() -> None:
+    assert block(nudge=True) == [
+        START,
+        "PATH=/opt/tools/bin:/usr/bin:/bin",
+        f"*/5 * * * * '{EXE}' poll --quiet",
+        f"* * * * * '{EXE}' poll --if-nudged --quiet",
+        END,
+    ]
+
+
+def test_block_golden_with_the_nudge_line_env_file_and_xdg() -> None:
+    lines = block(
+        nudge=True,
+        env_file=NUDGE_ENV,
+        xdg=(("XDG_CONFIG_HOME", "/home/u/.config"), ("XDG_STATE_HOME", "/home/u/.state")),
+    )
+    assert lines == [
+        START,
+        "PATH=/opt/tools/bin:/usr/bin:/bin",
+        "XDG_CONFIG_HOME=/home/u/.config",
+        "XDG_STATE_HOME=/home/u/.state",
+        f"*/5 * * * * . '{NUDGE_ENV}' && '{EXE}' poll --quiet",
+        f"* * * * * . '{NUDGE_ENV}' && '{EXE}' poll --if-nudged --quiet",
+        END,
+    ]
+
+
+@pytest.mark.parametrize("nudge", [False, True])
+@pytest.mark.parametrize("env_file", [None, NUDGE_ENV])
+@pytest.mark.parametrize("schedule", ["*/5 * * * *", "* * * * *", "0 9 * * mon-fri"])
+@pytest.mark.parametrize("xdg", [(), (("XDG_STATE_HOME", "/s"),)])
+def test_the_reader_accepts_every_shape_and_parses_back(
+    nudge: bool, env_file: str | None, schedule: str, xdg: tuple[tuple[str, str], ...]
+) -> None:
+    s = spec(nudge=nudge, env_file=env_file, schedule=schedule, xdg=xdg)
+    assert cron.parse_block(cron.render_block(s)) == s
+
+
+def test_a_minute_schedule_line_is_told_from_the_nudge_line_by_its_command() -> None:
+    s = spec(nudge=True, schedule="* * * * *")
+    lines = cron.render_block(s)
+    assert lines[-3].endswith("poll --quiet") and lines[-2].endswith("poll --if-nudged --quiet")
+    assert cron.parse_block(lines).schedule == "* * * * *"
+    assert cron.parse_block(lines).nudge is True
+
+
+def _edited(lines: list[str]) -> str:
+    return "\n".join(lines) + "\n"
+
+
+def _with_nudge_variants() -> dict[str, list[str]]:
+    good = block(nudge=True, env_file=NUDGE_ENV)
+    sched, nudge = good[-3], good[-2]
+    return {
+        "nudge before the schedule line": [*good[:-3], nudge, sched, END],
+        "a duplicated nudge line": [*good[:-1], nudge, END],
+        "a duplicated schedule line": [*good[:-3], sched, sched, nudge, END],
+        "a nudge line with another exe": [
+            *good[:-2],
+            nudge.replace(EXE, "/opt/other/review-watch"),
+            END,
+        ],
+        "a nudge line without the env file": [
+            *good[:-2],
+            f"* * * * * '{EXE}' poll --if-nudged --quiet",
+            END,
+        ],
+        "a nudge line with an env file the schedule line lacks": [
+            *good[:-3],
+            f"*/5 * * * * '{EXE}' poll --quiet",
+            nudge,
+            END,
+        ],
+        "a nudge line on another schedule": [
+            *good[:-2],
+            nudge.replace("* * * * *", "*/2 * * * *"),
+            END,
+        ],
+        "a nudge line with an extra word": [*good[:-2], nudge + " --verbose", END],
+        "only a nudge line": [good[0], good[1], nudge, END],
+        "a foreign line after the nudge line": [*good[:-1], "* * * * * evil", END],
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_with_nudge_variants()))
+def test_a_malformed_nudge_block_is_edited_block(case: str) -> None:
+    text = _edited(_with_nudge_variants()[case])
+    with pytest.raises(cron.SpecError):
+        cron.parse_block(_with_nudge_variants()[case])
+    for plan in (lambda: cron.plan_install(text, block()), lambda: cron.plan_uninstall(text)):
+        with pytest.raises(cron.BlockProblem) as refused:
+            plan()
+        assert refused.value.cause == "edited_block", case
+
+
+def test_a_0x_block_is_replaced_by_one_with_the_nudge_line_and_back() -> None:
+    old = cron.plan_install(FOREIGN, block())
+    with_nudge = cron.plan_install(old.text, block(nudge=True))
+    assert with_nudge.changed and with_nudge.replaced
+    assert with_nudge.text == FOREIGN + "\n".join(block(nudge=True)) + "\n"
+    back = cron.plan_install(with_nudge.text, block())
+    assert back.changed and back.replaced and back.text == old.text
+    again = cron.plan_install(with_nudge.text, block(nudge=True))
+    assert again.changed is False
+
+
+def test_uninstall_removes_both_lines() -> None:
+    text = FOREIGN + "\n".join(block(nudge=True)) + "\n"
+    plan = cron.plan_uninstall(text)
+    assert plan.changed and plan.text == FOREIGN
+    assert plan.block == block(nudge=True)
+
+
+def test_the_nudge_line_has_the_same_refusals_as_the_schedule_line() -> None:
+    with pytest.raises(cron.SpecError):
+        block(nudge=True, exe="/opt/it's/review-watch")
+    with pytest.raises(cron.SpecError):
+        block(nudge=True, env_file="/h/100%")
+
+
+def test_the_nudge_line_inside_the_block_is_not_a_stray_poll_line() -> None:
+    text = FOREIGN + "\n".join(block(nudge=True)) + "\n"
+    assert cron.plan_install(text, block(nudge=True)).stray_poll_line is False
+    outside = f"* * * * * '{EXE}' poll --if-nudged --quiet\n"
+    assert cron.plan_install(outside, block(nudge=True)).stray_poll_line is True
+
+
 # --- install and uninstall as text transformations -------------------------------------
 
 
@@ -481,6 +613,42 @@ def run(capsys: pytest.CaptureFixture[str], config_file: Path) -> Run:
         return code, json.loads(cap.out), cap.err
 
     return _run
+
+
+def test_cron_nudge_true_writes_the_minute_line_and_a_second_install_is_a_noop(
+    crontab: FakeCrontab, world: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "n.yaml"
+    cfg.write_text("hosts: [git.example.com]\ncron:\n  nudge: true\n", encoding="utf-8")
+    rw = str(tmp_path / "rwbin" / "review-watch")
+    assert cli.main(["cron", "install", "--json", "--config", str(cfg)]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert_valid(doc, "cli/cron-install")
+    assert doc["block"][-3] == f"*/5 * * * * '{rw}' poll --quiet"
+    assert doc["block"][-2] == f"* * * * * '{rw}' poll --if-nudged --quiet"
+    assert crontab.text == "\n".join(doc["block"]) + "\n"
+    assert cli.main(["cron", "install", "--json", "--config", str(cfg)]) == 0
+    assert json.loads(capsys.readouterr().out)["changed"] is False
+
+
+def test_cron_nudge_false_replaces_a_block_that_has_the_line_and_uninstall_removes_both(
+    crontab: FakeCrontab, world: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    on = tmp_path / "on.yaml"
+    on.write_text("hosts: [git.example.com]\ncron: {nudge: true}\n", encoding="utf-8")
+    off = tmp_path / "off.yaml"
+    off.write_text("hosts: [git.example.com]\n", encoding="utf-8")
+    crontab.text = FOREIGN
+    assert cli.main(["cron", "install", "--json", "--config", str(on)]) == 0
+    capsys.readouterr()
+    assert cli.main(["cron", "install", "--json", "--config", str(off)]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["replaced"] is True and not any("--if-nudged" in line for line in doc["block"])
+    assert cli.main(["cron", "install", "--json", "--config", str(on)]) == 0
+    assert json.loads(capsys.readouterr().out)["replaced"] is True
+    assert cli.main(["cron", "uninstall", "--json", "--config", str(off)]) == 0
+    capsys.readouterr()
+    assert crontab.text == FOREIGN
 
 
 def test_install_writes_the_block_and_reports_it(

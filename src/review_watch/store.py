@@ -965,6 +965,7 @@ class Store:
         root: str | os.PathLike[str] | None = None,
         *,
         readonly: bool = False,
+        existing: bool = False,
         clock: Callable[[], str] | None = None,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
     ) -> Store:
@@ -979,15 +980,24 @@ class Store:
         A writable open decides every refusal (newer, foreign, damaged, mismatching) before it
         switches the file to WAL or migrates it, so a refused store is left byte for byte as
         it was found.
+
+        ``existing=True`` (``nudge``, #41) is the write-capable open that never creates or
+        migrates: it checks and refuses exactly as a read-only open does (a missing or empty
+        store is :class:`StoreMissing`, an older one :class:`StoreOutdated`, a loose mode is
+        refused, never tightened) and then connects for writing, without switching the journal
+        mode.
         """
+        if readonly and existing:
+            raise StoreInputError("readonly and existing cannot be combined")
         if root is not None and (not isinstance(root, (str, os.PathLike)) or not str(root)):
             raise StoreInputError("root must be a non-empty path or None")
         _check_busy_timeout(busy_timeout_ms)
         root_path = Path(os.path.abspath(root)) if root is not None else state_dir()
         db_path = root_path / DB_NAME
         now = clock or utc_now
+        no_create = readonly or existing
         try:
-            if readonly:
+            if no_create:
                 try:
                     check_private_dir(root_path)
                 except FileNotFoundError:
@@ -996,6 +1006,9 @@ class Store:
                     _check_db_file(db_path, tighten=False)
                 except FileNotFoundError:
                     raise StoreMissing(f"no state.db in {root_path}") from None
+                if existing and not os.access(db_path, os.W_OK):
+                    # SQLite would create read-only -wal/-shm sidecars next to it.
+                    raise StoreReadOnly(f"state.db is read-only: {db_path} is not writable")
             else:
                 prepare_state_dir(root_path)
                 try:
@@ -1008,12 +1021,12 @@ class Store:
                 except FileExistsError:
                     pass
                 _check_db_file(db_path, tighten=True)
-            cls._check_header(db_path, readonly=readonly)
+            cls._check_header(db_path, readonly=no_create)
         except OSError as error:
             raise map_oserror(error, db_path) from error
         conn = cls._connect(db_path, readonly=readonly, busy_timeout_ms=busy_timeout_ms)
         try:
-            cls._prepare(conn, db_path, readonly=readonly, clock=now)
+            cls._prepare(conn, db_path, readonly=no_create, clock=now, migrate=not no_create)
         except BaseException:
             conn.close()
             raise
@@ -1106,7 +1119,13 @@ class Store:
 
     @classmethod
     def _prepare(
-        cls, conn: sqlite3.Connection, db_path: Path, *, readonly: bool, clock: Callable[[], str]
+        cls,
+        conn: sqlite3.Connection,
+        db_path: Path,
+        *,
+        readonly: bool,
+        clock: Callable[[], str],
+        migrate: bool,
     ) -> None:
         try:
             conn.execute(_PRAGMA_FK_ON)
@@ -1117,7 +1136,7 @@ class Store:
                     f"{db_path} is at schema version {version}, this review-watch needs "
                     f"{latest_version()}; run a command that writes (such as poll) to migrate"
                 )
-            if not readonly:
+            if migrate:
                 cls._enable_wal(conn)
                 if version < latest_version():
                     version = cls._migrate(conn, db_path, clock)

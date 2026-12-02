@@ -55,6 +55,12 @@
     },
     "deadline_hit": {
       "$ref": "../defs.json#/$defs/poll_report/properties/deadline_hit"
+    },
+    "nudge_consumed": {
+      "$ref": "../defs.json#/$defs/poll_report/properties/nudge_consumed"
+    },
+    "not_due": {
+      "$ref": "../defs.json#/$defs/poll_report/properties/not_due"
     }
   },
   "additionalProperties": false,
@@ -75,6 +81,8 @@
     "revert_filed",
     "errors",
     "already_running",
-    "deadline_hit"
+    "deadline_hit",
+    "nudge_consumed",
+    "not_due"
   ]
 }

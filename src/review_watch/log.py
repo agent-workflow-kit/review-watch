@@ -413,6 +413,7 @@ EVENT_SPECS: Final[Mapping[str, Mapping[str, Spec]]] = {
         "queued": uint_spec(),
         "already_running": bool_spec(),
         "deadline_hit": bool_spec(),
+        "nudge_consumed": bool_spec(),
         "hosts": array_spec(_POLL_HOST),
         "errors": uint_spec(),
         "forgectl_version": Spec("str", max_length=32),

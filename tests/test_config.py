@@ -569,6 +569,17 @@ BAD_VALUES = [
     ("poll.deadline", "poll: {deadline: 3h}\n"),
     ("poll.deadline", "poll: {deadline: 7201s}\n"),
     ("poll.deadline", "poll: {deadline: 0}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 59s}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 0}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 61m}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 3601s}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 2h}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 60000ms}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 02m}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 0m}\n"),
+    ("poll.nudge_gap", "poll: {nudge_gap: 120}\n"),
+    ("cron.nudge", "cron: {nudge: yes please}\n"),
+    ("cron.nudge", "cron: {nudge: 1}\n"),
     ("poll.max_snapshots", "poll: {max_snapshots: 0}\n"),
     ("poll.max_snapshots", "poll: {max_snapshots: 1001}\n"),
     ("poll.failure_alert_after", "poll: {failure_alert_after: 0}\n"),
@@ -640,6 +651,13 @@ def test_invalid_values_name_the_key(tmp_path: Path, key: str, text: str) -> Non
         "poll: {deadline: 5m}\n",
         "poll: {deadline: 2h}\n",
         "poll: {deadline: 7200s}\n",
+        "poll: {nudge_gap: 1m}\n",
+        "poll: {nudge_gap: 60s}\n",
+        "poll: {nudge_gap: 3600s}\n",
+        "poll: {nudge_gap: 1h}\n",
+        "poll: {nudge_gap: 60m}\n",
+        "poll: {nudge_gap: 3599s}\n",
+        "cron: {nudge: true}\n",
         "poll: {recheck_interval: '0', max_snapshots: 1000}\n",
         "retention: {closed: '0', log: 365d}\n",
         "cron: {schedule: '0 9 * * mon-fri', env_file: ~/.config/review-watch/env}\n",
@@ -972,6 +990,15 @@ def test_env_sets_scalar_keys_with_types(main_file: Path) -> None:
     assert c.retention.log == "30d" and c.cron.schedule == "0 * * * *" and c.me.name == "carol"
 
 
+def test_nudge_keys_default_and_read_from_the_environment(main_file: Path) -> None:
+    base = load_config(env=env_with()).settings
+    assert base.poll.nudge_gap == "2m" and base.cron.nudge is False
+    s = load_config(
+        env=env_with(REVIEW_WATCH_POLL__NUDGE_GAP="5m", REVIEW_WATCH_CRON__NUDGE="true")
+    ).settings
+    assert s.poll.nudge_gap == "5m" and s.cron.nudge is True
+
+
 def test_env_auto_and_true(main_file: Path) -> None:
     s = load_config(env=env_with(REVIEW_WATCH_JOBS__USE_JOBSCTL="auto")).settings
     assert s.jobs.use_jobsctl == "auto"
@@ -1001,6 +1028,8 @@ def test_env_empty_nullable_means_null(main_file: Path, confdir: Path) -> None:
         ("REVIEW_WATCH_REVIEW__PREVIOUS", "1", "review.previous"),
         ("REVIEW_WATCH_JOBS__USE_JOBSCTL", "yes", "jobs.use_jobsctl"),
         ("REVIEW_WATCH_POLL__DEADLINE", "1m", "poll.deadline"),
+        ("REVIEW_WATCH_POLL__NUDGE_GAP", "30s", "poll.nudge_gap"),
+        ("REVIEW_WATCH_CRON__NUDGE", "1", "cron.nudge"),
         ("REVIEW_WATCH_CRON__SCHEDULE", "bad", "cron.schedule"),
         ("REVIEW_WATCH_ME__NAME", "a b", "me.name"),
     ],

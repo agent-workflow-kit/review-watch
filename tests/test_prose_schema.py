@@ -600,6 +600,13 @@ CHECKS: list[Check] = [
         "",
     ),
     Check(
+        "nudge result",
+        "### Result objects",
+        lambda t: brace_fields(first(r"\| `nudge` \| `(\{.*?\})` \|", t)),
+        "cli/nudge",
+        "",
+    ),
+    Check(
         "status result",
         "### Result objects",
         lambda t: brace_fields(first(r"\| `status` \| `(\{.*?\})` \|", t)),
@@ -953,6 +960,8 @@ EXPECTED_REQUIRED: dict[str, frozenset[str]] = {
             "finished_at",
             "hosts",
             "new_items",
+            "not_due",
+            "nudge_consumed",
             "out_of_scope",
             "queued",
             "revert_checked",
@@ -991,11 +1000,13 @@ EXPECTED_REQUIRED: dict[str, frozenset[str]] = {
     ),
     "rerun result": frozenset(["dry_run", "forced", "item", "reopened", "round", "superseded"]),
     "resume result": frozenset(["dry_run", "kind", "round", "run_id"]),
+    "nudge result": frozenset(["pending_since", "requested_at", "requests"]),
     "status result": frozenset(
         [
             "gatectl",
             "items",
             "last_poll",
+            "nudge",
             "out_of_scope",
             "revert",
             "rounds",

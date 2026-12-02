@@ -238,6 +238,45 @@
         "filed"
       ],
       "description": "The revert detector: whether it is on and the number of watch rows in each state (rows are kept while it is off)."
+    },
+    "nudge": {
+      "type": "object",
+      "description": "The early-poll request (nudge): pending is false, with the other two null, when there is no row or the row is damaged.",
+      "properties": {
+        "pending": {
+          "type": "boolean"
+        },
+        "pending_since": {
+          "oneOf": [
+            {
+              "$ref": "../defs.json#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Time of the oldest request not yet consumed."
+        },
+        "requests": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Number of requests not yet consumed (saturates at 1000000)."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pending",
+        "pending_since",
+        "requests"
+      ]
     }
   },
   "additionalProperties": false,
@@ -251,6 +290,7 @@
     "out_of_scope",
     "unmatched_repo_keys",
     "gatectl",
-    "revert"
+    "revert",
+    "nudge"
   ]
 }

@@ -137,6 +137,7 @@ poll:
   max_snapshots: 30        # snapshots per host and cycle
   recheck_interval: 1h     # how often unchanged items without a live round are re-read, and blocked drafts re-bound (0 disables)
   deadline: 20m            # whole-cycle deadline, 5m to 2h; the cycle starts nothing new after it
+  nudge_gap: 2m            # 1m to 1h: the shortest time from the start of the last full cycle to a nudged one
   failure_alert_after: 3   # consecutive failing cycles before post-attention fires for a host
 
 # The revert detector: global only, off by default (a safety key: not from the environment or a flag).
@@ -156,6 +157,7 @@ retention:
 cron:
   schedule: "*/5 * * * *"   # five cron fields; names only as month (4) and day (5)
   env_file: null     # sourced before poll in the cron line, for example ~/.config/review-watch/env
+  nudge: false       # true adds a minute line `poll --if-nudged` to the block (an early poll after `review-watch nudge`)
 
 # Sibling tool commands: an argv list run without a shell. Use absolute paths under cron.
 forgectl_cmd: [forgectl]
