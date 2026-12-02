@@ -51,7 +51,7 @@ from .prune import prune_command
 from .readcmds import list_command, logs_command, show_command, status_command
 from .render import PROG, Output
 from .sanitize import is_valid_id
-from .store import MAX_LIST_LIMIT
+from .store import MAX_LIST_LIMIT, state_dir
 from .tui import browse_command
 
 DESCRIPTION = "Run reviews on incoming review requests unattended, as drafts you accept."
@@ -595,6 +595,9 @@ def _where(tb: TracebackType | None) -> str:
     return f"{os.path.basename(code.co_filename)}:{last.tb_lineno} in {code.co_name}"
 
 
+_INTERNAL_ERROR_LOCK_S: Final = 0.25  # the best-effort write never waits for a busy log
+
+
 def _log_internal_error(exc: BaseException) -> None:
     """Append one ``internal_error`` log record (the location only, never the message or a
     traceback); any failure of the write is swallowed so the original error still exits 1."""
@@ -602,7 +605,10 @@ def _log_internal_error(exc: BaseException) -> None:
         location = _where(exc.__traceback__)
         if LOCATION_RE.fullmatch(location) is None:  # an odd file or function name: no guess
             location = "unknown"
-        LogWriter().write("internal_error", "error", location=location)
+        if not state_dir().is_dir():  # a command that creates nothing must leave nothing
+            return
+        writer = LogWriter(lock_timeout=_INTERNAL_ERROR_LOCK_S)
+        writer.write("internal_error", "error", location=location)
     except Exception:
         return
 

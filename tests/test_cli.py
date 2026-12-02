@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.metadata
 import json
 import os
@@ -545,9 +546,15 @@ def _log_records(state: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def _state_root() -> Path:
+    return Path(os.environ["XDG_STATE_HOME"]) / "review-watch"
+
+
 def test_unexpected_exception_writes_one_internal_error_record(
     run: Run, handler: Callable[..., None], tmp_path: Path
 ) -> None:
+    _state_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+
     def h(ctx: Context) -> CommandResult:
         raise RuntimeError("password=hunter2\nTraceback /home/x/secret.py ghp_token")
 
@@ -563,6 +570,58 @@ def test_unexpected_exception_writes_one_internal_error_record(
     assert not any(bad in text for bad in ("hunter2", "secret", "ghp_", "RuntimeError", "/home"))
 
 
+def _failing_status(handler: Callable[..., None]) -> None:
+    def h(ctx: Context) -> CommandResult:
+        raise RuntimeError("boom")
+
+    handler("status", h)
+
+
+def test_a_busy_log_lock_never_delays_the_internal_error_exit(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    _failing_status(handler)
+    baseline = run("status", "--json")
+    root = _state_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = root / "log.lock"
+    lock.touch()
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        start = time.monotonic()
+        result = run("status", "--json")
+        elapsed = time.monotonic() - start
+    finally:
+        os.close(fd)
+    assert result == baseline and result[0] == 1
+    assert elapsed < 3
+    assert _log_records(Path(os.environ["XDG_STATE_HOME"])) == []
+
+
+def test_a_failing_log_write_keeps_the_exit_and_output(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    _failing_status(handler)
+    baseline = run("status", "--json")
+    root = _state_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / "log.jsonl").unlink(missing_ok=True)
+    (root / "log.jsonl").mkdir()  # the log path is a directory: the append cannot work
+    result = run("status", "--json")
+    assert result == baseline and result[0] == 1
+
+
+def test_no_internal_error_record_creates_the_state_directory(
+    run: Run, handler: Callable[..., None]
+) -> None:
+    _failing_status(handler)
+    assert not _state_root().exists()
+    code, out, err = run("status", "--json")
+    assert code == 1 and envelope(out)["code"] == "internal" and err == ""
+    assert not _state_root().exists()
+
+
 def test_a_deliberate_cli_error_writes_no_internal_error_record(
     run: Run, handler: Callable[..., None]
 ) -> None:
@@ -570,6 +629,7 @@ def test_a_deliberate_cli_error_writes_no_internal_error_record(
         raise CliError("failed", "x", reason="all_hosts_failed")
 
     handler("status", h)
+    _state_root().mkdir(mode=0o700, parents=True, exist_ok=True)
     run("status", "--json")
     assert _log_records(Path(os.environ["XDG_STATE_HOME"])) == []
 
@@ -582,6 +642,7 @@ def test_a_hostile_function_name_is_bounded_in_the_record(
 
     h.__code__ = h.__code__.replace(co_name="f\u00e9\n" + "n" * 500)
     handler("status", h)
+    _state_root().mkdir(mode=0o700, parents=True, exist_ok=True)
     code, out, _ = run("status", "--json")
     assert code == 1 and envelope(out)["code"] == "internal"
     (record,) = _log_records(Path(os.environ["XDG_STATE_HOME"]))
