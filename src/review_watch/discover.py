@@ -21,6 +21,7 @@ and the poll command and its report (``poll.py``).
 
 from __future__ import annotations
 
+import enum
 import json
 import math
 import re
@@ -374,6 +375,7 @@ def _call(
     host: str,
     health: CycleHealth,
     cancel: threading.Event | None,
+    timeout: float | None = None,
 ) -> _Reply:
     blocked = health.blocked_code(host)
     if blocked is not None:
@@ -387,7 +389,7 @@ def _call(
                 retry_after=health.blocked_retry_after(host),
             ),
         )
-    result = gateway.forgectl(cmd, args, cancel=cancel)
+    result = gateway.forgectl(cmd, args, cancel=cancel, timeout=timeout)
     err = from_gateway_result(TOOL, result)
     if err is not None:
         if result.outcome is gateway.Outcome.NOT_FOUND:
@@ -455,13 +457,55 @@ def _doc_errors(
     return None
 
 
+class VersionKind(enum.Enum):
+    """What one ``<tool> --version`` call came to (the shared classifier of the poll preflight,
+    the launch probe and ``validate``). Each caller maps the kinds as its own contract says."""
+
+    OK = "ok"  # exited 0 with exactly ``<tool> <major>.<minor>.<patch>``, the pinned major.minor
+    MISSING = "missing"  # the program was not found
+    SPAWN_FAILED = "spawn_failed"  # it could not be started, or the call was cancelled
+    NONZERO = "nonzero"  # it exited with a non-zero status
+    UNPARSEABLE = "unparseable"  # it exited 0 with any other output
+    OVER_CAP = "over_cap"  # it printed more than the call's output cap
+    WRONG_VERSION = "wrong_version"  # a parseable version with another major or minor
+    TIMEOUT = "timeout"
+
+
+@dataclass(frozen=True)
+class VersionCheck:
+    kind: VersionKind
+    version: str | None = None  # the parsed ``X.Y.Z``: set for ``OK`` and ``WRONG_VERSION``
+
+
+def classify_version(tool: str, result: gateway.Result) -> VersionCheck:
+    """The one reading of a ``--version`` call's result (no I/O, never raises on output)."""
+    outcome = result.outcome
+    if outcome is gateway.Outcome.NOT_FOUND:
+        return VersionCheck(VersionKind.MISSING)
+    if outcome is gateway.Outcome.TIMEOUT:
+        return VersionCheck(VersionKind.TIMEOUT)
+    if outcome is gateway.Outcome.OUTPUT_TOO_LARGE:
+        return VersionCheck(VersionKind.OVER_CAP)
+    if outcome is not gateway.Outcome.EXITED:
+        return VersionCheck(VersionKind.SPAWN_FAILED)
+    if result.returncode != 0:
+        return VersionCheck(VersionKind.NONZERO)
+    text = parse_version(tool, result.stdout)
+    if text is None:
+        return VersionCheck(VersionKind.UNPARSEABLE)
+    if not supported_version(tool, text):
+        return VersionCheck(VersionKind.WRONG_VERSION, text)
+    return VersionCheck(VersionKind.OK, text)
+
+
 def check_forgectl(cmd: Sequence[str], *, cancel: threading.Event | None = None) -> str:
     """The installed forgectl version, or ``tool_missing`` / ``tool_too_old`` (exit 12)."""
     result = gateway.forgectl(cmd, ["--version"], cancel=cancel)
-    err = from_gateway_result(TOOL, result)
-    if err is not None:
-        raise err
-    if result.returncode != 0:
+    check = classify_version(TOOL, result)
+    if check.kind is VersionKind.OK:
+        assert check.version is not None
+        return check.version
+    if check.kind is VersionKind.NONZERO:
         raise CliError(
             "failed",
             f"forgectl --version exited {result.returncode}",
@@ -469,12 +513,14 @@ def check_forgectl(cmd: Sequence[str], *, cancel: threading.Event | None = None)
             details={"tool": TOOL},
             lower_tool=TOOL,
         )
-    text = parse_version(TOOL, result.stdout)
-    if text is None:
+    if check.kind is VersionKind.UNPARSEABLE:
         raise _mismatch("version", "version", result.stdout.strip())
-    if not supported_version(TOOL, text):
-        raise too_old(TOOL, text)
-    return text
+    if check.kind is VersionKind.WRONG_VERSION:
+        assert check.version is not None
+        raise too_old(TOOL, check.version)
+    err = from_gateway_result(TOOL, result)  # missing, spawn failure, cancel, timeout, over cap
+    assert err is not None
+    raise err
 
 
 def parse_version(tool: str, stdout: str) -> str | None:
@@ -509,33 +555,57 @@ def too_old(tool: str, text: str) -> CliError:
 # --- identity ---------------------------------------------------------------------------------
 
 
-def resolve_identity(
+@dataclass(frozen=True)
+class WhoamiEntry:
+    """The checked fields of one ``whoami`` host entry (raw: nothing is judged yet).
+
+    ``login`` and ``me`` are untrusted display text; ``token_source`` is forgectl's enum value
+    or None (absent or unknown; poll never reads it)."""
+
+    host: str
+    backend: str
+    login: str | None
+    account_id: str | None
+    me: str | None
+    me_matches_login: bool | None
+    token_source: str | None
+
+
+_TOKEN_SOURCES: Final = frozenset({"token_env", "token_command", "stored_login", "none"})
+
+
+def read_whoami(
     cmd: Sequence[str],
     host: str,
     *,
     health: CycleHealth | None = None,
     cancel: threading.Event | None = None,
-) -> Identity | HostFailure:
-    """``forgectl whoami --host <host>``: the account the listing and the posts act as.
+    timeout: float | None = None,
+) -> WhoamiEntry | HostFailure:
+    """``forgectl --json whoami --host <host>``, the entry for ``host`` field-checked as
+    :func:`resolve_identity` does (it is built on this) but not yet judged usable.
 
-    A host-level problem (an error, no identity, ``me`` pinned to another login, a reply that
-    breaks the contract) is a :class:`HostFailure`; a contract mismatch is code
-    ``lower_contract_mismatch`` for this host only. Only the entry for ``host`` is read: entries
-    for other hosts are ignored, never validated and never added to any scope.
+    A forgectl error or a reply that breaks the contract is a :class:`HostFailure` (code
+    ``lower_contract_mismatch`` for the contract). ``timeout`` (seconds, at most the forgectl
+    read timeout) bounds the call.
     """
     if not _valid_host(host):
         raise ValueError(f"not a valid host: {host!r}")
     health = health or CycleHealth()
     try:
-        return _resolve_identity(cmd, host, health, cancel)
+        return _read_whoami(cmd, host, health, cancel, timeout)
     except LowerContractMismatch as exc:
         return _failure(host, CONTRACT_MISMATCH, str(exc), health)
 
 
-def _resolve_identity(
-    cmd: Sequence[str], host: str, health: CycleHealth, cancel: threading.Event | None
-) -> Identity | HostFailure:
-    reply = _call(cmd, ["--json", "whoami", "--host", host], host, health, cancel)
+def _read_whoami(
+    cmd: Sequence[str],
+    host: str,
+    health: CycleHealth,
+    cancel: threading.Event | None,
+    timeout: float | None,
+) -> WhoamiEntry | HostFailure:
+    reply = _call(cmd, ["--json", "whoami", "--host", host], host, health, cancel, timeout)
     if reply.failure is not None:
         return reply.failure
     assert reply.doc is not None
@@ -555,18 +625,62 @@ def _resolve_identity(
     account_id = _account_id(_need(entry, "id", "hosts[]"), "hosts[].id")
     me = _text(_need(entry, "me", "hosts[]"), "hosts[].me", _MAX_ME_CHARS)
     matches = _bool_or_none(_need(entry, "me_matches_login", "hosts[]"), "hosts[].me_matches_login")
-    if login is None or account_id is None:
-        return _failure(host, "auth_required", "forgectl has no account for this host", health)
-    if matches is False or me is None or ascii_lower(me) != ascii_lower(login):
-        return _failure(
-            host,
+    source = entry.get("token_source")
+    return WhoamiEntry(
+        host, backend, login, account_id, me, matches,
+        source if isinstance(source, str) and source in _TOKEN_SOURCES else None,
+    )  # fmt: skip
+
+
+def resolve_identity(
+    cmd: Sequence[str],
+    host: str,
+    *,
+    health: CycleHealth | None = None,
+    cancel: threading.Event | None = None,
+) -> Identity | HostFailure:
+    """``forgectl whoami --host <host>``: the account the listing and the posts act as.
+
+    A host-level problem (an error, no identity, ``me`` pinned to another login, a reply that
+    breaks the contract) is a :class:`HostFailure`; a contract mismatch is code
+    ``lower_contract_mismatch`` for this host only. Only the entry for ``host`` is read: entries
+    for other hosts are ignored, never validated and never added to any scope.
+    """
+    health = health or CycleHealth()
+    entry = read_whoami(cmd, host, health=health, cancel=cancel)
+    if isinstance(entry, HostFailure):
+        return entry
+    return identity_of(entry, health)
+
+
+def identity_failure(entry: WhoamiEntry) -> tuple[str, str, str | None] | None:
+    """Why ``entry`` is no usable identity: ``(code, message, key)``, or None when it is one.
+
+    The one place that decides it: no login or id is ``auth_required``; ``me`` null, flagged as
+    not matching or another login than the authenticated one is ``config_invalid``."""
+    if entry.login is None or entry.account_id is None:
+        return ("auth_required", "forgectl has no account for this host", None)
+    if (
+        entry.me_matches_login is False
+        or entry.me is None
+        or ascii_lower(entry.me) != ascii_lower(entry.login)
+    ):
+        return (
             "config_invalid",
             "forgectl's me is not the authenticated login, so the account id would describe "
             "another account",
-            health,
-            key="forgectl me",
+            "forgectl me",
         )
-    return Identity(host, backend, _display(login), account_id)
+    return None
+
+
+def identity_of(entry: WhoamiEntry, health: CycleHealth) -> Identity | HostFailure:
+    bad = identity_failure(entry)
+    if bad is not None:
+        code, message, key = bad
+        return _failure(entry.host, code, message, health, key=key)
+    assert entry.login is not None and entry.account_id is not None
+    return Identity(entry.host, entry.backend, _display(entry.login), entry.account_id)
 
 
 def _is_host_entry(entry: object, host: str) -> bool:

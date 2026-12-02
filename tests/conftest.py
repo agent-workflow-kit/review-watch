@@ -14,7 +14,7 @@ import pytest
 
 from tests.faketools import Toolbox
 
-pytest_plugins = ["pytester", "tests.fakegateway"]
+pytest_plugins = ["pytester", "tests.fakegateway", "tests.validate_harness"]
 
 # Variables that point real tools (tmux, git, ssh, gh, glab, gpg, editors, XDG-aware programs)
 # at the user's state or credentials.

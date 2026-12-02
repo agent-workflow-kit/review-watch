@@ -49,6 +49,7 @@ from .poll import nudge_command, poll_command
 from .post import accept_command
 from .prune import prune_command
 from .readcmds import list_command, logs_command, show_command, status_command
+from .readiness import validate_command
 from .render import PROG, Output
 from .sanitize import is_valid_id
 from .store import MAX_LIST_LIMIT, state_dir
@@ -410,6 +411,10 @@ def _prune(b: _Builder) -> None:
     b.dry_run()
 
 
+def _validate(b: _Builder) -> None:
+    b.flag("--probe", "also ask forgectl who it is on each host (one whoami per host)")
+
+
 def _browse(b: _Builder) -> None:
     b.value("--focus", _text, "ID", "start on this item or round")
     b.value("--result-file", _text, "PATH", "write the result here")
@@ -429,6 +434,7 @@ COMMANDS: Final[dict[str, tuple[str, Callable[[_Builder], None]]]] = {
     "rerun": ("start another round", _rerun),
     "resume": ("continue a held or escalated round", _resume),
     "status": ("counts and the last poll", _status),
+    "validate": ("check that poll and accept can work here (read-only)", _validate),
     "logs": ("an item's events", _logs),
     "cron": ("install or remove the cron block", _cron),
     "export": ("print audit or log records", _export),
@@ -471,6 +477,7 @@ HANDLERS["nudge"] = nudge_command
 HANDLERS["list"] = list_command
 HANDLERS["show"] = show_command
 HANDLERS["status"] = status_command
+HANDLERS["validate"] = validate_command
 HANDLERS["logs"] = logs_command
 HANDLERS["edit"] = edit_command
 HANDLERS["accept"] = with_flag_hooks(accept_command, pre_round=False)
@@ -605,9 +612,11 @@ def _where(tb: TracebackType | None) -> str:
 _INTERNAL_ERROR_LOCK_S: Final = 0.25  # the best-effort write never waits for a busy log
 
 
-def _log_internal_error(exc: BaseException) -> None:
+def _log_internal_error(exc: BaseException, *, log: bool = True) -> None:
     """Append one ``internal_error`` log record (the location only, never the message or a
     traceback); any failure of the write is swallowed so the original error still exits 1."""
+    if not log:  # validate writes nothing, on any path
+        return
     try:
         location = _where(exc.__traceback__)
         if LOCATION_RE.fullmatch(location) is None:  # an odd file or function name: no guess
@@ -620,7 +629,7 @@ def _log_internal_error(exc: BaseException) -> None:
         return
 
 
-def _fail_with(out: Output, exc: BaseException) -> int:
+def _fail_with(out: Output, exc: BaseException, *, log: bool = True) -> int:
     """Print the error once and return its exit code; this path itself never raises."""
     try:
         err = to_cli_error(exc)
@@ -638,7 +647,7 @@ def _fail_with(out: Output, exc: BaseException) -> int:
     if err.code == "internal" and not isinstance(exc, CliError):
         with contextlib.suppress(Exception):
             out.debug(f"internal error at {safe_line(_where(exc.__traceback__), 256)}")
-        _log_internal_error(exc)
+        _log_internal_error(exc, log=log)
     return err.exit_code
 
 
@@ -681,7 +690,7 @@ def _run(argv: list[str], out: Output) -> int:
     except (KeyboardInterrupt, _Terminated):
         raise
     except BaseException as exc:  # every failure (also a SystemExit) is one envelope, no traceback
-        return _fail_with(out, exc)
+        return _fail_with(out, exc, log=args.command != "validate")
     return 0
 
 

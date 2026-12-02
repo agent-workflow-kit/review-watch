@@ -849,6 +849,63 @@ CHECKS: list[Check] = [
         "config",
         "/properties/me",
     ),
+    # --- validate (#48)
+    Check(
+        "validate result",
+        "### Result objects",
+        lambda t: brace_fields(first(r"\| `validate` \| `(\{.*?\})` \|", t)),
+        "cli/validate",
+        "",
+    ),
+    Check(
+        "validate check names",
+        "### `validate`",
+        lambda t: codes(first(r"`name` one of (.*?) \(in that order", t)),
+        "cli/validate",
+        "/properties/checks/items/properties/name",
+    ),
+    Check(
+        "validate warning codes",
+        "### `validate`",
+        lambda t: codes(first(r"^- Warning codes: (.*?)$", t)),
+        "cli/validate",
+        "/properties/warnings/items/properties/code",
+    ),
+    Check(
+        "validate note codes",
+        "### `validate`",
+        lambda t: codes(first(r"^- Note codes: (.*?)$", t)),
+        "cli/validate",
+        "/properties/notes/items/properties/code",
+    ),
+    Check(
+        "validate store states",
+        "### `validate`",
+        lambda t: codes(first(r"with `state` (`.*?`) and `schema_version`", t)),
+        "cli/validate",
+        "/properties/store/properties/state",
+    ),
+    Check(
+        "validate details causes",
+        "### `validate`",
+        lambda t: codes(
+            first(
+                r"`details\.cause` is the cause `cron install` would refuse it with "
+                r"\(([^\n]*)\)\.$",
+                t,
+            )
+        ),
+        "cli/validate",
+        "/properties/warnings/items/properties/details/oneOf/1/properties/cause",
+        extra_schema_names=("nul", "too_large"),  # the crontab_unreadable causes
+    ),
+    Check(
+        "validate cron states",
+        "### `validate`",
+        lambda t: codes(strip_parens(first(r"`cron` is `\{state\}`: (.*?)\. `probe` is", t))),
+        "cli/validate",
+        "/properties/cron/properties/state",
+    ),
 ]
 
 LISTED = CHECKS
@@ -1087,6 +1144,9 @@ EXPECTED_REQUIRED: dict[str, frozenset[str]] = {
         ["complete", "consecutive_failures", "error", "host", "snapshots_deferred"]
     ),
     "hooks.<name> entry fields": frozenset(["cmd"]),
+    "validate result": frozenset(
+        ["checks", "cron", "notes", "ok", "probe", "store", "tools", "warnings"]
+    ),
 }
 
 

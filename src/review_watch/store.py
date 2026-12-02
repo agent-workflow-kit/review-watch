@@ -134,6 +134,18 @@ class StoreOutdated(StoreError):
     code = "failed"
     reason = "store_outdated"
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        schema_version: int | None = None,
+        reason: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, reason=reason, details=details)
+        # Kept off ``details`` so the envelope the read commands print does not change.
+        self.schema_version = schema_version
+
 
 class StoreMissing(StoreError):
     """A read-only open found no store (exit 10)."""
@@ -1134,7 +1146,8 @@ class Store:
             if version < latest_version() and readonly:
                 raise StoreOutdated(
                     f"{db_path} is at schema version {version}, this review-watch needs "
-                    f"{latest_version()}; run a command that writes (such as poll) to migrate"
+                    f"{latest_version()}; run a command that writes (such as poll) to migrate",
+                    schema_version=version,
                 )
             if migrate:
                 cls._enable_wal(conn)

@@ -67,14 +67,22 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
    ```
 
    Every key, with its default, is documented in [`config.example.yaml`](config.example.yaml). A config file must be owned by you and not writable by others.
-3. Preview a cycle, then run one. `--no-start` discovers and finalizes but starts nothing:
+3. Check your setup. `validate` is read-only: it writes nothing and runs only each sibling's `--version` and `crontab -l`; `--probe` also asks forgectl who it is on each host. A problem that stops `poll` or `accept` ends it with the usual error and a non-zero exit; anything else is a closed-code entry in `warnings` (something configured will not happen) or `notes` (valid, easy to misread) with exit 0:
+
+   ```sh
+   review-watch validate --probe --json
+   ```
+
+   `--probe` asks at most 50 hosts and takes at most 300 s; `complete` in its result says whether every host was asked. Run before the first `poll`, `validate` legitimately shows a `store_missing` warning and a `cron_block_absent` note and still exits 0.
+
+4. Preview a cycle, then run one. `--no-start` discovers and finalizes but starts nothing:
 
    ```sh
    review-watch poll --no-start
    review-watch poll
    ```
 
-4. Look at what it found and what is waiting for you. The ids below are placeholders; use the ones `list` prints:
+5. Look at what it found and what is waiting for you. The ids below are placeholders; use the ones `list` prints:
 
    ```sh
    review-watch status
@@ -84,7 +92,7 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
    review-watch logs rw-abcd2345
    ```
 
-5. Read the draft, change it if needed, and post it. `accept --dry-run` prints the plan (every string that would be posted, in full) and posts nothing:
+6. Read the draft, change it if needed, and post it. `accept --dry-run` prints the plan (every string that would be posted, in full) and posts nothing:
 
    ```sh
    review-watch edit rw-abcd2345
@@ -94,7 +102,7 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
 
    If the head moved since the draft was made, `accept` exits 20 `stale_head`. `accept --reanchor` re-anchors the draft to the new head and posts that.
 
-6. Other human actions:
+7. Other human actions:
 
    ```sh
    review-watch reject rw-abcd2345 --reason-file reason.txt
@@ -103,7 +111,7 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
    ```
 
    `reject` ends the round (and rejects the item). `rerun` creates another round at the PR's current head (`--force` skips the per-PR round cap); it refuses a bot's or your own PR (exit 20 `not_rerunnable`). `resume` answers an escalation: a review session that asked a question needs `--prompt-file`; a held round is released without one. `rerun` and `resume` only change state: `poll` is the only command that launches a review.
-7. Approve a review that was posted without its approval. `approve` runs `pr-comment approve` at the head and base the review was posted on, after showing the plan; it never changes the posted review, and only a `comment` review of the item's latest round can be approved (a moved head or base exits 20 `stale_head` or `retargeted`: `rerun` instead):
+8. Approve a review that was posted without its approval. `approve` runs `pr-comment approve` at the head and base the review was posted on, after showing the plan; it never changes the posted review, and only a `comment` review of the item's latest round can be approved (a moved head or base exits 20 `stale_head` or `retargeted`: `rerun` instead):
 
    ```sh
    review-watch approve rw-abcd2345 --dry-run
@@ -111,7 +119,7 @@ Without a terminal on stdin and stdout, `browse` exits 2 `usage` (checked first)
    ```
 
    A review posted with `accept --approve` is approved already (the command exits 0 with `changed: false`). An approval that was cut short is finished by running the same command again, after the 630-second wait. `approve` files no gate outcome and fires no hook, and `poll` never approves anything on its own.
-8. Run `poll` on a schedule (next section).
+9. Run `poll` on a schedule (next section).
 
 `accept`, `approve`, `edit`, `reject`, `rerun` and `resume` are human-only: without a terminal they need an explicit `--actor human:<name>`, and the ones that ask for confirmation need `--yes` or a terminal (otherwise exit 13). Every command that prints data takes `--json`. `--dry-run` previews `accept`, `approve`, `reject`, `rerun`, `resume`, `cron` and `prune`.
 
